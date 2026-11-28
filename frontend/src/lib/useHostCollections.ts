@@ -3,10 +3,9 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { usePairedHosts, isPinned } from "./hostPairing";
 import { LOCAL_HOST_ID, useLocalHost } from "./localHost";
 import { getDelegation } from "./hostAuth";
-import { hostControl, hostOnline } from "./hostControl";
+import { hostControl, hostOnline, onChannelsResume } from "./hostControl";
 import { listSessions } from "./privateChannel";
 import { filterClosing, privateScope } from "./pendingClose";
-import { onResume } from "./resumeSignal";
 
 /** Query key prefixes this hook owns; invalidated together on page resume. */
 const RESUME_INVALIDATES = new Set<string>([
@@ -21,13 +20,16 @@ export function useHostCollections() {
   const paired = usePairedHosts();
   // When the tab wakes up, the 5-second poll timer below is unfrozen but may
   // have fired against a silently-dead private channel just before suspension.
-  // Invalidate these queries so a fresh refetch runs over the fresh channel
-  // (hostControl drops cached channels on the same resume signal) instead of
-  // waiting up to the next poll tick for stale session lists to refresh.
+  // Wait for hostControl's resume probe to decide which cached channels are
+  // alive (and drop the dead ones) before invalidating, so these refetches do
+  // not pile a burst of requests on top of a channel that is being probed or
+  // reopened. On a brief tab switch hostControl does not probe, so this
+  // listener does not fire and the next 5 s poll handles any catch-up on its
+  // own schedule.
   const queryClient = useQueryClient();
   React.useEffect(
     () =>
-      onResume(() => {
+      onChannelsResume(() => {
         void queryClient.invalidateQueries({
           predicate: (query) => {
             const first = query.queryKey[0];

@@ -2,7 +2,7 @@ import * as React from "react";
 import { ApiError } from "./api";
 import { streamLiveSession } from "./liveStream";
 import { evictLiveCache, getLiveCache, maxSeq } from "./liveMessageCache";
-import { onResume } from "./resumeSignal";
+import { isResumeFromSuspend, onResume } from "./resumeSignal";
 import {
   isPureHiddenThinkingMessage,
   isPureToolResultMessage,
@@ -96,10 +96,19 @@ export function useLiveStream(
   const [status, setStatus] = React.useState<LiveStatus>({ kind: "streaming" });
   // Mobile Safari drops long-lived fetches while a tab is suspended without
   // firing any error; bumping this on resume tears down the stale fetch and
-  // restarts from the cached `since` seq, so the server replays only the tail.
+  // restarts from the cached `since` seq, so the server replays only the
+  // tail. A brief same-tab visibility switch is skipped so a healthy stream
+  // does not get torn down for every tab-away-and-back. The replay is keyed
+  // by seq in a Map, so a restart cannot duplicate or reorder what already
+  // rendered; the effect sets `streaming` before awaiting the new fetch, so
+  // no "reconnecting" state flashes in the UI.
   const [resumeTick, setResumeTick] = React.useState(0);
   React.useEffect(
-    () => onResume(() => setResumeTick((n) => n + 1)),
+    () =>
+      onResume((ctx) => {
+        if (!isResumeFromSuspend(ctx)) return;
+        setResumeTick((n) => n + 1);
+      }),
     [],
   );
 

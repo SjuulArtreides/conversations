@@ -53,7 +53,7 @@ import {
   type TransferOptions,
   type TransferStatus,
 } from "./privateChannel";
-import { onResume } from "./resumeSignal";
+import { isResumeFromSuspend, onResume } from "./resumeSignal";
 import type { AgentKind, AgentLauncher } from "./types";
 
 /**
@@ -492,6 +492,11 @@ interface ChannelEntry {
   authMode: "passkey" | "browser-key";
   revision: string;
   opening: Promise<PrivateChannel>;
+  /** `true` once `opening` resolved successfully; `false` while still opening
+   * and after failure. Used to leave a half-open channel alone during a probe. */
+  ready: boolean;
+  /** An in-flight resume probe on this entry, or `null`. At most one runs. */
+  probing: Promise<void> | null;
 }
 const channels = new Map<string, ChannelEntry>();
 
@@ -523,22 +528,119 @@ function watchNetwork() {
 }
 
 let watchingResume = false;
+const channelResumeListeners = new Set<() => void>();
+let probesSettled: Promise<void> = Promise.resolve();
+
+/**
+ * How long to wait for a cheap probe on a cached channel before declaring it
+ * dead. A live channel answers `settings.get` in well under this; the 30 s
+ * `REPLY_TIMEOUT_MS` would block the next user action for half a minute.
+ */
+const PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Subscribe for notifications that resume-time probes have finished. Fired
+ * after each resume pass that actually probed something (brief same-tab
+ * visibility switches are ignored). Callers use this to refetch anything
+ * tied to a channel without piling requests on top of a probe that is still
+ * deciding whether to drop it.
+ */
+export function onChannelsResume(listener: () => void): () => void {
+  channelResumeListeners.add(listener);
+  return () => {
+    channelResumeListeners.delete(listener);
+  };
+}
+
+/** Promise that resolves when the current resume-driven probe pass settles. */
+export function channelsResumeSettled(): Promise<void> {
+  return probesSettled;
+}
 
 /**
  * Mobile Safari (and any browser that freezes a backgrounded tab) can drop
  * the underlying DTLS/ICE transport without firing `close` on the data
  * channel, so `dc.readyState` stays `"open"` while every reply hangs until
- * the 30 s request timeout. Any operation attempted on that stale channel
- * waits half a minute and fails. Drop every cached channel when the tab
- * resumes so the next read opens a fresh one; a lingering open promise is
- * closed when it resolves.
+ * the 30 s request timeout. A blind drop on every resume would also tear
+ * down healthy channels on an ordinary tab switch (ending every terminal
+ * subscription, failing a transfer in flight, hiding the passkey sheet
+ * mid-ceremony). So: on a real resume, probe each cached channel with a
+ * cheap, authenticated, read-only `settings.get` and drop ONLY the channels
+ * that do not answer within {@link PROBE_TIMEOUT_MS}. The next read on a
+ * dropped channel opens a fresh one through the same pin and delegation
+ * checks as the first connect.
  */
 function watchResume() {
   if (watchingResume) return;
   watchingResume = true;
-  onResume(() => {
-    for (const hostId of [...channels.keys()]) dropChannel(hostId);
+  onResume((ctx) => {
+    if (!isResumeFromSuspend(ctx)) return;
+    probesSettled = probeAllChannels().then(() => {
+      for (const listener of [...channelResumeListeners]) {
+        try {
+          listener();
+        } catch {
+          // A notification listener's failure must not prevent the others.
+        }
+      }
+    });
   });
+}
+
+async function probeAllChannels(): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  for (const [hostId, entry] of [...channels]) {
+    // At most one probe per channel at a time: a second resume fires while
+    // the first is still deciding reuses it instead of adding a second op.
+    if (entry.probing) {
+      tasks.push(entry.probing);
+      continue;
+    }
+    // A channel still opening is left alone: its own open path either
+    // completes (installing a fresh transport) or fails and clears the entry.
+    if (!entry.ready) continue;
+    const task = probeChannel(hostId, entry);
+    entry.probing = task;
+    tasks.push(task.finally(() => (entry.probing = null)));
+  }
+  await Promise.allSettled(tasks);
+}
+
+async function probeChannel(
+  hostId: string,
+  entry: ChannelEntry,
+): Promise<void> {
+  const channel = await entry.opening.catch(() => null);
+  if (!channel) return;
+  if (channels.get(hostId) !== entry) return;
+  if (!channel.open) {
+    if (channels.get(hostId) === entry) channels.delete(hostId);
+    return;
+  }
+  // `settings.get` is cheap, authenticated, read-only and supported by
+  // every host in the field. Reusing the channel's own method keeps the
+  // pinned-key verification unchanged. A live channel answers in well
+  // under PROBE_TIMEOUT_MS; a dead one lets the timeout fire and we drop.
+  let alive: boolean;
+  try {
+    const timeout = new Promise<null>((resolve) =>
+      setTimeout(() => resolve(null), PROBE_TIMEOUT_MS),
+    );
+    const result = await Promise.race([channel.settingsGet(), timeout]);
+    alive =
+      result !== null && (result as { status: string }).status === "executed";
+  } catch {
+    alive = false;
+  }
+  if (alive) return;
+  if (channels.get(hostId) === entry) {
+    channels.delete(hostId);
+    try {
+      channel.close();
+    } catch {
+      // Already torn down by the browser; closing is best-effort.
+    }
+  }
 }
 
 /**
@@ -618,11 +720,18 @@ async function privateChannel(
     authMode,
     revision: config.revision,
     opening: openChannel(hostId, config, allowUnlock),
+    ready: false,
+    probing: null,
   };
   channels.set(hostId, entry);
-  entry.opening.catch(() => {
-    if (channels.get(hostId) === entry) channels.delete(hostId);
-  });
+  entry.opening.then(
+    () => {
+      if (channels.get(hostId) === entry) entry.ready = true;
+    },
+    () => {
+      if (channels.get(hostId) === entry) channels.delete(hostId);
+    },
+  );
   const channel = await entry.opening;
   if (channels.get(hostId) !== entry) {
     channel.close();

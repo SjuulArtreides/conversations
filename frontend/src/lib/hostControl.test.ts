@@ -13,9 +13,9 @@ import {
   createInputChannel,
   hostControl,
   HostControlError,
+  onChannelsResume,
   unlockHost,
 } from "./hostControl";
-import { __fireResumeForTest } from "./resumeSignal";
 import {
   activeHost,
   pairHost,
@@ -45,6 +45,14 @@ let opens: {
 }[] = [];
 /** While set, opening a channel waits for it. */
 let holdOpen: Promise<void> | null = null;
+/**
+ * Resume probes call `channel.settingsGet()`. Tests set this to make the
+ * probe stall (simulating a backgrounded tab's dropped DTLS where the data
+ * channel still looks open but every reply hangs). `probeSettingsGetCalls`
+ * counts those probe invocations.
+ */
+let probeChannelAlive = true;
+let probeSettingsGetCalls = 0;
 vi.mock("./privateChannel", async (actual) => {
   const real = await actual<typeof import("./privateChannel")>();
   const auth = await import("./hostAuth");
@@ -83,11 +91,19 @@ vi.mock("./privateChannel", async (actual) => {
           transferCalls.push(["subscribeTerminal", ...args]);
           return { sub: 7, close: () => {} };
         },
-        settingsGet: async () => ({
-          status: "executed",
-          detail: null,
-          body: { kind: "settings", launch: LAUNCH },
-        }),
+        settingsGet: async () => {
+          probeSettingsGetCalls += 1;
+          if (!probeChannelAlive) {
+            // Suspended-tab shape: never resolves. The probe races it
+            // against a short timeout and treats the channel as dead.
+            return new Promise(() => {});
+          }
+          return {
+            status: "executed",
+            detail: null,
+            body: { kind: "settings", launch: LAUNCH },
+          };
+        },
         peer: "test",
         get open() {
           return open;
@@ -167,6 +183,8 @@ beforeEach(async () => {
   transferCalls = [];
   opens = [];
   holdOpen = null;
+  probeChannelAlive = true;
+  probeSettingsGetCalls = 0;
   sent = [];
   replies = [];
   offeredExpiries.clear();
@@ -1273,29 +1291,219 @@ describe("signed host settings", () => {
     expect(sent.map((r) => r.type)).toEqual(["peer_challenge"]);
   });
 
-  // Mobile Safari suspends backgrounded tabs and drops the WebRTC data
-  // channel's underlying transport without firing `close`: the data channel's
-  // `readyState` stays "open" and every request on it hangs until the
-  // 30-second reply timeout. On the resume signal the cached channel has to
-  // be dropped so the next read opens a fresh one instead of waiting half a
-  // minute on a dead one. The verification (pinned host key, delegation,
-  // signed answer) is the same as the first open; nothing is weakened.
-  it("drops cached private channels on tab resume so the next read opens fresh", async () => {
+});
+
+// Mobile Safari suspends backgrounded tabs and drops the WebRTC data
+// channel's underlying transport without firing `close`: the data channel's
+// `readyState` stays "open" and every request on it hangs until the
+// 30-second reply timeout. On a real resume a cached channel is probed with
+// a cheap `settings.get`; a channel that answers is kept (so a terminal
+// subscription and any operation in flight on it stay), a channel that
+// does not answer within a short timeout is dropped so the next read opens
+// a fresh one. A bare tab switch (hiddenMs below the threshold) does
+// nothing: nothing probed, nothing dropped. The verification (pinned host
+// key, delegation, signed answer) on the fresh open is unchanged.
+describe("private channel resume probe", () => {
+  /** Dispatch a real DOM event; the module's listeners were wired on init. */
+  function dispatchOnline() {
+    window.dispatchEvent(new Event("online"));
+  }
+  function setHidden() {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+  function setVisible() {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  it("keeps a live channel on resume, so an in-flight read completes on the same transport", async () => {
     await pair();
     await unlocked();
     await hostControl.getHostSettings();
     expect(opens).toHaveLength(1);
-    expect(opens[0].closed).toBe(false);
+    const first = opens[0];
+    expect(first.closed).toBe(false);
 
-    // A second read reuses the cached channel while it looks open.
+    // Start a follow on the channel before the resume, as a terminal view
+    // or a passkey ceremony would hold it. The mock records it; its
+    // `close` is only called if the channel itself is closed.
+    await hostControl.subscribeTerminal(host.id, "sess", {
+      onFrame: () => {},
+      onEnd: () => {},
+    });
+
+    // Start an operation and hold its reply so it is in flight when the
+    // resume fires. A live-channel resume must not disturb it.
+    let settleReply!: (response: Response) => void;
+    replies.push(
+      () =>
+        new Promise<Response>((resolve) => {
+          settleReply = resolve;
+        }),
+    );
+    const inFlight = hostControl.reopenSession("sess");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    const probeCountBefore = probeSettingsGetCalls;
+    dispatchOnline();
+    // The probe runs; the mock's settingsGet resolves `executed` so the
+    // channel is kept. Microtasks flush without any timer.
+    await vi.waitFor(() =>
+      expect(probeSettingsGetCalls).toBe(probeCountBefore + 1),
+    );
+    expect(first.closed).toBe(false);
+
+    // Complete the held reply: the in-flight operation finishes on the
+    // same transport the resume probed.
+    settleReply(await resultFor(sent[0], "executed"));
+    await expect(inFlight).resolves.toEqual({ delivered: true });
+
+    // The next read reuses the same channel; no second open happened.
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+    expect(first.closed).toBe(false);
+  });
+
+  it("drops a channel whose probe does not answer, so the next read opens a fresh one", async () => {
+    await pair();
+    await unlocked();
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+    const first = opens[0];
+
+    // Use fake timers only around the probe so the earlier awaits run
+    // under real time and no timer-based setup gets stuck. The DTLS
+    // transport dies silently while backgrounded: the data channel still
+    // looks open, but settings.get never gets a reply.
+    probeChannelAlive = false;
+    vi.useFakeTimers();
+    try {
+      dispatchOnline();
+      await vi.advanceTimersByTimeAsync(5_100);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(first.closed).toBe(true);
+
+    // Next read opens a brand new channel. The next channel is alive, so
+    // its probe (if one fired) would answer; here we just verify the read.
+    probeChannelAlive = true;
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(2);
+    expect(opens[1].closed).toBe(false);
+  });
+
+  it("runs at most one probe per channel when two resume signals fire back to back", async () => {
+    await pair();
+    await unlocked();
     await hostControl.getHostSettings();
     expect(opens).toHaveLength(1);
 
-    __fireResumeForTest();
+    probeChannelAlive = false;
+    const probeCountBefore = probeSettingsGetCalls;
+    vi.useFakeTimers();
+    try {
+      dispatchOnline();
+      dispatchOnline();
+      // Let the first probe start (await entry.opening is a microtask).
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      // Both signals fired, but only one probe was started on the single
+      // cached channel. A second online arriving while the first probe is
+      // still in flight does not double-count.
+      expect(probeSettingsGetCalls).toBe(probeCountBefore + 1);
+      await vi.advanceTimersByTimeAsync(5_100);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(opens[0].closed).toBe(true);
+  });
 
+  it("leaves a channel that is still opening alone", async () => {
+    await pair();
+    await unlocked();
+    // Hold the open so the entry never becomes ready before the resume.
+    let release!: () => void;
+    holdOpen = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const read = hostControl.getHostSettings();
+    await vi.waitFor(() => expect(opens).toHaveLength(1));
+
+    // Fire a resume while the channel is still opening.
+    const probeCountBefore = probeSettingsGetCalls;
+    dispatchOnline();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Nothing probed yet: the entry is not ready.
+    expect(probeSettingsGetCalls).toBe(probeCountBefore);
+    expect(opens[0].closed).toBe(false);
+
+    // Let the open complete; the read itself succeeds on this fresh channel.
+    release();
+    await read;
+    expect(opens).toHaveLength(1);
+    expect(opens[0].closed).toBe(false);
+  });
+
+  it("notifies onChannelsResume listeners after a dead channel is dropped, so a session list refetch can run over a fresh one", async () => {
+    await pair();
+    await unlocked();
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+
+    const notifications: number[] = [];
+    const unsubscribe = onChannelsResume(() =>
+      notifications.push(opens.length),
+    );
+
+    // The channel's transport silently died during the background.
+    probeChannelAlive = false;
+    vi.useFakeTimers();
+    try {
+      dispatchOnline();
+      await vi.advanceTimersByTimeAsync(5_100);
+    } finally {
+      vi.useRealTimers();
+    }
+    // After the probe pass settled the listener fired exactly once, and
+    // the dead channel is already dropped at that point.
+    expect(notifications).toHaveLength(1);
+    expect(opens[0].closed).toBe(true);
+
+    // The listener is where useHostCollections invalidates its polled
+    // queries; the refetch then opens a fresh channel, the same shape
+    // the user would see without waiting for the 5 s poll tick.
+    probeChannelAlive = true;
     await hostControl.getHostSettings();
     expect(opens).toHaveLength(2);
-    expect(opens[0].closed).toBe(true);
+    unsubscribe();
+  });
+
+  it("does not probe on a brief same-tab visibility switch", async () => {
+    await pair();
+    await unlocked();
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+
+    const probeCountBefore = probeSettingsGetCalls;
+    // Tabbed away and right back: hiddenMs is near zero, below the brief
+    // switch threshold. A healthy connection must not be disturbed.
+    setHidden();
+    setVisible();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(probeSettingsGetCalls).toBe(probeCountBefore);
+    expect(opens[0].closed).toBe(false);
   });
 });
 
