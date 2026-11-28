@@ -202,3 +202,105 @@ it("keeps what loaded bodies revealed when collapsing again", async () => {
     fetchMock.mock.calls.filter(([url]) => url === "/api/live/D/stream"),
   ).toHaveLength(1);
 });
+
+// Mobile Safari suspends backgrounded tabs and drops long-lived fetches
+// without firing an error or close; the ReadableStream just stops delivering
+// forever. When the tab resumes, nothing in the existing fetch pipeline
+// notices, so the hook must restart the stream itself on the resume signal.
+// The restart must resume from the cached `since` seq so the server replays
+// only the tail. This test goes through the real DOM events so the wiring
+// (visibilitychange with a long hidden time) is also under test.
+it("restarts the live stream when the tab resumes after suspend", async () => {
+  let openCount = 0;
+  const resumeFetch = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (!url.startsWith("/api/live/R/stream")) {
+      return new Promise<Response>(() => {});
+    }
+    openCount += 1;
+    if (openCount === 1) {
+      // Opened fine, then never delivers — the suspended-tab shape.
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({ start() {} }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      );
+    }
+    return Promise.resolve(
+      sse([
+        { type: "message", seq: 0, message: body("r0", "user", "after resume") },
+      ]),
+    );
+  });
+  vi.stubGlobal("fetch", resumeFetch);
+
+  render(<Probe id="R" bodies />);
+  await waitFor(() => expect(resumeFetch).toHaveBeenCalledTimes(1));
+  expect(renders.at(-1)?.result.messages).toHaveLength(0);
+
+  // Go away for long enough that the brief-switch threshold is crossed,
+  // then come back. The real `online` event is a stronger signal, but the
+  // visibility path is the one mobile Safari produces after a suspend.
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => "hidden",
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+  const realNow = Date.now;
+  Date.now = () => realNow() + 60_000;
+  try {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  } finally {
+    Date.now = realNow;
+  }
+
+  await waitFor(() => expect(resumeFetch).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(renders.at(-1)?.result.messages).toHaveLength(1),
+  );
+  expect(renders.at(-1)?.result.messages[0]?.text).toBe("after resume");
+});
+
+// A brief tab switch must not disturb a healthy stream: it does not show
+// a `reconnecting` state and it does not open a second fetch.
+it("ignores a brief tab switch while the live stream is healthy", async () => {
+  const opens: string[] = [];
+  const briefFetch = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (!url.startsWith("/api/live/S/stream")) {
+      return new Promise<Response>(() => {});
+    }
+    opens.push(url);
+    return Promise.resolve(
+      sse([{ type: "message", seq: 0, message: body("s0", "user", "live") }]),
+    );
+  });
+  vi.stubGlobal("fetch", briefFetch);
+
+  render(<Probe id="S" bodies />);
+  await waitFor(() =>
+    expect(renders.at(-1)?.result.messages).toHaveLength(1),
+  );
+  expect(opens).toHaveLength(1);
+
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => "hidden",
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => "visible",
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(opens).toHaveLength(1);
+  expect(renders.at(-1)?.result.status.kind).not.toBe("reconnecting");
+});
