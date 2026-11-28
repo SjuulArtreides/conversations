@@ -2110,3 +2110,86 @@ fn uncertain_imported_continuation_cannot_fork_with_a_new_operation() {
         Decision::Execute(_)
     ));
 }
+
+/// Permanent refusal survives a store reopen, is keyed by the identity key, and
+/// is cleared by `pair_machine` so the pair command can always recover.
+#[test]
+fn permanent_refusal_persists_and_is_cleared_by_pair_machine() {
+    let dir = private_dir();
+    let other = Signer::new();
+    let agent = Signer::new();
+    // Baseline: no refusals.
+    {
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.refused_machines().unwrap().is_empty());
+    }
+    // Refuse permanently.
+    {
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .refuse_machine(&other.public, "Laptop", store::now_secs())
+            .unwrap();
+        let refused = store.refused_machines().unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].host_id, super::envelope::key_id(&other.public));
+        assert_eq!(refused[0].label, "Laptop");
+    }
+    // A fresh process (second Store::open on the same directory) still sees it.
+    {
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.refused_machines().unwrap().len(), 1);
+    }
+    // `machine pair` clears the refusal: machines::pair_card chains pair_machine
+    // + clear_machine_refusal so the user can always recover from a refusal.
+    {
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .pair_machine(&other.public, &agent.public, "Laptop", store::now_secs())
+            .unwrap();
+        // Store-level `pair_machine` on its own does not touch refused_machines.
+        assert_eq!(store.refused_machines().unwrap().len(), 1);
+        assert!(store
+            .clear_machine_refusal(&super::envelope::key_id(&other.public))
+            .unwrap());
+        assert!(store.refused_machines().unwrap().is_empty());
+    }
+}
+
+/// Refusal is bound to the exact identity key: a different key under the same
+/// label is a fresh candidate, so the startup prompt can offer it again.
+#[test]
+fn refusal_binds_to_identity_key_not_label() {
+    let dir = private_dir();
+    let old_key = Signer::new();
+    let new_key = Signer::new();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .refuse_machine(&old_key.public, "Coder", store::now_secs())
+        .unwrap();
+    let refused_ids: Vec<String> = store
+        .refused_machines()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.host_id)
+        .collect();
+    assert!(refused_ids.contains(&super::envelope::key_id(&old_key.public)));
+    assert!(
+        !refused_ids.contains(&super::envelope::key_id(&new_key.public)),
+        "a new key under the same label must be a fresh candidate"
+    );
+}
+
+/// `clear_machine_refusal` reports whether a row was removed.
+#[test]
+fn clearing_a_refusal_reports_whether_anything_was_removed() {
+    let dir = private_dir();
+    let signer = Signer::new();
+    let host_id = super::envelope::key_id(&signer.public);
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(!store.clear_machine_refusal(&host_id).unwrap());
+    store
+        .refuse_machine(&signer.public, "Server", store::now_secs())
+        .unwrap();
+    assert!(store.clear_machine_refusal(&host_id).unwrap());
+    assert!(!store.clear_machine_refusal(&host_id).unwrap());
+}

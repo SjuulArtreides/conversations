@@ -101,7 +101,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 17;
+pub(super) const SCHEMA_VERSION: i64 = 18;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -234,6 +234,12 @@ CREATE TABLE IF NOT EXISTS agent_handoffs(
 CREATE TABLE IF NOT EXISTS paired_machines(
   host_id TEXT PRIMARY KEY, host_key BLOB NOT NULL, agent_kid TEXT NOT NULL,
   label TEXT NOT NULL, paired_at INTEGER NOT NULL, unpaired_at INTEGER);
+-- Machines the owner refused at the startup pairing prompt. Bound to the
+-- exact identity key: a new key under the same name is a new candidate and
+-- is offered again. A later `machine pair` for the same key clears the row.
+CREATE TABLE IF NOT EXISTS refused_machines(
+  host_id TEXT PRIMARY KEY, host_key BLOB NOT NULL,
+  label TEXT NOT NULL, refused_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS peer_challenges(
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   consumed_at INTEGER, kid TEXT, offer_sha256 BLOB);
@@ -282,6 +288,15 @@ pub struct PairedMachine {
     pub agent_kid: String,
     pub label: String,
     pub paired_at: i64,
+}
+
+/// One machine permanently refused here from the startup pairing prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedMachine {
+    pub host_id: String,
+    pub host_key: Vec<u8>,
+    pub label: String,
+    pub refused_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2911,6 +2926,54 @@ impl Store {
             params![host_id, now],
         )?;
         Ok(Some(revoked))
+    }
+
+    /// Record that the owner permanently refused pairing with `host_key`, as a
+    /// reply to a startup prompt that showed that key. The row is keyed by the
+    /// identity key, so a new key under the same name is a fresh candidate.
+    pub fn refuse_machine(&mut self, host_key: &[u8], label: &str, now: i64) -> Result<()> {
+        ensure!(
+            Alg::Ed25519.valid_public_key(host_key),
+            "machine keys must be Ed25519"
+        );
+        let host_id = key_id(host_key);
+        ensure!(host_id != self.host_id()?, "this is this machine");
+        let label = machine_label(label);
+        self.conn.execute(
+            "INSERT INTO refused_machines(host_id, host_key, label, refused_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id) DO UPDATE SET host_key = excluded.host_key,
+               label = excluded.label, refused_at = excluded.refused_at",
+            params![host_id, host_key, label, now],
+        )?;
+        Ok(())
+    }
+
+    /// The machines permanently refused here, by label.
+    pub fn refused_machines(&self) -> Result<Vec<RefusedMachine>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host_id, host_key, label, refused_at FROM refused_machines
+             ORDER BY label, host_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RefusedMachine {
+                host_id: r.get(0)?,
+                host_key: r.get(1)?,
+                label: r.get(2)?,
+                refused_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Forget a permanent refusal for `host_id`. Returns `true` if a row was
+    /// removed. `machine pair` calls this so it can clear a refusal.
+    pub fn clear_machine_refusal(&mut self, host_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM refused_machines WHERE host_id = ?1",
+            params![host_id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Whether `kid` holds every [`FULL_CONTROL`] capability here, host-wide,

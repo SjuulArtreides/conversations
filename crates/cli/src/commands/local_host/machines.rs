@@ -26,7 +26,7 @@ use serde::Serialize;
 use super::authz::{
     self,
     envelope::{key_id, HOST_SCOPE},
-    store::{now_secs, PairedMachine, Revocation, Store},
+    store::{now_secs, PairedMachine, RefusedMachine, Revocation, Store},
 };
 
 /// A machine card whose signature was checked against its identity key.
@@ -143,6 +143,10 @@ pub struct Listed {
     pub label: String,
     pub this_machine: bool,
     pub paired: bool,
+    /// `true` when the exact identity key was permanently refused here from a
+    /// startup prompt. `machine pair` clears it.
+    #[serde(default)]
+    pub refused: bool,
     #[serde(skip)]
     pub card: Option<Card>,
 }
@@ -172,13 +176,19 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
         .error_for_status()?
         .json()
         .await?;
-    let (own, paired) = {
+    let (own, paired, refused) = {
         let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(String, Vec<PairedMachine>)> {
-            authz::ensure_dir(&dir)?;
-            let mut store = Store::open(&dir)?;
-            Ok((store.host_id()?, store.paired_machines()?))
-        })
+        tokio::task::spawn_blocking(
+            move || -> Result<(String, Vec<PairedMachine>, Vec<RefusedMachine>)> {
+                authz::ensure_dir(&dir)?;
+                let mut store = Store::open(&dir)?;
+                Ok((
+                    store.host_id()?,
+                    store.paired_machines()?,
+                    store.refused_machines()?,
+                ))
+            },
+        )
         .await??
     };
     let mut machines: Vec<Listed> = listing
@@ -191,6 +201,7 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
                 fingerprint: fingerprint(&card.host_id),
                 this_machine: card.host_id == own,
                 paired: paired.iter().any(|m| m.host_id == card.host_id),
+                refused: refused.iter().any(|m| m.host_id == card.host_id),
                 host_id: card.host_id.clone(),
                 label: card.label.clone(),
                 card: Some(card),
@@ -205,6 +216,22 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
                 label: machine.label,
                 this_machine: false,
                 paired: true,
+                refused: false,
+                card: None,
+            });
+        }
+    }
+    // Refused-but-offline machines: the server did not list them and they are
+    // not paired, so they would otherwise be invisible to `machine list`.
+    for machine in refused {
+        if !machines.iter().any(|m| m.host_id == machine.host_id) {
+            machines.push(Listed {
+                fingerprint: fingerprint(&machine.host_id),
+                host_id: machine.host_id,
+                label: machine.label,
+                this_machine: false,
+                paired: false,
+                refused: true,
                 card: None,
             });
         }
@@ -215,10 +242,15 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
     Ok(machines)
 }
 
-/// Pair `card` here (its identity key is already trusted by the caller).
+/// Pair `card` here (its identity key is already trusted by the caller). A
+/// matching permanent refusal (bound to the same identity key) is cleared: an
+/// explicit pair always wins.
 pub fn pair_card(dir: &Path, card: &Card) -> Result<String> {
     authz::ensure_dir(dir)?;
-    Store::open(dir)?.pair_machine(&card.host_key, &card.agent_key, &card.label, now_secs())
+    let mut store = Store::open(dir)?;
+    let cred = store.pair_machine(&card.host_key, &card.agent_key, &card.label, now_secs())?;
+    store.clear_machine_refusal(&card.host_id)?;
+    Ok(cred)
 }
 
 /// Pair the listed machine `host_id` after its owner compared its fingerprint,
@@ -421,4 +453,60 @@ pub async fn unpair(net: &Net<'_>, dir: &Path, host_id: &str) -> Result<Unpaired
         revoked,
         other,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::local_host::authz;
+    use conversations_core::host_relay::Signed;
+
+    /// `pair_card` is the single shared code path every pair caller goes
+    /// through; it clears any permanent refusal for the same identity key so
+    /// `machine pair <fingerprint>` always recovers the owner.
+    #[test]
+    fn pair_card_clears_a_permanent_refusal_for_the_same_identity_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        authz::ensure_dir(dir.path()).unwrap();
+        let other_host = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[11u8; 32]).unwrap();
+        let other_host_public = ring::signature::KeyPair::public_key(&other_host)
+            .as_ref()
+            .to_vec();
+        let other_agent =
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&[22u8; 32]).unwrap();
+        let other_agent_public = ring::signature::KeyPair::public_key(&other_agent)
+            .as_ref()
+            .to_vec();
+        let host_id = authz::envelope::key_id(&other_host_public);
+        {
+            let mut store = authz::store::Store::open(dir.path()).unwrap();
+            store
+                .refuse_machine(&other_host_public, "Coder", authz::store::now_secs())
+                .unwrap();
+            assert_eq!(store.refused_machines().unwrap().len(), 1);
+        }
+        let card = Card {
+            host_id: host_id.clone(),
+            host_key: other_host_public,
+            agent_key: other_agent_public,
+            label: "Coder".into(),
+            signed: Signed {
+                p: String::new(),
+                s: String::new(),
+            },
+        };
+        pair_card(dir.path(), &card).unwrap();
+        let store = authz::store::Store::open(dir.path()).unwrap();
+        assert!(
+            store.refused_machines().unwrap().is_empty(),
+            "pair_card must clear a matching refusal so recovery is always possible"
+        );
+        assert!(store
+            .paired_machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.host_id == host_id));
+    }
 }
