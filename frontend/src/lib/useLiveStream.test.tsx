@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { render, waitFor } from "@testing-library/react";
 import { __resetLiveCacheForTest } from "./liveMessageCache";
+import { __fireResumeForTest } from "./resumeSignal";
 import { useLiveStream, type UseLiveStreamResult } from "./useLiveStream";
 import type { Message } from "./types";
 
@@ -201,4 +202,48 @@ it("keeps what loaded bodies revealed when collapsing again", async () => {
   expect(
     fetchMock.mock.calls.filter(([url]) => url === "/api/live/D/stream"),
   ).toHaveLength(1);
+});
+
+// Mobile Safari suspends backgrounded tabs and drops long-lived fetches
+// without firing an error or close; the ReadableStream just stops delivering
+// forever. When the tab resumes, nothing in the existing fetch pipeline
+// notices, so the hook must restart the stream itself on the resume signal.
+// The restart must resume from the cached `since` seq so the server replays
+// only the tail.
+it("restarts the live stream when the tab resumes after suspend", async () => {
+  let openCount = 0;
+  const resumeFetch = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (!url.startsWith("/api/live/R/stream")) {
+      return new Promise<Response>(() => {});
+    }
+    openCount += 1;
+    if (openCount === 1) {
+      // Opened fine, then never delivers — the suspended-tab shape.
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({ start() {} }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      );
+    }
+    return Promise.resolve(
+      sse([
+        { type: "message", seq: 0, message: body("r0", "user", "after resume") },
+      ]),
+    );
+  });
+  vi.stubGlobal("fetch", resumeFetch);
+
+  render(<Probe id="R" bodies />);
+  await waitFor(() => expect(resumeFetch).toHaveBeenCalledTimes(1));
+  expect(renders.at(-1)?.result.messages).toHaveLength(0);
+
+  __fireResumeForTest();
+
+  await waitFor(() => expect(resumeFetch).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(renders.at(-1)?.result.messages).toHaveLength(1),
+  );
+  expect(renders.at(-1)?.result.messages[0]?.text).toBe("after resume");
 });

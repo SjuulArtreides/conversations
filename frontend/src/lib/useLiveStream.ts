@@ -2,6 +2,7 @@ import * as React from "react";
 import { ApiError } from "./api";
 import { streamLiveSession } from "./liveStream";
 import { evictLiveCache, getLiveCache, maxSeq } from "./liveMessageCache";
+import { onResume } from "./resumeSignal";
 import {
   isPureHiddenThinkingMessage,
   isPureToolResultMessage,
@@ -93,6 +94,14 @@ export function useLiveStream(
   });
   const [, bump] = React.useReducer((n: number) => n + 1, 0);
   const [status, setStatus] = React.useState<LiveStatus>({ kind: "streaming" });
+  // Mobile Safari drops long-lived fetches while a tab is suspended without
+  // firing any error; bumping this on resume tears down the stale fetch and
+  // restarts from the cached `since` seq, so the server replays only the tail.
+  const [resumeTick, setResumeTick] = React.useState(0);
+  React.useEffect(
+    () => onResume(() => setResumeTick((n) => n + 1)),
+    [],
+  );
 
   // Keep the latest callback in a ref so the subscribe effect (keyed only on
   // `id`) reads the current one without tearing down the stream on every render.
@@ -208,7 +217,7 @@ export function useLiveStream(
       cancelled = true;
       controller.abort();
     };
-  }, [id, bodies]);
+  }, [id, bodies, resumeTick]);
 
   // `bump()` forces a render on every frame, so deriving here each render
   // (a sort over the small live message set) is fine and always current.

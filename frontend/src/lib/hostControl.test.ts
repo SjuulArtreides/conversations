@@ -15,6 +15,7 @@ import {
   HostControlError,
   unlockHost,
 } from "./hostControl";
+import { __fireResumeForTest } from "./resumeSignal";
 import {
   activeHost,
   pairHost,
@@ -1272,6 +1273,30 @@ describe("signed host settings", () => {
     expect(sent.map((r) => r.type)).toEqual(["peer_challenge"]);
   });
 
+  // Mobile Safari suspends backgrounded tabs and drops the WebRTC data
+  // channel's underlying transport without firing `close`: the data channel's
+  // `readyState` stays "open" and every request on it hangs until the
+  // 30-second reply timeout. On the resume signal the cached channel has to
+  // be dropped so the next read opens a fresh one instead of waiting half a
+  // minute on a dead one. The verification (pinned host key, delegation,
+  // signed answer) is the same as the first open; nothing is weakened.
+  it("drops cached private channels on tab resume so the next read opens fresh", async () => {
+    await pair();
+    await unlocked();
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+    expect(opens[0].closed).toBe(false);
+
+    // A second read reuses the cached channel while it looks open.
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(1);
+
+    __fireResumeForTest();
+
+    await hostControl.getHostSettings();
+    expect(opens).toHaveLength(2);
+    expect(opens[0].closed).toBe(true);
+  });
 });
 
 describe("signed publication", () => {

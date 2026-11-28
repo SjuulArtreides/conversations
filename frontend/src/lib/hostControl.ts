@@ -53,6 +53,7 @@ import {
   type TransferOptions,
   type TransferStatus,
 } from "./privateChannel";
+import { onResume } from "./resumeSignal";
 import type { AgentKind, AgentLauncher } from "./types";
 
 /**
@@ -521,6 +522,25 @@ function watchNetwork() {
   });
 }
 
+let watchingResume = false;
+
+/**
+ * Mobile Safari (and any browser that freezes a backgrounded tab) can drop
+ * the underlying DTLS/ICE transport without firing `close` on the data
+ * channel, so `dc.readyState` stays `"open"` while every reply hangs until
+ * the 30 s request timeout. Any operation attempted on that stale channel
+ * waits half a minute and fails. Drop every cached channel when the tab
+ * resumes so the next read opens a fresh one; a lingering open promise is
+ * closed when it resolves.
+ */
+function watchResume() {
+  if (watchingResume) return;
+  watchingResume = true;
+  onResume(() => {
+    for (const hostId of [...channels.keys()]) dropChannel(hostId);
+  });
+}
+
 /**
  * Run `read` on this page's private channel to `hostId`, opening one (and
  * without prompting by default) when none is open. User actions may opt in to unlock. Errors keep their
@@ -574,6 +594,7 @@ async function privateChannel(
   allowUnlock: boolean,
 ): Promise<[PrivateChannel, ChannelEntry]> {
   watchNetwork();
+  watchResume();
   const config = hostRtcConfig(hostId);
   const authMode = (await pinnedHostOrThrow(hostId)).authMode ?? "passkey";
   const cached = channels.get(hostId);
