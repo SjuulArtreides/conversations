@@ -583,12 +583,13 @@ pub async fn run(
     let _terminal = super::onboarding::offer(dir, &host.server, host.cmux.is_some());
     // Guided pairing of the owner's own machines. Runs after the socket is
     // already serving (above) so the host becomes reachable even when the
-    // listing is slow or the owner takes a while to answer. Skips in the same
-    // non-interactive shapes as the browser onboarding prompt (cmux, wrapped,
-    // CONVERSATIONS_HOST_CONTROL, captured stderr, non-terminal stdin), so a
-    // `host shell --` that hands the terminal to a shell never fights it. The
-    // two interactive prompts serialize on a shared process mutex.
-    let _machine_prompt = super::machine_pairing::offer(dir, &host.server, host.cmux.is_some());
+    // listing is slow or the owner takes a while to answer. Fires in cmux /
+    // CONVERSATIONS_HOST_CONTROL too: the daemon owns stdin in those modes
+    // (it reads the unix socket, not stdin) and the shell handed to
+    // `host ... shell -- …` only runs once the daemon returns, so the prompt
+    // and that shell never read the same stdin. The two interactive prompts
+    // serialize on a shared process mutex.
+    let _machine_prompt = super::machine_pairing::offer(dir, &host.server);
     loop {
         tokio::select! {
             _ = interrupt.recv() => break,

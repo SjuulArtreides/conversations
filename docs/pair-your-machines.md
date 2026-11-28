@@ -58,6 +58,18 @@ Another machine of yours is online:
 
 Boot on the other machine next and the same prompt offers this one.
 
+The prompt also fires from a cmux pane and under
+`CONVERSATIONS_HOST_CONTROL=1` — the shapes `host ... shell -- …` uses on a
+Mac that drives its host from cmux. The daemon reads the local socket, not
+stdin, so the prompt owns the terminal while the host serves. Any shell
+handed after `shell --` runs only after the daemon returns, so the two never
+read the same stdin.
+
+If you start the host with `tmux new -d -s conversations-host 'conversations
+host'`, the host serves immediately and the prompt waits for you to attach
+and answer (`tmux attach -t conversations-host`). The daemon keeps serving
+and reaching the browser while the prompt is open.
+
 A refused machine stays visible in `conversations machine list` as `refused`
 (or `refused, offline` when it is not online). `conversations machine pair
 <fingerprint>` on it clears the refusal and pairs it, so you can always

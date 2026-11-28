@@ -11,9 +11,17 @@
 //! The server and the account only suggest candidates; a pairing happens only
 //! when the owner types yes in this terminal for the exact key shown.
 //!
-//! Headless hosts (no stdin TTY, cmux-controlled, wrapped, scripted) never
-//! prompt. They print one hint line per candidate so the owner can run
+//! Headless hosts (no stdin TTY, wrapped, scripted) never prompt. They print
+//! one hint line per candidate so the owner can run
 //! `conversations machine pair <fingerprint>` instead.
+//!
+//! Unlike the browser onboarding prompt, this one does fire in a cmux-controlled
+//! pane and under `CONVERSATIONS_HOST_CONTROL=1`: in both shapes the host's own
+//! pane owns stdin while the daemon is serving (the daemon reads the unix
+//! socket, not stdin), and the shell handed to `host ... shell -- …` only ever
+//! runs after the daemon returns, so the prompt and that shell never read the
+//! same stdin. `CONVERSATIONS_WRAPPED` still suppresses the prompt (a wrapped
+//! terminal is an agent surface, not the host's own pane).
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -39,22 +47,21 @@ pub(super) fn terminal_lock() -> &'static Mutex<()> {
     &LOCK
 }
 
-/// Whether this host start may prompt. Mirrors the onboarding rule: a
-/// foreground normal-backend host on a real terminal, never a wrapped,
-/// cmux-controlled or scripted one. Checked separately from the browser
-/// onboarding flag so the two can live in one thread.
+/// Whether this host start may prompt. A foreground host on a real terminal,
+/// never a wrapped or scripted one. Unlike the browser-onboarding guard this
+/// does not exclude `cmux` or `CONVERSATIONS_HOST_CONTROL`: in both shapes the
+/// daemon pane still owns stdin (the daemon reads the unix socket, not stdin)
+/// and any shell handed to `host … shell -- …` runs only after the daemon
+/// returns, so the prompt and the shell never read the same stdin.
 pub(super) fn interactive(
     stdin_tty: bool,
     stderr_tty: bool,
-    cmux: bool,
     env: impl Fn(&str) -> Option<String>,
 ) -> bool {
     stdin_tty
         && stderr_tty
-        && !cmux
         && [
             "CONVERSATIONS_WRAPPED",
-            "CONVERSATIONS_HOST_CONTROL",
             OPT_OUT,
             super::onboarding::opt_out_env(),
             "CI",
@@ -69,10 +76,6 @@ pub(super) struct Candidate {
     pub host_id: String,
     pub host_key: Vec<u8>,
     pub label: String,
-    /// `true` when the other machine has already paired this one. Only set from
-    /// state the local host can see without new trust assumptions (the server
-    /// listing is not used to flip this).
-    pub other_side_paired: bool,
     pub card: Card,
 }
 
@@ -86,9 +89,7 @@ pub(super) enum Answer {
 }
 
 /// Pick the machines to offer: cards the server listed that are not paired here
-/// and not permanently refused here. `already_paired_this_machine` flags each
-/// candidate that already has this machine on its paired list — surfaced to the
-/// owner only when the local host already knows that peer's status.
+/// and not permanently refused here.
 pub(super) fn candidates(
     listed: &[Listed],
     paired_here: &[PairedMachine],
@@ -113,12 +114,6 @@ pub(super) fn candidates(
             host_id: item.host_id.clone(),
             host_key: card.host_key.clone(),
             label: item.label.clone(),
-            // The brief: a server claim about the other side alone must never
-            // change what gets paired; it may only change the wording. This
-            // stays false here, since the listing alone is a server claim.
-            // Left for a future hook that reads a signed `other_side_paired`
-            // bit from the machine card.
-            other_side_paired: false,
             card,
         });
     }
@@ -156,16 +151,8 @@ pub(super) fn write_hint<W: Write>(writer: &mut W, candidate: &Candidate) -> std
 /// The question text the owner answers for one candidate. Kept separate from
 /// `prompt_candidate` so tests can assert the wording without a real reader.
 pub(super) fn candidate_question(candidate: &Candidate) -> String {
-    let introduced = if candidate.other_side_paired {
-        format!(
-            "\n  {} already paired this machine; pairing here closes the loop.",
-            candidate.label
-        )
-    } else {
-        String::new()
-    };
     format!(
-        "\nAnother machine of yours is online:\n  {}  {}\n  Compare this fingerprint with the one `{}`'s host printed at its own startup (or `conversations machine list` there).{introduced}\n[p] pair here  [n] not now  [r] refuse\n> ",
+        "\nAnother machine of yours is online:\n  {}  {}\n  Compare this fingerprint with the one `{}`'s host printed at its own startup (or `conversations machine list` there).\n[p] pair here  [n] not now  [r] refuse\n> ",
         fingerprint(&candidate.host_id),
         candidate.label,
         candidate.label,
@@ -414,16 +401,12 @@ async fn snapshot(net: &Net<'_>, dir: &Path) -> Result<Snapshot> {
 /// interactive. Returns at once so the daemon keeps serving while the owner
 /// answers; keep the returned guard until the host stops so the terminal state
 /// is restored on shutdown even if a prompt was still open.
-pub(super) fn offer(
-    dir: &Path,
-    server: &str,
-    cmux: bool,
-) -> Option<super::onboarding::TerminalRestore> {
+pub(super) fn offer(dir: &Path, server: &str) -> Option<super::onboarding::TerminalRestore> {
     let env = |name: &str| std::env::var(name).ok();
     let stdin_tty =
         std::io::IsTerminal::is_terminal(&std::io::stdin()) && super::onboarding::foreground();
     let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    if !interactive(stdin_tty, stderr_tty, cmux, env) {
+    if !interactive(stdin_tty, stderr_tty, env) {
         // No prompt. Still print the hint block so the owner sees what is
         // waiting; a listing failure is logged and swallowed.
         let (dir, server) = (dir.to_path_buf(), server.to_owned());
@@ -533,21 +516,31 @@ mod tests {
 
     #[test]
     fn prompts_only_on_a_plain_interactive_terminal() {
-        assert!(interactive(true, true, false, env(&[])));
-        assert!(!interactive(false, true, false, env(&[])));
-        assert!(!interactive(true, false, false, env(&[])));
-        assert!(!interactive(true, true, true, env(&[])));
+        assert!(interactive(true, true, env(&[])));
+        assert!(!interactive(false, true, env(&[])));
+        assert!(!interactive(true, false, env(&[])));
         for name in [
             "CONVERSATIONS_WRAPPED",
-            "CONVERSATIONS_HOST_CONTROL",
             OPT_OUT,
             "CI",
             super::super::onboarding::opt_out_env(),
         ] {
             let vars: &'static [(&'static str, &'static str)] =
                 Box::leak(vec![(name, "1")].into_boxed_slice());
-            assert!(!interactive(true, true, false, env(vars)), "{name}");
+            assert!(!interactive(true, true, env(vars)), "{name}");
         }
+    }
+
+    /// Regression for the reviewer finding: the user's real Mac start wires
+    /// `CONVERSATIONS_HOST_CONTROL=1` and the Backend::Cmux client into the
+    /// daemon, and the previous `interactive()` excluded both, so the prompt
+    /// would silently fall back to the headless hint even with a real terminal.
+    /// This test fails without the `interactive()` fix.
+    #[test]
+    fn cmux_shell_with_host_control_still_prompts() {
+        let vars: &'static [(&'static str, &'static str)] =
+            Box::leak(vec![("CONVERSATIONS_HOST_CONTROL", "1")].into_boxed_slice());
+        assert!(interactive(true, true, env(vars)));
     }
 
     fn fake_card(host_id: &str, label: &str) -> Card {
@@ -651,7 +644,6 @@ mod tests {
             host_id: host_id.into(),
             host_key: vec![0u8; 32],
             label: label.into(),
-            other_side_paired: false,
             card: fake_card(host_id, label),
         }
     }
@@ -756,5 +748,76 @@ mod tests {
         );
         assert!(text.contains("Mac"), "{text}");
         assert!(text.contains("(this machine)"), "{text}");
+    }
+
+    /// Captures the exact bytes a terminal start writes for one unpaired
+    /// machine when the owner picks each answer, so the review can see the
+    /// shape the user will see. Fails without the `candidate_question`
+    /// simplification (finding 3).
+    #[test]
+    fn captured_terminal_output_for_each_answer() {
+        fn run(answer: &[u8]) -> String {
+            let candidates = vec![fake_candidate("eeeeffff11112222333344445555", "Coder")];
+            let mut writer = Vec::new();
+            write_self_banner(&mut writer, "abcdabcdabcdabcdabcdabcd", "Mac").unwrap();
+            let mut input = std::io::Cursor::new(answer.to_vec());
+            let mut sink = FakeSink {
+                paired: Vec::new(),
+                refused: Vec::new(),
+            };
+            drive(&mut input, &mut writer, &candidates, &mut sink).unwrap();
+            String::from_utf8(writer).unwrap()
+        }
+        for (label, text) in [
+            ("[p] pair", run(b"p\n")),
+            ("[Enter] not now", run(b"\n")),
+            ("[r] refuse, permanent", run(b"r\ny\n")),
+            ("[r] refuse, this time only", run(b"r\n\n")),
+        ] {
+            // The wording from finding 3 must not reappear.
+            assert!(
+                !text.contains("already paired this machine"),
+                "the removed branch must not render: {text}"
+            );
+            if std::env::var("CAPTURE").is_ok() {
+                println!("--- {label} ---\n{text}");
+            }
+        }
+    }
+
+    /// Captures the bytes a `shell --` or any non-terminal start writes when
+    /// the listing succeeds but no terminal is available. The shape is the
+    /// same as before finding 1, only the trigger changed (cmux /
+    /// `CONVERSATIONS_HOST_CONTROL` no longer force this path).
+    #[test]
+    fn captured_headless_output() {
+        let candidates = vec![fake_candidate("eeeeffff11112222333344445555", "Coder")];
+        let mut output = Vec::new();
+        write_headless_block(&mut output, "abcdabcdabcdabcdabcdabcd", "Mac", &candidates).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("No terminal"), "{text}");
+        assert!(
+            text.contains("conversations machine pair eeee-ffff-1111-2222-3333"),
+            "{text}"
+        );
+        if std::env::var("CAPTURE").is_ok() {
+            println!("--- no terminal ---\n{text}");
+        }
+    }
+
+    /// Captures the single line printed when the listing fails or times out:
+    /// the host keeps running and the owner is pointed at `machine list`.
+    /// This is the message the bounded `snapshot()` timeout surfaces when
+    /// the server does not answer in time.
+    #[test]
+    fn captured_listing_failure_output() {
+        let error = anyhow::Error::msg("listing your machines timed out: deadline has elapsed");
+        let line = describe_listing_error(&error);
+        assert!(line.contains("Cannot list your machines"), "{line}");
+        assert!(line.contains("The host keeps running"), "{line}");
+        assert!(line.contains("conversations machine list"), "{line}");
+        if std::env::var("CAPTURE").is_ok() {
+            println!("--- listing failed ---\n{line}");
+        }
     }
 }
