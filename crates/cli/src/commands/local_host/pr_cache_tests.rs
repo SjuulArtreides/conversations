@@ -274,7 +274,15 @@ fn record_target(store: &mut Store, session: &str) {
     authority.epoch = store.current_epoch(&authority, now_secs()).unwrap();
     assert!(authority.epoch.is_some());
     store
-        .record_pr_target(session, "octo", "repo", 7, Some(&authority), now_secs())
+        .record_pr_target(
+            session,
+            "octo",
+            "repo",
+            7,
+            Some(&authority),
+            &std::collections::HashSet::new(),
+            now_secs(),
+        )
         .unwrap();
 }
 

@@ -57,22 +57,18 @@ pub fn resolve_db_path(explicit: Option<&Path>) -> Result<PathBuf> {
         return validate_db_path(PathBuf::from(path));
     }
 
+    let binary = locate_opencode_binary()?;
     let mut rejected = Vec::new();
     for args in DB_PATH_COMMANDS {
-        let output = Command::new("opencode")
+        let output = Command::new(&binary)
             .args(args)
             .output()
-            .with_context(|| {
-                format!(
-                    "running `opencode {}` (is OpenCode on PATH?)",
-                    args.join(" ")
-                )
-            })?;
+            .with_context(|| format!("running `{} {}`", binary.display(), args.join(" ")))?;
         match parse_db_path_output(&String::from_utf8_lossy(&output.stdout)) {
             // Existence is checked separately so a known-but-missing database
             // reports its path rather than looking like a failed lookup.
             Some(path) => return validate_db_path(path),
-            None => rejected.push(format!("`opencode {}`", args.join(" "))),
+            None => rejected.push(format!("`{} {}`", binary.display(), args.join(" "))),
         }
     }
 
@@ -81,6 +77,70 @@ pub fn resolve_db_path(explicit: Option<&Path>) -> Result<PathBuf> {
          Set --opencode-db or OPENCODE_DB.",
         rejected.join(" and ")
     )
+}
+
+fn locate_opencode_binary() -> Result<PathBuf> {
+    locate_opencode_binary_in(
+        std::env::var_os("CONVERSATIONS_OPENCODE_BIN"),
+        std::env::var_os("PATH"),
+        dirs::home_dir(),
+        executable_file,
+    )
+}
+
+/// Find `opencode` for subcommands launched by the host. Hosts started under
+/// cmux often inherit a bare PATH, so a login-shell lookup is not enough.
+/// Honor an explicit override, then PATH, then `~/.opencode/bin/opencode` —
+/// the installer default that `opencode_bridge::prepare` and
+/// `local_host::migration` already fall back to.
+fn locate_opencode_binary_in(
+    explicit: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    executable: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    if let Some(value) = explicit.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(value);
+        if executable(&path) {
+            return Ok(path);
+        }
+        anyhow::bail!(
+            "CONVERSATIONS_OPENCODE_BIN points at a path that is not an executable file: {}",
+            path.display()
+        );
+    }
+    if let Some(found) = path
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("opencode"))
+        .find(|candidate| executable(candidate))
+    {
+        return Ok(found);
+    }
+    if let Some(home) = home {
+        let candidate = home.join(".opencode/bin/opencode");
+        if executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "could not locate the `opencode` binary; put it on PATH, install it under \
+         ~/.opencode/bin, or point CONVERSATIONS_OPENCODE_BIN at it"
+    )
+}
+
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// Accept stdout only when it is a single absolute path, which is what both
@@ -657,5 +717,74 @@ mod tests {
             panic!("expected the file part to remain visible as other content");
         };
         assert_eq!(part["url"], large_url);
+    }
+
+    #[test]
+    fn opencode_binary_lookup_falls_back_past_a_bare_path_to_home_installs() {
+        use std::ffi::OsString;
+        let home = tempfile::tempdir().unwrap();
+        let opencode_home = home.path().join(".opencode/bin/opencode");
+        let path_dir = tempfile::tempdir().unwrap();
+        let on_path = path_dir.path().join("opencode");
+        let fake_bin = home.path().join("random/opencode-installed-here");
+        let real = std::collections::HashSet::<PathBuf>::new();
+        // cmux-backed host: nothing on PATH.
+        let empty_path = Some(OsString::from(""));
+        assert!(
+            locate_opencode_binary_in(None, empty_path.clone(), Some(home.path().into()), |p| real
+                .contains(p))
+            .is_err(),
+            "nothing installed anywhere, so lookup must fail with the install hint"
+        );
+
+        // ~/.opencode/bin/opencode is the installer's default; recognise it.
+        let present: std::collections::HashSet<PathBuf> =
+            [opencode_home.clone()].into_iter().collect();
+        assert_eq!(
+            locate_opencode_binary_in(None, empty_path.clone(), Some(home.path().into()), |p| {
+                present.contains(p)
+            },)
+            .unwrap(),
+            opencode_home
+        );
+
+        // PATH wins over the HOME fallback when present.
+        let present: std::collections::HashSet<PathBuf> = [on_path.clone(), opencode_home.clone()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            locate_opencode_binary_in(
+                None,
+                Some(path_dir.path().as_os_str().to_owned()),
+                Some(home.path().into()),
+                |p| present.contains(p),
+            )
+            .unwrap(),
+            on_path
+        );
+
+        // CONVERSATIONS_OPENCODE_BIN wins over every other source, and a bad
+        // override must fail loudly rather than silently falling back.
+        let present: std::collections::HashSet<PathBuf> =
+            [on_path.clone(), fake_bin.clone()].into_iter().collect();
+        assert_eq!(
+            locate_opencode_binary_in(
+                Some(fake_bin.as_os_str().to_owned()),
+                Some(path_dir.path().as_os_str().to_owned()),
+                Some(home.path().into()),
+                |p| present.contains(p),
+            )
+            .unwrap(),
+            fake_bin
+        );
+        let error = locate_opencode_binary_in(
+            Some(home.path().join("missing").as_os_str().to_owned()),
+            Some(path_dir.path().as_os_str().to_owned()),
+            Some(home.path().into()),
+            |p| present.contains(p),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("CONVERSATIONS_OPENCODE_BIN"));
     }
 }

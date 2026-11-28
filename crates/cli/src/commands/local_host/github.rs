@@ -713,26 +713,8 @@ fn sync_recorded_inner(
             .session(session)?
             .is_some()
     {
-        let history = super::history::History::open(dir)?;
-        for url in history.prs(session)? {
-            let Some((owner, repo, number)) =
-                conversations_core::terminal_prs::parse_canonical(&url)
-            else {
-                continue;
-            };
-            if super::pr_metadata::is_unlinked(dir, session, &owner, &repo, number)? {
-                continue;
-            }
-            // Preserve existing rows, including revoked signed provenance.
-            if let Err(error) = super::authz::store::Store::open(dir)?.discover_pr_target(
-                session,
-                &owner,
-                &repo,
-                number,
-                super::authz::store::now_secs(),
-            ) {
-                eprintln!("PR discovery {owner}/{repo}#{number}: {error:#}");
-            }
+        if let Err(error) = reconcile_from_transcript(dir, session) {
+            eprintln!("PR discovery {session}: {error:#}");
         }
     }
     let targets = super::authz::pr_poll_candidates(dir, session, explicit)?;
@@ -881,6 +863,83 @@ fn fingerprint_of(status: &gh::PrStatus, comments: &[gh::PrComment]) -> String {
         }),
         serde_json::to_value(comments).expect("PR comments serialize"),
     )
+}
+
+/// Reconcile `session`'s discovered PR targets to the pull requests its
+/// transcript currently mentions. Must be callable repeatedly without side
+/// effects when neither the transcript nor the host state changed (the
+/// property the per-URL `discover_pr_target` loop lacked — it evicted a
+/// tracked row only to rediscover it on the next pass, rotating the set and
+/// resetting per-target polling state on every rotation).
+///
+/// Visible to tests so the discovery pass can be exercised without the full
+/// `sync_recorded` stack (which also opens `gh`). The caller inside
+/// `sync_recorded_inner` only runs this for locally-managed sessions.
+pub(super) fn reconcile_from_transcript(dir: &Path, session: &str) -> Result<()> {
+    let history = super::history::History::open(dir)?;
+    // Compute the liveness set once per pass. Used by the store to decide
+    // whether the asker may drain a non-live session's row under the
+    // per-host cap.
+    let live_sessions = super::protocol::live_session_ids_sync(dir);
+    let mut desired: Vec<(String, String, i64)> = Vec::new();
+    for url in history.prs(session)? {
+        let Some((owner, repo, number)) = conversations_core::terminal_prs::parse_canonical(&url)
+        else {
+            continue;
+        };
+        if super::pr_metadata::is_unlinked(dir, session, &owner, &repo, number)? {
+            continue;
+        }
+        desired.push((owner, repo, number));
+    }
+    let outcome = super::authz::store::Store::open(dir)?.reconcile_discovered_pr_targets(
+        session,
+        &desired,
+        &live_sessions,
+        super::authz::store::now_secs(),
+    )?;
+    for drained in &outcome.drained {
+        log_pr_target_drained(session, drained);
+    }
+    if outcome.host_cap_skipped > 0 {
+        eprintln!(
+            "PR discovery {session}: per-host cap reached, {skipped} pull request(s) from this \
+             session's transcript are not currently tracked (no non-live session had a \
+             discovered row to drain)",
+            skipped = outcome.host_cap_skipped,
+        );
+    }
+    Ok(())
+}
+
+/// One stderr line per cross-session drain, describing which limit was felt
+/// and which row was dropped so a user inspecting host logs can trace why
+/// their newest PR displaced an older one. Kept in github.rs so the
+/// automatic discovery path has the same wording as the signed path in
+/// authz::mod. The per-session bookkeeping (which rows a session's own
+/// discovered set gains or loses as its transcript grows) stays silent —
+/// those are transient and always a stable function of the transcript.
+fn log_pr_target_drained(session: &str, evicted: &super::authz::store::PrTargetEviction) {
+    let limit = match evicted.limit {
+        super::authz::store::PrTargetLimit::PerSession => "per-session cap",
+        super::authz::store::PrTargetLimit::PerHost => "per-host cap",
+    };
+    let live = if evicted.was_live { "live" } else { "idle" };
+    let kind = if evicted.was_signed {
+        "signed"
+    } else {
+        "discovered"
+    };
+    eprintln!(
+        "PR discovery for {session}: {limit} reached, dropped 1 target \
+         ({kind}, {live} session {other_session}, {other_owner}/{other_repo}#{other_number}, \
+         added_at={added_at}) from 1 session to make room",
+        other_session = evicted.session,
+        other_owner = evicted.owner,
+        other_repo = evicted.repo,
+        other_number = evicted.number,
+        added_at = evicted.added_at,
+    );
 }
 
 #[cfg(test)]

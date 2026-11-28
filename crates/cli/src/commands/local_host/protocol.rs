@@ -136,6 +136,29 @@ pub async fn wrapper_alive(dir: &std::path::Path, id: &str) -> bool {
     wrapper_owners(dir, id).await.is_some()
 }
 
+/// Sync best-effort liveness scan: the ids of every session whose wrapper lock
+/// in `dir/wrappers/` is currently held. Returns an empty set if the directory
+/// is absent or unreadable. A wrapper that exited (`Released`) or never wrote
+/// a lock file (legacy, pre-liveness-lock wrappers) does NOT appear here; the
+/// caller must tolerate that any such session is treated as not-live.
+pub fn live_session_ids_sync(dir: &std::path::Path) -> std::collections::HashSet<String> {
+    let mut live = std::collections::HashSet::new();
+    let Ok(read) = std::fs::read_dir(dir.join("wrappers")) else {
+        return live;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        let Some(file) = name.to_str() else { continue };
+        let Some(id) = file.strip_suffix(".lock") else {
+            continue;
+        };
+        if matches!(locked_wrapper_owner(dir, id), LockProbe::Held(_)) {
+            live.insert(id.to_owned());
+        }
+    }
+    live
+}
+
 /// The pids of live wrappers for `id`; empty when one is alive but its pid is
 /// unknown. `None` when no wrapper is running.
 pub async fn wrapper_owners(dir: &std::path::Path, id: &str) -> Option<Vec<u32>> {
