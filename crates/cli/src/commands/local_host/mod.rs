@@ -13,6 +13,7 @@ pub(crate) mod history;
 mod import;
 mod installer;
 mod linear_metadata;
+mod machine_pairing;
 pub(crate) mod machines;
 mod migration;
 mod onboarding;
@@ -1250,6 +1251,10 @@ pub fn machine(global: &GlobalOpts, args: &MachineArgs) -> Result<()> {
                         "paired, offline"
                     } else if machine.paired {
                         "paired"
+                    } else if machine.refused && machine.card.is_none() {
+                        "refused, offline"
+                    } else if machine.refused {
+                        "refused"
                     } else {
                         "not paired"
                     };

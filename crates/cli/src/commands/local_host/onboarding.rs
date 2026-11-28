@@ -48,6 +48,24 @@ const BROWSER_GRANTS: &[&str] = &[
 const OPT_OUT: &str = "CONVERSATIONS_NO_ONBOARDING";
 const POLL: Duration = Duration::from_secs(2);
 
+/// Name of the onboarding opt-out env, for sibling startup prompts that must
+/// honor it too.
+pub(super) fn opt_out_env() -> &'static str {
+    OPT_OUT
+}
+
+/// Sibling startup prompts (machine pairing) call this to take the same
+/// termios snapshot used for the browser onboarding guard, so the daemon can
+/// restore the terminal on shutdown even if a sibling prompt is still open.
+pub(super) fn capture_terminal() -> Option<TerminalRestore> {
+    // SAFETY: termios is plain data; tcgetattr fully initializes it on success.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+        return None;
+    }
+    Some(TerminalRestore(saved))
+}
+
 /// Whether this host start may prompt. Only a foreground normal-backend host
 /// on a real terminal, never a wrapped, cmux-controlled or scripted one.
 fn interactive(
@@ -85,7 +103,7 @@ fn has_browser_credential(dir: &Path) -> Result<bool> {
 
 /// Restores the terminal if the host stops while a prompt holds it in raw
 /// mode with a hidden cursor (the prompt thread is not joined).
-pub(super) struct TerminalRestore(libc::termios);
+pub(super) struct TerminalRestore(pub(super) libc::termios);
 
 impl Drop for TerminalRestore {
     fn drop(&mut self) {
@@ -100,7 +118,7 @@ impl Drop for TerminalRestore {
 
 /// Whether this process owns the terminal. A backgrounded host (`host &`)
 /// reading stdin would be stopped by SIGTTIN, halting the daemon too.
-fn foreground() -> bool {
+pub(super) fn foreground() -> bool {
     // SAFETY: plain queries about this process and its own descriptor.
     unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
 }
@@ -127,6 +145,11 @@ pub(super) fn offer(dir: &Path, server: &str, cmux: bool) -> Option<TerminalRest
     std::thread::Builder::new()
         .name("browser-onboarding".into())
         .spawn(move || {
+            // Serialize with sibling startup prompts (machine pairing) so the
+            // two threads never fight over the terminal.
+            let _guard = super::machine_pairing::terminal_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Err(error) = run(&dir, &server) {
                 if interrupted(&error) {
                     // Same outcome as Ctrl-C without the prompt: the daemon's

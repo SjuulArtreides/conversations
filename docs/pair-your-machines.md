@@ -25,6 +25,58 @@ machine trusts another only once you pair it.
   operations with, plus the machine's name. Hosts from before this release
   have no card and are not listed.
 
+## Pair at startup (the host walks you through it)
+
+The quickest way, if you already have hosts running on each machine signed in
+to the same account. When a host starts on an interactive terminal it prints
+this machine's fingerprint, then walks you through every other machine on
+your account that is not paired here yet. For each one it shows the other
+machine's fingerprint and asks you to compare it with the fingerprint that
+machine's host printed at its own startup (or `conversations machine list`
+there):
+
+```
+This machine: abcd-abcd-abcd-abcd-abcd  Mac  (this machine)
+
+Another machine of yours is online:
+  eeee-ffff-1111-2222-3333  Coder
+  Compare this fingerprint with the one `Coder`'s host printed at its own
+  startup (or `conversations machine list` there).
+[p] pair here  [n] not now  [r] refuse
+>
+```
+
+- `p` pairs through the same code path as `conversations machine pair`: the
+  machine gets full control of this one, and the pairing is passed on to
+  machines already paired here. Nothing is ever paired without an explicit
+  `p` typed for the exact fingerprint shown.
+- Plain Enter (or EOF) means "not now": the machine is offered again at the
+  next startup. The default on EOF or an empty line is never "pair".
+- `r` refuses this time, then asks whether to refuse permanently. A
+  permanent refusal is bound to that exact identity key (not the name) and
+  the machine is not offered here again until you clear it.
+
+Boot on the other machine next and the same prompt offers this one.
+
+A refused machine stays visible in `conversations machine list` as `refused`
+(or `refused, offline` when it is not online). `conversations machine pair
+<fingerprint>` on it clears the refusal and pairs it, so you can always
+recover from a refusal you did not mean.
+
+When the host runs without a terminal (`tmux new -d`, a service manager, or
+over SSH with no TTY), it prints one hint line per waiting machine instead of
+prompting, and never pairs anything by itself:
+
+```
+This machine: abcd-abcd-abcd-abcd-abcd  Mac  (this machine)
+No terminal: skipping the pairing prompt. 1 unpaired machine(s):
+  eeee-ffff-1111-2222-3333  Coder  (not paired)
+    pair with: conversations machine pair eeee-ffff-1111-2222-3333
+```
+
+Set `CONVERSATIONS_NO_STARTUP_PAIRING=1` to opt out of the prompt and the
+hint block entirely.
+
 ## Pair from your phone (one tap)
 
 This works when your browser already has **full control on every machine**
