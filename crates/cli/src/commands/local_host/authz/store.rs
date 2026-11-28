@@ -39,6 +39,26 @@ pub struct PrTargetEviction {
     pub added_at: i64,
 }
 
+/// Summary of one `reconcile_discovered_pr_targets` call. Empty on a stable
+/// pass so the caller can keep quiet; a non-empty one carries enough detail
+/// for one log line each.
+#[derive(Debug, Clone, Default)]
+pub struct PrTargetsReconciled {
+    /// Rows the asker's discovered set gained (owner, repo, number). Inserts
+    /// start with the default polling schedule.
+    pub added: Vec<(String, String, i64)>,
+    /// Rows the asker's discovered set lost (owner, repo, number). The
+    /// transcript stopped mentioning them, or they fell outside the newest
+    /// `budget` window.
+    pub removed: Vec<(String, String, i64)>,
+    /// Rows dropped from other sessions' discovered sets to make room for
+    /// the asker under the per-host cap. One eviction per element.
+    pub drained: Vec<PrTargetEviction>,
+    /// Count of additions the per-host cap refused. The caller surfaces a
+    /// single "cap reached" line per pass.
+    pub host_cap_skipped: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrTargetLimit {
     /// `PER_SESSION` (20) tracked targets for the asking session.
@@ -2312,6 +2332,194 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(eviction)
+    }
+
+    /// Reconcile the discovered PR targets of `session` to `desired`. A
+    /// repeated call with an unchanged `desired` is a strict no-op: no
+    /// delete, no insert, no reset of `next_poll_at`, `current_delay_secs`
+    /// or `fingerprint`, no `PrTargetEviction` returned. That is what keeps
+    /// the background discovery pass stable when a session's transcript
+    /// mentions more pull requests than the limit — the alternative
+    /// (per-URL `discover_pr_target` in a loop) evicts a tracked row only
+    /// to rediscover it on the next pass, rotating the tracked set and
+    /// wiping per-target backoff state on every rotation.
+    ///
+    /// Rule:
+    ///   * Signed rows are never touched. They count against the per-session
+    ///     limit first; what is left over is the discovered budget.
+    ///   * Discovered budget is `PER_SESSION - signed_count`. The function
+    ///     keeps the *last* `budget` entries of `desired` that are not
+    ///     already present as signed rows. `desired` is expected in the
+    ///     caller's "oldest first, newest last" order, so taking the tail
+    ///     means "the most recently mentioned". That is a stable function
+    ///     of the transcript — the only input to the loop.
+    ///   * Rows for this session's discovered set that fall outside the
+    ///     kept window are deleted. Rows already present AND in the kept
+    ///     window are left exactly as they are (polling state included).
+    ///   * For each addition, the per-host limit is checked once. When the
+    ///     asker is live AND the host is full, one row from a non-live
+    ///     session's discovered set (oldest `added_at`) is drained to make
+    ///     room. When no victim is available, the addition is skipped
+    ///     (the caller logs at most one line per pass, see
+    ///     `host_cap_skipped`), never swapped for a protected row.
+    pub fn reconcile_discovered_pr_targets(
+        &mut self,
+        session: &str,
+        desired: &[(String, String, i64)],
+        live_sessions: &std::collections::HashSet<String>,
+        now: i64,
+    ) -> Result<PrTargetsReconciled> {
+        const PER_SESSION: i64 = 20;
+        const PER_HOST: i64 = 200;
+        let mut outcome = PrTargetsReconciled::default();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // PR discovery is only ever run for a locally-managed session. A
+        // mistake here is a programmer error rather than user input.
+        ensure!(
+            tx.query_row(
+                "SELECT 1 FROM sessions WHERE session_id=?1",
+                params![session],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some(),
+            "PR discovery requires a local session"
+        );
+        type Row = (String, String, i64, Option<String>);
+        let mut stmt = tx.prepare(
+            "SELECT owner, repo, number, kid FROM session_pr_targets WHERE session_id=?1",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map(params![session], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        let signed_keys: std::collections::HashSet<(String, String, i64)> = rows
+            .iter()
+            .filter(|(_, _, _, kid)| kid.is_some())
+            .map(|(o, r, n, _)| (o.clone(), r.clone(), *n))
+            .collect();
+        let discovered_keys: std::collections::HashSet<(String, String, i64)> = rows
+            .iter()
+            .filter(|(_, _, _, kid)| kid.is_none())
+            .map(|(o, r, n, _)| (o.clone(), r.clone(), *n))
+            .collect();
+        let signed_count = i64::try_from(signed_keys.len()).unwrap_or(PER_SESSION);
+        let budget = (PER_SESSION - signed_count).max(0) as usize;
+        // Preserve `desired`'s order (oldest first, newest last) so that the
+        // tail is the most recently mentioned. Deduplicate while preserving
+        // first occurrence; exclude anything already tracked as signed
+        // (signed rows are kept via `signed_keys`, they must not be
+        // re-counted against the discovered budget).
+        let mut seen = std::collections::HashSet::new();
+        let desired_filtered: Vec<(String, String, i64)> = desired
+            .iter()
+            .filter(|key| !signed_keys.contains(*key))
+            .filter(|key| seen.insert((*key).clone()))
+            .cloned()
+            .collect();
+        let start = desired_filtered.len().saturating_sub(budget);
+        let desired_kept: Vec<(String, String, i64)> = desired_filtered[start..].to_vec();
+        let desired_kept_set: std::collections::HashSet<(String, String, i64)> =
+            desired_kept.iter().cloned().collect();
+        // Remove discovered rows that fell out of the kept window. Signed
+        // rows cannot match `kid IS NULL` so they are safe regardless.
+        for key in &discovered_keys {
+            if !desired_kept_set.contains(key) {
+                tx.execute(
+                    "DELETE FROM session_pr_targets
+                     WHERE session_id=?1 AND owner=?2 AND repo=?3 AND number=?4 AND kid IS NULL",
+                    params![session, key.0, key.1, key.2],
+                )?;
+                outcome.removed.push(key.clone());
+            }
+        }
+        // Add each missing row. Check the per-host cap only when adding: a
+        // reconciliation that shrinks never trips it.
+        let asker_is_live = live_sessions.contains(session);
+        for key in &desired_kept {
+            if discovered_keys.contains(key) {
+                continue;
+            }
+            let host_total: i64 =
+                tx.query_row("SELECT COUNT(*) FROM session_pr_targets", [], |r| r.get(0))?;
+            if host_total >= PER_HOST {
+                if asker_is_live {
+                    // Deterministic: oldest added_at first, then session_id,
+                    // then owner/repo/number. Only non-live discovered rows
+                    // qualify; the asker's own (live) session is excluded.
+                    let victim: Option<(String, String, String, i64, i64, bool)> = tx
+                        .query_row(
+                            // SQLite tolerates the `WHERE session_id <> ?1`
+                            // comparison with NULL, but all rows have a
+                            // non-null session_id so no NULL-handling is
+                            // needed.
+                            &format!(
+                                "SELECT session_id, owner, repo, number, added_at, (kid IS NOT NULL)
+                                 FROM session_pr_targets
+                                 WHERE session_id <> ?1 AND kid IS NULL
+                                   AND session_id NOT IN ({placeholders})
+                                 ORDER BY added_at, session_id, owner, repo, number
+                                 LIMIT 1",
+                                placeholders = (0..live_sessions.len())
+                                    .map(|i| format!("?{}", i + 2))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            ),
+                            rusqlite::params_from_iter(
+                                std::iter::once(session.to_string())
+                                    .chain(live_sessions.iter().cloned()),
+                            ),
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    let Some((v_sess, v_owner, v_repo, v_number, v_added, v_signed)) = victim
+                    else {
+                        outcome.host_cap_skipped += 1;
+                        continue;
+                    };
+                    tx.execute(
+                        "DELETE FROM session_pr_targets
+                         WHERE session_id=?1 AND owner=?2 AND repo=?3 AND number=?4",
+                        params![v_sess, v_owner, v_repo, v_number],
+                    )?;
+                    outcome.drained.push(PrTargetEviction {
+                        limit: PrTargetLimit::PerHost,
+                        was_signed: v_signed,
+                        was_live: false,
+                        session: v_sess,
+                        owner: v_owner,
+                        repo: v_repo,
+                        number: v_number,
+                        added_at: v_added,
+                    });
+                } else {
+                    outcome.host_cap_skipped += 1;
+                    continue;
+                }
+            }
+            tx.execute(
+                "INSERT INTO session_pr_targets(session_id, owner, repo, number, added_at,
+                                                kid, dlg, cap, epoch, current_delay_secs)
+                 VALUES(?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, ?6)",
+                params![session, key.0, key.1, key.2, now, PR_POLL_MIN_DELAY_SECS],
+            )?;
+            outcome.added.push(key.clone());
+        }
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Record the outcome of one background-poll pass against one target so

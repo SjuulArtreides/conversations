@@ -2510,6 +2510,348 @@ fn no_limit_hit_means_no_eviction() {
     assert_eq!(pr_target_count(&store, None), 1);
 }
 
+// --- Discovery reconciliation across passes -----------------------------
+//
+// These exercise `reconcile_from_transcript` — the discovery path that
+// sync_recorded_inner runs on every background pass. The old code called
+// `discover_pr_target` once per URL in the session's transcript; any URL
+// beyond the per-session cap evicted a tracked one, and the evicted URL was
+// re-discovered on the next pass, rotating the set and wiping per-target
+// polling state each round. The reconcile function must be a pure function
+// of (transcript, host state): repeated passes change nothing.
+
+fn seed_terminal_prs(dir: &Path, session: &str, urls: &[String]) {
+    let history = super::super::history::History::open(dir).unwrap();
+    history.remember_prs(session, urls).unwrap();
+}
+
+fn pr_urls(count: usize) -> Vec<String> {
+    (1..=count)
+        .map(|n| format!("https://github.com/octo/repo/pull/{n}"))
+        .collect()
+}
+
+/// Snapshot of one tracked row — (owner, repo, number, added_at,
+/// current_delay_secs, fingerprint, kid). Any rotation resets the tail
+/// (added_at onward) to the column defaults, so comparing whole tuples
+/// across passes catches it.
+type PrSnapshotRow = (
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+/// Snapshot the tracked rows for `session` the way a user would see them in
+/// the rail, with the backoff state that would be reset on any rotation.
+fn session_pr_snapshot(store: &Store, session: &str) -> Vec<PrSnapshotRow> {
+    let mut stmt = store
+        .connection()
+        .prepare(
+            "SELECT owner, repo, number, added_at, current_delay_secs, fingerprint, kid
+             FROM session_pr_targets WHERE session_id=?1
+             ORDER BY owner, repo, number",
+        )
+        .unwrap();
+    stmt.query_map([session], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        ))
+    })
+    .unwrap()
+    .map(std::result::Result::unwrap)
+    .collect()
+}
+
+/// Simulate background-poll outcomes so that each row's `next_poll_at`,
+/// `current_delay_secs` and `fingerprint` carry non-default values. A
+/// discovery-driven re-insert would reset these; asserting they survive is
+/// how the stability test catches rotation.
+fn drift_polling_state(store: &mut Store, session: &str) {
+    let rows: Vec<(String, String, i64)> = session_pr_snapshot(store, session)
+        .into_iter()
+        .map(|(o, r, n, _, _, _, _)| (o, r, n))
+        .collect();
+    for (i, (o, r, n)) in rows.into_iter().enumerate() {
+        let fp = format!("fp-{i}");
+        store
+            .apply_pr_poll_outcome(session, &o, &r, n, Some(&fp), false, store::now_secs())
+            .unwrap();
+    }
+}
+
+/// 25 pull requests in a session's transcript cause the old code to rotate a
+/// different 5 on every background pass, resetting polling state each time.
+/// After the fix the first pass converges and passes two and three change
+/// nothing.
+#[test]
+fn transcript_longer_than_per_session_cap_is_stable_across_discovery_passes() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = "88888888-0000-0000-0000-000000000008";
+    insert_local_session(&mut store, dir.path(), session);
+    seed_terminal_prs(dir.path(), session, &pr_urls(25));
+    drop(store);
+    // Pass 1 converges to the newest 20 URLs of the transcript and drifts
+    // the per-target polling state so a later re-insert would be loud.
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session).unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(pr_target_count(&store, Some(session)), 20);
+    let numbers: Vec<i64> = session_pr_snapshot(&store, session)
+        .into_iter()
+        .map(|row| row.2)
+        .collect();
+    // "Newest" = last in rowid order = highest PR numbers 6..=25.
+    assert_eq!(numbers, (6..=25).collect::<Vec<_>>());
+    drift_polling_state(&mut store, session);
+    let after_pass_one = session_pr_snapshot(&store, session);
+    drop(store);
+    // Pass 2 and 3 must observe no churn whatsoever.
+    for _ in 0..2 {
+        crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session)
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            session_pr_snapshot(&store, session),
+            after_pass_one,
+            "repeated discovery pass must not touch the tracked rows or their polling state",
+        );
+    }
+}
+
+/// Two live sessions whose transcripts together want more than the host
+/// cap: discovery still converges to a stable set across passes.
+#[test]
+fn host_wide_discovery_is_stable_when_live_sessions_exceed_the_cap() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    // Seed eight non-live sessions with 20 discovered rows each so the host
+    // starts exactly at the per-host cap (160 + 40 live = well over).
+    let non_live: Vec<String> = (0..8)
+        .map(|i| format!("bbbbbbbb-0000-0000-0000-00000000000{i}"))
+        .collect();
+    for (s, sid) in non_live.iter().enumerate() {
+        insert_local_session(&mut store, dir.path(), sid);
+        for n in 0..20 {
+            let added_at = (s as i64) * 10_000 + n;
+            seed_pr_target_row(&mut store, sid, "octo", "repo", n + 1, added_at, false);
+        }
+    }
+    assert_eq!(pr_target_count(&store, None), 160);
+    // Two live sessions each with a transcript of 21 PRs — deliberately
+    // disjoint URLs so both want fresh inserts.
+    let live_a = "aaaaaaaa-0000-0000-0000-00000000aaaa";
+    let live_b = "aaaaaaaa-0000-0000-0000-00000000bbbb";
+    insert_local_session(&mut store, dir.path(), live_a);
+    insert_local_session(&mut store, dir.path(), live_b);
+    seed_terminal_prs(
+        dir.path(),
+        live_a,
+        &(1..=21)
+            .map(|n| format!("https://github.com/octo/alpha/pull/{n}"))
+            .collect::<Vec<_>>(),
+    );
+    seed_terminal_prs(
+        dir.path(),
+        live_b,
+        &(1..=21)
+            .map(|n| format!("https://github.com/octo/beta/pull/{n}"))
+            .collect::<Vec<_>>(),
+    );
+    drop(store);
+    // Mark the two sessions as live by taking their wrapper locks (the
+    // discovery function reads `live_session_ids_sync` at the start of
+    // every pass).
+    std::fs::create_dir_all(dir.path().join("wrappers")).unwrap();
+    let _lock_a = take_wrapper_lock(dir.path(), live_a);
+    let _lock_b = take_wrapper_lock(dir.path(), live_b);
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), live_a).unwrap();
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), live_b).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        pr_target_count(&store, None),
+        200,
+        "host total never exceeds the per-host cap"
+    );
+    let mut store = Store::open(dir.path()).unwrap();
+    drift_polling_state(&mut store, live_a);
+    drift_polling_state(&mut store, live_b);
+    let after_a = session_pr_snapshot(&store, live_a);
+    let after_b = session_pr_snapshot(&store, live_b);
+    let after_non_live_totals: Vec<i64> = non_live
+        .iter()
+        .map(|s| pr_target_count(&store, Some(s)))
+        .collect();
+    drop(store);
+    for _ in 0..2 {
+        crate::commands::local_host::github::reconcile_from_transcript(dir.path(), live_a).unwrap();
+        crate::commands::local_host::github::reconcile_from_transcript(dir.path(), live_b).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(session_pr_snapshot(&store, live_a), after_a);
+        assert_eq!(session_pr_snapshot(&store, live_b), after_b);
+        let totals: Vec<i64> = non_live
+            .iter()
+            .map(|s| pr_target_count(&store, Some(s)))
+            .collect();
+        assert_eq!(
+            totals, after_non_live_totals,
+            "non-live sessions must not oscillate: a drained row stays drained",
+        );
+        assert_eq!(pr_target_count(&store, None), 200);
+    }
+}
+
+/// A non-live session's discovered rows drain when a live session wants a
+/// new pull request and the host is at the cap — repeated passes keep the
+/// drained row drained.
+#[test]
+fn non_live_sessions_drain_for_a_live_session_but_do_not_rotate() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let non_live = "11111111-0000-0000-0000-000000000001";
+    insert_local_session(&mut store, dir.path(), non_live);
+    for n in 0..200i64 {
+        seed_pr_target_row(&mut store, non_live, "octo", "repo", n + 1, n, false);
+    }
+    assert_eq!(pr_target_count(&store, None), 200);
+    let live = "22222222-0000-0000-0000-000000000002";
+    insert_local_session(&mut store, dir.path(), live);
+    seed_terminal_prs(
+        dir.path(),
+        live,
+        &[String::from("https://github.com/octo/other/pull/42")],
+    );
+    drop(store);
+    std::fs::create_dir_all(dir.path().join("wrappers")).unwrap();
+    let _lock = take_wrapper_lock(dir.path(), live);
+    for _ in 0..3 {
+        crate::commands::local_host::github::reconcile_from_transcript(dir.path(), live).unwrap();
+    }
+    let store = Store::open(dir.path()).unwrap();
+    assert!(pr_target_exists(&store, live, "octo", "other", 42));
+    assert_eq!(pr_target_count(&store, None), 200);
+    assert_eq!(
+        pr_target_count(&store, Some(non_live)),
+        199,
+        "exactly one row drains, and only once — repeated passes do not drain more",
+    );
+}
+
+/// A signed target that sits inside the per-session cap stays put across
+/// discovery passes and never causes a discovery-driven rotation. The
+/// signed row evicts an older discovered one; the next pass must not try
+/// to bring it back.
+#[test]
+fn signed_target_at_the_session_cap_survives_discovery_without_rotation() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = "33333333-0000-0000-0000-000000000003";
+    insert_local_session(&mut store, dir.path(), session);
+    seed_terminal_prs(dir.path(), session, &pr_urls(25));
+    drop(store);
+    // Pass 1 — fills the session's discovered set with URLs 6..=25.
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session).unwrap();
+    // The user signs a pr.sync for a 26th URL not in the transcript. That
+    // goes through `record_pr_target` — which evicts one discovered row
+    // (the oldest), the signed-admission rule.
+    let mut store = Store::open(dir.path()).unwrap();
+    let owner = Signer::new();
+    enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let authority = super::cutover::Authority {
+        kid: owner.kid.clone(),
+        dlg: None,
+        session: session.into(),
+        cap: Cap::SessionWrite.as_str().into(),
+        epoch: None,
+        exp: None,
+    };
+    let live: std::collections::HashSet<String> = [session.to_string()].into();
+    store
+        .record_pr_target(session, "octo", "signed", 999, Some(&authority), &live, 0)
+        .unwrap()
+        .expect("per-session cap forces eviction of one discovered row");
+    assert!(pr_target_exists(&store, session, "octo", "signed", 999));
+    drift_polling_state(&mut store, session);
+    let after_sign = session_pr_snapshot(&store, session);
+    drop(store);
+    // Discovery pass after the sign MUST NOT try to bring back the
+    // discovered row the sign displaced.
+    for _ in 0..3 {
+        crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session)
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            session_pr_snapshot(&store, session),
+            after_sign,
+            "discovery after a signed insert must not rotate the row it displaced",
+        );
+    }
+}
+
+/// A newly mentioned PR in a long session enters the tracked set, and the
+/// one that leaves is the one the rule names (the oldest tracked
+/// discovered row — the lowest PR number that was previously inside the
+/// newest-20 window).
+#[test]
+fn newly_mentioned_pull_request_enters_the_rail_and_oldest_leaves() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = "44444444-0000-0000-0000-000000000004";
+    insert_local_session(&mut store, dir.path(), session);
+    seed_terminal_prs(dir.path(), session, &pr_urls(25));
+    drop(store);
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session).unwrap();
+    // The agent emits a new URL; `history.remember_prs` appends it.
+    let new_url = String::from("https://github.com/octo/repo/pull/777");
+    seed_terminal_prs(dir.path(), session, &[new_url]);
+    crate::commands::local_host::github::reconcile_from_transcript(dir.path(), session).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let numbers: Vec<i64> = session_pr_snapshot(&store, session)
+        .into_iter()
+        .map(|row| row.2)
+        .collect();
+    // Rule: keep the newest 20 by transcript rowid order. The oldest of the
+    // previously kept window (PR 6) leaves; the just-appended PR 777 enters.
+    assert!(numbers.contains(&777), "newly mentioned PR must appear");
+    assert!(
+        !numbers.contains(&6),
+        "the oldest row in the previous window leaves",
+    );
+    assert_eq!(numbers.len(), 20);
+}
+
+/// Hold a wrapper-lock file open on `dir/wrappers/<session>.lock` so
+/// `live_session_ids_sync` reports `session` as live. Dropping the handle
+/// releases the lock. The lock format matches the wrapper's
+/// `LockProbe::Held` check in `protocol.rs`.
+fn take_wrapper_lock(dir: &Path, session: &str) -> std::fs::File {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    let path = dir.join("wrappers").join(format!("{session}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "could not take the wrapper lock");
+    // Write our pid so the wrapper owner probe can read it.
+    use std::io::Write;
+    let mut file_ref = &file;
+    writeln!(file_ref, "{}", std::process::id()).unwrap();
+    file
+}
+
 /// `clear_machine_refusal` reports whether a row was removed.
 #[test]
 fn clearing_a_refusal_reports_whether_anything_was_removed() {
