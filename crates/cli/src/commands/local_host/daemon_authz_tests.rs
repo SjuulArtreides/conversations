@@ -5156,7 +5156,7 @@ exit 0
             crate::commands::local_host::daemon::pr_poll_once(&w.host).await;
             assert_eq!(gh_calls(&calls).len(), before_poll, "manual refresh must postpone immediate background gh");
             rusqlite::Connection::open(w.dir().join("authz.db")).unwrap().execute("UPDATE session_pr_targets SET next_poll_at=0 WHERE session_id=?1", [A]).unwrap();
-            Store::open(w.dir()).unwrap().record_pr_target(B, "bee", "hive", 3, None, now_secs()).unwrap();
+            Store::open(w.dir()).unwrap().record_pr_target(B, "bee", "hive", 3, None, &std::collections::HashSet::new(), now_secs()).unwrap();
             w.host.sessions.lock().unwrap().remove(B);
             crate::commands::local_host::daemon::pr_poll_once(&w.host).await;
             let polled = gh_calls(&calls);

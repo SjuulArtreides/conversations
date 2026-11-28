@@ -714,11 +714,10 @@ fn sync_recorded_inner(
             .is_some()
     {
         let history = super::history::History::open(dir)?;
-        // The per-session cap is a steady state, not a per-poll surprise: a long
-        // session with many referenced PRs hits it every time we rescan history.
-        // Collapse that noise into one line per sync pass, keeping unexpected
-        // failures (parse errors, locked DB) visible with the target name.
-        let mut cap_hit_logged = false;
+        // Compute the liveness set once per sync pass. Each discovery insert
+        // will use it if the per-session or per-host cap forces eviction;
+        // scanning per URL would multiply filesystem probes needlessly.
+        let live_sessions = super::protocol::live_session_ids_sync(dir);
         for url in history.prs(session)? {
             let Some((owner, repo, number)) =
                 conversations_core::terminal_prs::parse_canonical(&url)
@@ -728,24 +727,25 @@ fn sync_recorded_inner(
             if super::pr_metadata::is_unlinked(dir, session, &owner, &repo, number)? {
                 continue;
             }
-            // Preserve existing rows, including revoked signed provenance.
-            if let Err(error) = super::authz::store::Store::open(dir)?.discover_pr_target(
+            // Preserve existing rows, including revoked signed provenance. The
+            // store itself evicts an old non-live, discovered target when a
+            // limit is hit; a remaining refusal only happens when every victim
+            // is protected and is surfaced per-target.
+            match super::authz::store::Store::open(dir)?.discover_pr_target(
                 session,
                 &owner,
                 &repo,
                 number,
+                &live_sessions,
                 super::authz::store::now_secs(),
             ) {
-                if is_tracked_pr_cap_error(&error) {
-                    if !cap_hit_logged {
-                        eprintln!(
-                            "PR discovery session {session}: tracked pull request cap reached; new PRs from transcript history will not be added until some are unlinked"
-                        );
-                        cap_hit_logged = true;
-                    }
-                    continue;
+                Ok(None) => {}
+                Ok(Some(evicted)) => {
+                    log_pr_target_evicted(session, &owner, &repo, number, &evicted);
                 }
-                eprintln!("PR discovery {owner}/{repo}#{number}: {error:#}");
+                Err(error) => {
+                    eprintln!("PR discovery {owner}/{repo}#{number}: {error:#}");
+                }
             }
         }
     }
@@ -897,14 +897,37 @@ fn fingerprint_of(status: &gh::PrStatus, comments: &[gh::PrComment]) -> String {
     )
 }
 
-/// The exact string `record_pr_target_inner` emits when PER_SESSION or PER_HOST
-/// is full. We treat it as a caller-visible signal, not a fatal: the caller
-/// collapses it into a single per-pass log so that a session that stays at the
-/// cap does not spam the host terminal every poll.
-fn is_tracked_pr_cap_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string().contains("too many tracked pull requests"))
+/// One stderr line per eviction, describing which limit was felt and which
+/// row was dropped so a user inspecting host logs can trace why their newest
+/// PR displaced an older one. Kept in github.rs so the automatic discovery
+/// path has the same wording as the signed path in authz::mod.
+fn log_pr_target_evicted(
+    session: &str,
+    owner: &str,
+    repo: &str,
+    number: i64,
+    evicted: &super::authz::store::PrTargetEviction,
+) {
+    let limit = match evicted.limit {
+        super::authz::store::PrTargetLimit::PerSession => "per-session cap",
+        super::authz::store::PrTargetLimit::PerHost => "per-host cap",
+    };
+    let live = if evicted.was_live { "live" } else { "idle" };
+    let kind = if evicted.was_signed {
+        "signed"
+    } else {
+        "discovered"
+    };
+    eprintln!(
+        "PR discovery {owner}/{repo}#{number} for {session}: {limit} reached, dropped 1 target \
+         ({kind}, {live} session {other_session}, {other_owner}/{other_repo}#{other_number}, \
+         added_at={added_at}) from 1 session to make room",
+        other_session = evicted.session,
+        other_owner = evicted.owner,
+        other_repo = evicted.repo,
+        other_number = evicted.number,
+        added_at = evicted.added_at,
+    );
 }
 
 #[cfg(test)]
@@ -944,27 +967,5 @@ mod tests {
         }
         assert!(comment_argv("o", "r", 1, "  ", None).is_err());
         assert!(comment_argv("o", "r", 1, "x", Some(0)).is_err());
-    }
-
-    #[test]
-    fn tracked_pr_cap_is_recognised_but_unrelated_errors_still_log() {
-        assert!(is_tracked_pr_cap_error(&anyhow::anyhow!(
-            "too many tracked pull requests"
-        )));
-        // The predicate walks the full error chain so wrapping context does not
-        // make the caller miss the cap signal and repeatedly log it per URL.
-        let wrapped = anyhow::anyhow!("too many tracked pull requests")
-            .context("while recording session_pr_targets row");
-        assert!(is_tracked_pr_cap_error(&wrapped));
-        for other in [
-            "PR discovery requires a local session",
-            "sqlite is locked",
-            "invalid pull request target",
-        ] {
-            assert!(
-                !is_tracked_pr_cap_error(&anyhow::anyhow!(other.to_string())),
-                "misclassified {other}"
-            );
-        }
     }
 }

@@ -1882,11 +1882,12 @@ fn pr_poll_backoff_grows_until_a_change_and_isolates_per_target() {
             .unwrap()
     };
 
+    let live = std::collections::HashSet::new();
     store
-        .record_pr_target(SESSION, "octo", "repo", 7, Some(&authority), now)
+        .record_pr_target(SESSION, "octo", "repo", 7, Some(&authority), &live, now)
         .unwrap();
     store
-        .record_pr_target(SESSION, "octo", "repo", 8, Some(&authority), now)
+        .record_pr_target(SESSION, "octo", "repo", 8, Some(&authority), &live, now)
         .unwrap();
 
     // Both targets are due immediately on first record.
@@ -1980,7 +1981,7 @@ fn pr_poll_backoff_grows_until_a_change_and_isolates_per_target() {
     // last-seen fingerprint so the next poll fires immediately at the floor.
     let later = t + 10;
     store
-        .record_pr_target(SESSION, "octo", "repo", 7, Some(&authority), later)
+        .record_pr_target(SESSION, "octo", "repo", 7, Some(&authority), &live, later)
         .unwrap();
     let (delta, delay, fp) = state(&store, 7, later);
     assert_eq!(
@@ -2003,7 +2004,7 @@ fn pr_poll_backoff_grows_until_a_change_and_isolates_per_target() {
         .apply_pr_poll_outcome(SESSION, "octo", "repo", 8, Some("fp-8"), false, later)
         .unwrap();
     store
-        .record_pr_target(SESSION, "octo", "repo", 9, Some(&authority), later)
+        .record_pr_target(SESSION, "octo", "repo", 9, Some(&authority), &live, later)
         .unwrap();
     let (delta_9, delay_9, fp_9) = state(&store, 9, later);
     assert_eq!(
@@ -2177,6 +2178,336 @@ fn refusal_binds_to_identity_key_not_label() {
         !refused_ids.contains(&super::envelope::key_id(&new_key.public)),
         "a new key under the same label must be a fresh candidate"
     );
+}
+
+// --- Pull-request target eviction ---------------------------------------
+//
+// The brief (fix/handoff-and-rail PR): a limit must not freeze tracking on
+// the host. Instead, a new insert evicts the oldest non-live, discovered
+// target it can find — never a signed target in favour of a discovered one,
+// never a row of the asking session unless the per-session cap is the one hit.
+// Each test seeds a world the previous policy would have refused, inserts
+// what the user is actually asking for, and asserts what the user now sees.
+
+fn seed_pr_target_row(
+    store: &mut Store,
+    session: &str,
+    owner: &str,
+    repo: &str,
+    number: i64,
+    added_at: i64,
+    signed: bool,
+) {
+    let (kid, cap, epoch): (Option<&str>, Option<&str>, Option<i64>) = if signed {
+        (Some("test-kid"), Some("session.write"), Some(1))
+    } else {
+        (None, None, None)
+    };
+    store
+        .connection()
+        .execute(
+            "INSERT INTO session_pr_targets(session_id, owner, repo, number, added_at, kid, dlg, cap, epoch)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+            rusqlite::params![session, owner, repo, number, added_at, kid, cap, epoch],
+        )
+        .unwrap();
+}
+
+fn pr_target_count(store: &Store, session: Option<&str>) -> i64 {
+    match session {
+        Some(s) => store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM session_pr_targets WHERE session_id = ?1",
+                [s],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        None => store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM session_pr_targets", [], |r| r.get(0))
+            .unwrap(),
+    }
+}
+
+fn pr_target_exists(store: &Store, session: &str, owner: &str, repo: &str, number: i64) -> bool {
+    use rusqlite::OptionalExtension;
+    store
+        .connection()
+        .query_row(
+            "SELECT 1 FROM session_pr_targets
+             WHERE session_id = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4",
+            rusqlite::params![session, owner, repo, number],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some()
+}
+
+fn insert_local_session(store: &mut Store, dir: &Path, id: &str) {
+    store
+        .insert_session(
+            &sessions::LocalSession {
+                session_id: id.into(),
+                agent: conversations_core::AgentKind::Claude,
+                cwd: dir.to_string_lossy().into_owned(),
+                resume_id: None,
+                launcher: conversations_core::AgentLauncher::default(),
+                adk_statusline: false,
+            },
+            "signed_start",
+        )
+        .unwrap();
+}
+
+/// 200 rows across many (non-live) sessions. A live session inserts a new
+/// discovered target: the oldest non-live row is evicted, the new one lands,
+/// the host total stays at 200.
+#[test]
+fn host_full_discovery_evicts_the_oldest_idle_discovered_row() {
+    const PER_HOST: i64 = 200;
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    // Seed 200 discovered rows across 10 non-live sessions. The earliest
+    // added_at is on session 0 — the expected victim.
+    let non_live: Vec<String> = (0..10)
+        .map(|i| format!("00000000-0000-0000-0000-00000000000{i}"))
+        .collect();
+    for (s, sid) in non_live.iter().enumerate() {
+        insert_local_session(&mut store, dir.path(), sid);
+        for n in 0..20 {
+            let added_at = (s as i64) * 10_000 + n;
+            seed_pr_target_row(&mut store, sid, "octo", "repo", n + 1, added_at, false);
+        }
+    }
+    assert_eq!(pr_target_count(&store, None), PER_HOST);
+    // The asker is live and has no rows yet.
+    let asker = "aaaaaaaa-0000-0000-0000-000000000001";
+    insert_local_session(&mut store, dir.path(), asker);
+    let live: std::collections::HashSet<String> = [asker.to_string()].into();
+    let evicted = store
+        .discover_pr_target(asker, "octo", "repo", 999, &live, store::now_secs())
+        .unwrap()
+        .expect("eviction expected when the host is at the cap");
+    assert_eq!(evicted.session, non_live[0]);
+    assert_eq!(evicted.number, 1);
+    assert!(!evicted.was_signed);
+    assert!(!evicted.was_live);
+    assert_eq!(evicted.limit, store::PrTargetLimit::PerHost);
+    assert!(pr_target_exists(&store, asker, "octo", "repo", 999));
+    assert!(!pr_target_exists(&store, &non_live[0], "octo", "repo", 1));
+    assert_eq!(
+        pr_target_count(&store, None),
+        PER_HOST,
+        "host total must never exceed the limit after an eviction"
+    );
+}
+
+/// The asking session itself is at 20 (per-session cap) while the host total
+/// is below 200. A new insert evicts within the asking session — the oldest
+/// of the asker's own rows — never a bystander session's row.
+#[test]
+fn session_full_evicts_within_asking_session_only() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let asker = "bbbbbbbb-0000-0000-0000-000000000001";
+    let bystander = "cccccccc-0000-0000-0000-000000000002";
+    insert_local_session(&mut store, dir.path(), asker);
+    insert_local_session(&mut store, dir.path(), bystander);
+    // Asker at the per-session cap with discovered rows, oldest = #1.
+    for n in 0..20 {
+        seed_pr_target_row(&mut store, asker, "octo", "repo", n + 1, n, false);
+    }
+    // One bystander row, OLDER than any of the asker's, that must NOT move.
+    seed_pr_target_row(&mut store, bystander, "octo", "repo", 42, -1_000_000, false);
+    let live: std::collections::HashSet<String> = [asker.to_string()].into();
+    let evicted = store
+        .discover_pr_target(asker, "octo", "repo", 999, &live, store::now_secs())
+        .unwrap()
+        .expect("per-session eviction expected");
+    assert_eq!(evicted.limit, store::PrTargetLimit::PerSession);
+    assert_eq!(evicted.session, asker);
+    assert_eq!(evicted.number, 1);
+    assert!(pr_target_exists(&store, bystander, "octo", "repo", 42));
+    assert!(pr_target_exists(&store, asker, "octo", "repo", 999));
+    assert!(!pr_target_exists(&store, asker, "octo", "repo", 1));
+}
+
+/// A signed target must survive a discovered insert: when every candidate at
+/// the host limit is signed, the discovered insert is refused (with a message
+/// naming the host limit), not sacrificed against the user's signed intent.
+#[test]
+fn discovered_insert_refuses_rather_than_evict_a_signed_row() {
+    const PER_HOST: i64 = 200;
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let signed_session = "dddddddd-0000-0000-0000-000000000001";
+    insert_local_session(&mut store, dir.path(), signed_session);
+    for n in 0..PER_HOST {
+        seed_pr_target_row(&mut store, signed_session, "octo", "repo", n + 1, n, true);
+    }
+    assert_eq!(pr_target_count(&store, None), PER_HOST);
+    let asker = "eeeeeeee-0000-0000-0000-000000000002";
+    insert_local_session(&mut store, dir.path(), asker);
+    let live: std::collections::HashSet<String> = [asker.to_string()].into();
+    let error = store
+        .discover_pr_target(asker, "octo", "repo", 7777, &live, store::now_secs())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("host limit"),
+        "refusal must name the host limit: {error:#}"
+    );
+    assert_eq!(pr_target_count(&store, None), PER_HOST);
+    assert!(!pr_target_exists(&store, asker, "octo", "repo", 7777));
+}
+
+/// A new signed target MAY evict a discovered one from another session: the
+/// user's explicit intent outweighs transcript discovery. And the non-live
+/// session loses its oldest row before a live one does.
+#[test]
+fn signed_insert_evicts_discovered_before_signed_and_idle_before_live() {
+    let dir = private_dir();
+    let owner = Signer::new();
+    enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    enroll(
+        dir.path(),
+        "owner",
+        &owner,
+        &[&format!("session.write:{SESSION}")],
+    )
+    .ok(); // existing enroll is a no-op for the same ceiling; we only need the key.
+    let mut store = Store::open(dir.path()).unwrap();
+    let non_live_signed = "11111111-0000-0000-0000-000000000001";
+    let live_discovered = "22222222-0000-0000-0000-000000000002";
+    let non_live_discovered = "33333333-0000-0000-0000-000000000003";
+    for s in [non_live_signed, live_discovered, non_live_discovered] {
+        insert_local_session(&mut store, dir.path(), s);
+    }
+    // Fill the host to 200 with a mix that forces the ranking:
+    //   - 1 signed row (never a victim when a discovered one exists),
+    //   - 99 live-discovered rows,
+    //   - 100 non-live discovered rows (the expected victim pool).
+    seed_pr_target_row(&mut store, non_live_signed, "octo", "repo", 1, 0, true);
+    for n in 0..99 {
+        seed_pr_target_row(
+            &mut store,
+            live_discovered,
+            "octo",
+            "repo",
+            100 + n,
+            100 + n,
+            false,
+        );
+    }
+    for n in 0..100 {
+        // The non-live discovered rows span added_at 10_000..10_100; the
+        // oldest (10_000) is the expected victim.
+        seed_pr_target_row(
+            &mut store,
+            non_live_discovered,
+            "octo",
+            "repo",
+            200 + n,
+            10_000 + n,
+            false,
+        );
+    }
+    assert_eq!(pr_target_count(&store, None), 200);
+    // Asker is a live, locally recorded session making a signed insert.
+    let asker = "44444444-0000-0000-0000-000000000004";
+    insert_local_session(&mut store, dir.path(), asker);
+    let live: std::collections::HashSet<String> = [asker.into(), live_discovered.into()].into();
+    let authority = super::cutover::Authority {
+        kid: owner.kid.clone(),
+        dlg: None,
+        session: asker.into(),
+        cap: Cap::SessionWrite.as_str().into(),
+        epoch: None,
+        exp: None,
+    };
+    let evicted = store
+        .record_pr_target(
+            asker,
+            "octo",
+            "repo",
+            9000,
+            Some(&authority),
+            &live,
+            store::now_secs(),
+        )
+        .unwrap()
+        .expect("signed insert at the host cap must evict one row");
+    assert_eq!(evicted.session, non_live_discovered);
+    assert_eq!(evicted.number, 200);
+    assert!(!evicted.was_live);
+    assert!(!evicted.was_signed);
+    assert!(pr_target_exists(&store, non_live_signed, "octo", "repo", 1));
+    assert!(pr_target_exists(
+        &store,
+        live_discovered,
+        "octo",
+        "repo",
+        100
+    ));
+    assert!(!pr_target_exists(
+        &store,
+        non_live_discovered,
+        "octo",
+        "repo",
+        200
+    ));
+    assert_eq!(pr_target_count(&store, None), 200);
+}
+
+/// Inserting into an already-full table repeatedly must not grow it: the
+/// insert+evict transaction is atomic and drops exactly one row per call.
+#[test]
+fn eviction_is_idempotent_and_the_total_never_exceeds_the_limit() {
+    const PER_HOST: i64 = 200;
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let bystander = "55555555-0000-0000-0000-000000000005";
+    let asker = "66666666-0000-0000-0000-000000000006";
+    insert_local_session(&mut store, dir.path(), bystander);
+    insert_local_session(&mut store, dir.path(), asker);
+    for n in 0..PER_HOST {
+        seed_pr_target_row(&mut store, bystander, "octo", "repo", n + 1, n, false);
+    }
+    let live: std::collections::HashSet<String> = [asker.into()].into();
+    for new in 0..10i64 {
+        let number = 10_000 + new;
+        store
+            .discover_pr_target(
+                asker,
+                "octo",
+                "repo",
+                number,
+                &live,
+                store::now_secs() + new,
+            )
+            .unwrap()
+            .expect("eviction expected on each insert");
+        assert_eq!(pr_target_count(&store, None), PER_HOST);
+    }
+    assert_eq!(pr_target_count(&store, Some(asker)), 10);
+    assert_eq!(pr_target_count(&store, Some(bystander)), PER_HOST - 10);
+}
+
+/// Below either limit, no eviction happens and nothing else is dropped: the
+/// hot path stays unchanged for users who are not at the cap.
+#[test]
+fn no_limit_hit_means_no_eviction() {
+    let dir = private_dir();
+    let mut store = Store::open(dir.path()).unwrap();
+    let asker = "77777777-0000-0000-0000-000000000007";
+    insert_local_session(&mut store, dir.path(), asker);
+    let live = std::collections::HashSet::new();
+    assert!(store
+        .discover_pr_target(asker, "octo", "repo", 1, &live, store::now_secs())
+        .unwrap()
+        .is_none());
+    assert_eq!(pr_target_count(&store, None), 1);
 }
 
 /// `clear_machine_refusal` reports whether a row was removed.

@@ -262,7 +262,11 @@ pub fn bind_native(dir: &Path, session_id: &str, native: &str) -> Result<bool> {
     Store::open(dir)?.bind_resume_once(session_id, native)
 }
 
-/// Remember a pull request a signed operation named for `session`.
+/// Remember a pull request a signed operation named for `session`. A per-
+/// session or per-host limit is covered by evicting the oldest non-live,
+/// discovered target first (never one of `session`'s own rows unless the
+/// per-session limit is the one hit, and never a signed target in favour of
+/// a discovered one). Any eviction is reported on stderr.
 pub fn record_pr_target(
     dir: &Path,
     session: &str,
@@ -271,21 +275,28 @@ pub fn record_pr_target(
     number: i64,
     authority: &cutover::Authority,
 ) -> Result<()> {
-    Store::open(dir)?.record_pr_target(
+    let live_sessions = super::protocol::live_session_ids_sync(dir);
+    let evicted = Store::open(dir)?.record_pr_target(
         session,
         owner,
         repo,
         number,
         Some(authority),
+        &live_sessions,
         store::now_secs(),
-    )
+    )?;
+    if let Some(evicted) = evicted {
+        log_pr_target_eviction(session, owner, repo, number, &evicted);
+    }
+    Ok(())
 }
 
 /// Record an owner-initiated PR target with no signed authority. The
 /// background poll includes these when the session is locally managed —
 /// see `store::pr_targets_poll_candidates` — without manufacturing a fake
 /// signed authority. Used by the web owner-local sync endpoint through
-/// `refresh_local` so the target gets automatic background polling.
+/// `refresh_local` so the target gets automatic background polling. Honours
+/// the same eviction rules as [`record_pr_target`].
 pub fn record_local_pr_target(
     dir: &Path,
     session: &str,
@@ -293,7 +304,52 @@ pub fn record_local_pr_target(
     repo: &str,
     number: i64,
 ) -> Result<()> {
-    Store::open(dir)?.discover_pr_target(session, owner, repo, number, store::now_secs())
+    let live_sessions = super::protocol::live_session_ids_sync(dir);
+    let evicted = Store::open(dir)?.discover_pr_target(
+        session,
+        owner,
+        repo,
+        number,
+        &live_sessions,
+        store::now_secs(),
+    )?;
+    if let Some(evicted) = evicted {
+        log_pr_target_eviction(session, owner, repo, number, &evicted);
+    }
+    Ok(())
+}
+
+fn log_pr_target_eviction(
+    session: &str,
+    owner: &str,
+    repo: &str,
+    number: i64,
+    evicted: &store::PrTargetEviction,
+) {
+    let limit = match evicted.limit {
+        store::PrTargetLimit::PerSession => "per-session cap",
+        store::PrTargetLimit::PerHost => "per-host cap",
+    };
+    let live = if evicted.was_live { "live" } else { "idle" };
+    let kind = if evicted.was_signed {
+        "signed"
+    } else {
+        "discovered"
+    };
+    eprintln!(
+        "PR target {owner}/{repo}#{number} for {session}: {limit} reached, dropped 1 target \
+         ({kind}, {live} session {session_from}, {other_owner}/{other_repo}#{other_number}, \
+         added_at={added_at}) from 1 session to make room",
+        session = session,
+        limit = limit,
+        kind = kind,
+        live = live,
+        session_from = evicted.session,
+        other_owner = evicted.owner,
+        other_repo = evicted.repo,
+        other_number = evicted.number,
+        added_at = evicted.added_at,
+    );
 }
 
 /// Pull requests recorded locally for `session` whose recording authority still
