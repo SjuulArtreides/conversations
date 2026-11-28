@@ -714,6 +714,11 @@ fn sync_recorded_inner(
             .is_some()
     {
         let history = super::history::History::open(dir)?;
+        // The per-session cap is a steady state, not a per-poll surprise: a long
+        // session with many referenced PRs hits it every time we rescan history.
+        // Collapse that noise into one line per sync pass, keeping unexpected
+        // failures (parse errors, locked DB) visible with the target name.
+        let mut cap_hit_logged = false;
         for url in history.prs(session)? {
             let Some((owner, repo, number)) =
                 conversations_core::terminal_prs::parse_canonical(&url)
@@ -731,6 +736,15 @@ fn sync_recorded_inner(
                 number,
                 super::authz::store::now_secs(),
             ) {
+                if is_tracked_pr_cap_error(&error) {
+                    if !cap_hit_logged {
+                        eprintln!(
+                            "PR discovery session {session}: tracked pull request cap reached; new PRs from transcript history will not be added until some are unlinked"
+                        );
+                        cap_hit_logged = true;
+                    }
+                    continue;
+                }
                 eprintln!("PR discovery {owner}/{repo}#{number}: {error:#}");
             }
         }
@@ -883,6 +897,16 @@ fn fingerprint_of(status: &gh::PrStatus, comments: &[gh::PrComment]) -> String {
     )
 }
 
+/// The exact string `record_pr_target_inner` emits when PER_SESSION or PER_HOST
+/// is full. We treat it as a caller-visible signal, not a fatal: the caller
+/// collapses it into a single per-pass log so that a session that stays at the
+/// cap does not spam the host terminal every poll.
+fn is_tracked_pr_cap_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("too many tracked pull requests"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +944,27 @@ mod tests {
         }
         assert!(comment_argv("o", "r", 1, "  ", None).is_err());
         assert!(comment_argv("o", "r", 1, "x", Some(0)).is_err());
+    }
+
+    #[test]
+    fn tracked_pr_cap_is_recognised_but_unrelated_errors_still_log() {
+        assert!(is_tracked_pr_cap_error(&anyhow::anyhow!(
+            "too many tracked pull requests"
+        )));
+        // The predicate walks the full error chain so wrapping context does not
+        // make the caller miss the cap signal and repeatedly log it per URL.
+        let wrapped = anyhow::anyhow!("too many tracked pull requests")
+            .context("while recording session_pr_targets row");
+        assert!(is_tracked_pr_cap_error(&wrapped));
+        for other in [
+            "PR discovery requires a local session",
+            "sqlite is locked",
+            "invalid pull request target",
+        ] {
+            assert!(
+                !is_tracked_pr_cap_error(&anyhow::anyhow!(other.to_string())),
+                "misclassified {other}"
+            );
+        }
     }
 }
