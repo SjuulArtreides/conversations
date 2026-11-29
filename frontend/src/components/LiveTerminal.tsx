@@ -15,7 +15,10 @@ import {
 import { widthBesideScrollbar } from "@/lib/scrollbarGutter";
 import { createTerminalReadingView } from "@/lib/terminalReadingView";
 import "@xterm/xterm/css/xterm.css";
-import { bindTerminalTouchScroll, touchWheelInput } from "@/lib/terminalTouchScroll";
+import {
+  bindTerminalTouchScroll,
+  touchWheelInput,
+} from "@/lib/terminalTouchScroll";
 import * as React from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -975,7 +978,7 @@ export function LiveTerminal({
   // Font changes resize xterm's canvas. Keep WebGL detached until the scaling
   // loop settles so the addon cannot retain an event-less invalid drawing buffer.
   const fontScaleInProgressRef = React.useRef(false);
-  // The active onData subscription while capturing (disposed when off).
+  // The active onData subscription for a viewer with terminal write access.
   const onDataRef = React.useRef<IDisposable | null>(null);
   // Mirror of `capturing` read by the custom key handler, which is attached
   // once per mount (in the `[id]` effect) and can't close over fresh state.
@@ -984,6 +987,7 @@ export function LiveTerminal({
   // dispatch. This marks input produced by a wheel gesture without parsing or
   // re-encoding xterm's active mouse protocol (SGR mouse or arrow fallback).
   const forwardingWheelRef = React.useRef(false);
+  // Touch collects a batch directly from xterm, suppressing desktop forwarding.
   const dispatchingTouchWheelRef = React.useRef(false);
   // Set while a touch drag is being turned into terminal scrolling, so the
   // click the same gesture ends with doesn't arm capture (and raise the soft
@@ -1813,7 +1817,8 @@ export function LiveTerminal({
     const box = boxRef.current;
     if (!box) return;
     return bindTerminalTouchScroll(box, {
-      terminal: () => activeRef.current ? readerRef.current ?? termRef.current : null,
+      terminal: () =>
+        activeRef.current ? readerRef.current ?? termRef.current : null,
       canPan: () => fullscreenRef.current,
       canSend: () => canWheelRef.current && !readerRef.current,
       wheel: (term, lines, x, y) => {
@@ -1825,7 +1830,9 @@ export function LiveTerminal({
           dispatchingTouchWheelRef.current = false;
         }
       },
-      onScrollGesture: (scrolled) => { touchScrolledRef.current = scrolled; },
+      onScrollGesture: (scrolled) => {
+        touchScrolledRef.current = scrolled;
+      },
     });
   }, [id, fullscreen]);
 

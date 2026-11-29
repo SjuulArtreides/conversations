@@ -1561,7 +1561,7 @@ export const hostControl = {
 };
 
 export interface InputChannel {
-  /** Queue raw terminal input. Order is preserved; never retried. */
+  /** Queue UTF-8 text or raw terminal bytes in order, without retrying. */
   send(input: string | Uint8Array): void;
   close(): void;
 }
@@ -1592,9 +1592,13 @@ export function createInputChannel(
         const [chunk, rest] =
           typeof input === "string"
             ? takeChunk(input)
-            : [input.subarray(0, MAX_INPUT_CHARS), input.subarray(MAX_INPUT_CHARS)];
+            : [
+                input.subarray(0, MAX_INPUT_CHARS),
+                input.subarray(MAX_INPUT_CHARS),
+              ];
         if (rest.length) pending.unshift(rest);
-        const bytes = typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
+        const bytes =
+          typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
         await channelOperation(
           hostOrActive(hostId),
           "session.input",

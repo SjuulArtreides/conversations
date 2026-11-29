@@ -35,12 +35,9 @@ export function touchWheelInput(
 ): Uint8Array {
   const element = term.element;
   if (!element) return new Uint8Array();
-  const screen = element.querySelector(".xterm-screen") ?? element;
-  const bounds = screen.getBoundingClientRect();
-  const x = Math.max(bounds.left, Math.min(clientX, bounds.right - 1));
-  const y = Math.max(bounds.top, Math.min(clientY, bounds.bottom - 1));
   const bytes: number[] = [];
-  const text = term.onData((data) => bytes.push(...new TextEncoder().encode(data)));
+  const encoder = new TextEncoder();
+  const text = term.onData((data) => bytes.push(...encoder.encode(data)));
   const binary = term.onBinary?.((data) => {
     for (let i = 0; i < data.length; i++) bytes.push(data.charCodeAt(i));
   });
@@ -48,14 +45,16 @@ export function touchWheelInput(
   term.options.disableStdin = false;
   try {
     for (let i = 0; i < Math.abs(lines); i++) {
-      element.dispatchEvent(new WheelEvent("wheel", {
-        clientX: bounds.width ? x : clientX,
-        clientY: bounds.height ? y : clientY,
-        deltaY: Math.sign(lines),
-        deltaMode: WheelEvent.DOM_DELTA_LINE,
-        bubbles: true,
-        cancelable: true,
-      }));
+      element.dispatchEvent(
+        new WheelEvent("wheel", {
+          clientX,
+          clientY,
+          deltaY: Math.sign(lines),
+          deltaMode: WheelEvent.DOM_DELTA_LINE,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
     }
   } finally {
     term.options.disableStdin = disableStdin;
@@ -67,7 +66,13 @@ export function touchWheelInput(
 
 export function bindTerminalTouchScroll(
   box: HTMLElement,
-  { terminal, canPan, canSend, wheel, onScrollGesture }: {
+  {
+    terminal,
+    canPan,
+    canSend,
+    wheel,
+    onScrollGesture,
+  }: {
     terminal: () => Terminal | null;
     canPan: () => boolean;
     canSend: () => boolean;
@@ -116,12 +121,14 @@ export function bindTerminalTouchScroll(
     carry += remaining;
     const mode = term.modes?.mouseTrackingMode;
     const remote =
-      term.buffer.active.type === "alternate" || (mode && mode !== "none");
+      term.buffer.active.type === "alternate" ||
+      mode === "vt200" || mode === "drag" || mode === "any";
     const lines = Math.trunc(carry / TOUCH_SCROLL_STEP_PX);
     if (!lines) return;
+    const count = Math.min(Math.abs(lines), TOUCH_SCROLL_MAX_NOTCHES_PER_MOVE);
     if (!remote) {
-      carry -= lines * TOUCH_SCROLL_STEP_PX;
-      for (let i = 0; i < Math.abs(lines); i++) {
+      carry -= Math.sign(lines) * count * TOUCH_SCROLL_STEP_PX;
+      for (let i = 0; i < count; i++) {
         term.scrollLines(-Math.sign(lines));
       }
       return;
@@ -130,10 +137,11 @@ export function bindTerminalTouchScroll(
       carry = 0;
       return;
     }
-    const count = Math.min(Math.abs(lines), TOUCH_SCROLL_MAX_NOTCHES_PER_MOVE);
     if (now < nextWheelAt) {
       // Keep at most one batch pending between sends.
-      carry = Math.sign(lines) * count * TOUCH_SCROLL_STEP_PX + carry % TOUCH_SCROLL_STEP_PX;
+      carry =
+        Math.sign(lines) * count * TOUCH_SCROLL_STEP_PX +
+        (carry % TOUCH_SCROLL_STEP_PX);
       return;
     }
     carry %= TOUCH_SCROLL_STEP_PX;
