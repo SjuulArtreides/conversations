@@ -103,7 +103,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
   const waiting = useQuery({
     queryKey: ["local-host-waiting-keys"],
     queryFn: () =>
-      localRequest<{ email: string; keys: (PublishedBrowserKey & { previously_refused: boolean })[] }>(
+      localRequest<{ email: string; skipped: number; more: number; keys: (PublishedBrowserKey & { previously_refused: boolean })[] }>(
         "/api/waiting-keys",
       ),
     enabled: local,
@@ -236,6 +236,8 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
         />
       )}
 
+      {waiting.data && waiting.data.skipped > 0 && <p>Skipped {waiting.data.skipped} invalid browser directory entries.</p>}
+      {waiting.data && waiting.data.more > 0 && <p>{waiting.data.more} more browser keys are waiting.</p>}
       {waiting.data && waiting.data.keys.length > 0 && (
         <div className="space-y-3" aria-labelledby="local-trust-waiting-heading">
           <h3 id="local-trust-waiting-heading" className="text-sm font-semibold">

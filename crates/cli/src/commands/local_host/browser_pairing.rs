@@ -154,6 +154,7 @@ pub(super) fn candidates(
     directory: &[DirectoryKey],
     credentials: &[AccessCredential],
     refused_kids: &[String],
+    skipped: &mut usize,
 ) -> Vec<Candidate> {
     let approved: std::collections::HashSet<&str> =
         credentials.iter().map(|c| c.kid.as_str()).collect();
@@ -163,6 +164,7 @@ pub(super) fn candidates(
     let mut seen = std::collections::HashSet::new();
     for entry in directory {
         let Some(candidate) = candidate_from_directory(entry) else {
+            *skipped += 1;
             continue;
         };
         if approved.contains(candidate.kid.as_str()) {
@@ -331,6 +333,16 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
         }
         decisions.push(Decision::from(answer));
     }
+    let failed = decisions
+        .iter()
+        .filter(|decision| **decision == Decision::ApprovalFailed)
+        .count();
+    if failed > 0 {
+        writeln!(
+            writer,
+            "Skipped {failed} browser key(s) after approval failed."
+        )?;
+    }
     Ok(decisions)
 }
 
@@ -364,14 +376,18 @@ pub(super) fn write_headless_block<W: Write>(
     Ok(())
 }
 
-const LISTING_ERROR: &str = "Cannot list browser keys waiting for approval. The host keeps running. Run conversations open to approve later.";
-
 async fn waiting_candidates(server: &str, dir: &Path) -> Result<Vec<Candidate>> {
-    let (_, candidates, refused) = super::web::waiting_directory(server, dir).await?;
-    Ok(candidates
-        .into_iter()
-        .filter(|c| !refused.contains(&c.kid))
-        .collect())
+    let listing = super::web::waiting_directory(server, dir, false).await?;
+    if listing.skipped > 0 {
+        eprintln!(
+            "Skipped {} invalid browser directory entries.",
+            listing.skipped
+        );
+    }
+    if listing.more > 0 {
+        eprintln!("{} more browser keys are waiting.", listing.more);
+    }
+    Ok(listing.candidates)
 }
 
 /// The live sink the startup thread uses to apply a decision. Enrols exactly
@@ -440,8 +456,8 @@ fn run_headless(dir: &Path, server: &str) {
     };
     let candidates = match runtime.block_on(waiting_candidates(server, dir)) {
         Ok(candidates) => candidates,
-        Err(_) => {
-            eprintln!("{LISTING_ERROR}");
+        Err(reason) => {
+            eprintln!("Cannot list browser keys waiting for approval: {reason}. The host keeps running. Run conversations open to approve later.");
             return;
         }
     };
@@ -455,8 +471,8 @@ fn run_interactive(dir: &Path, server: &str) -> Result<()> {
         .build()?;
     let candidates = match runtime.block_on(waiting_candidates(server, dir)) {
         Ok(candidates) => candidates,
-        Err(_) => {
-            eprintln!("{LISTING_ERROR}");
+        Err(reason) => {
+            eprintln!("Cannot list browser keys waiting for approval: {reason}. The host keeps running. Run conversations open to approve later.");
             return Ok(());
         }
     };
@@ -616,7 +632,12 @@ mod tests {
             grants: Vec::new(),
         }];
         let refused_kids = vec![refused_kid.clone()];
-        let picked = candidates(&[approved, fresh, refused], &credentials, &refused_kids);
+        let picked = candidates(
+            &[approved, fresh, refused],
+            &credentials,
+            &refused_kids,
+            &mut 0,
+        );
         let kids: Vec<_> = picked.iter().map(|c| c.kid.clone()).collect();
         assert_eq!(kids, vec![fresh_kid]);
         assert!(!kids.contains(&approved_kid));
@@ -628,7 +649,7 @@ mod tests {
         // A fresh key under a previously-refused label must still appear.
         let (fresh, _public, _kid) = directory_entry("Laptop");
         let refused_kids = vec!["old-kid-does-not-match-anything-ever-xyz".to_owned()];
-        let picked = candidates(std::slice::from_ref(&fresh), &[], &refused_kids);
+        let picked = candidates(std::slice::from_ref(&fresh), &[], &refused_kids, &mut 0);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].kid, fresh.kid);
     }
@@ -645,7 +666,7 @@ mod tests {
             revoked: true,
             grants: Vec::new(),
         }];
-        let picked = candidates(&[fresh], &credentials, &[]);
+        let picked = candidates(&[fresh], &credentials, &[], &mut 0);
         assert!(picked.is_empty());
     }
 
@@ -886,6 +907,6 @@ mod tests {
             .map(|r| r.kid)
             .collect();
         assert_eq!(refused, vec![kid]);
-        assert!(candidates(&[entry], &[], &refused).is_empty());
+        assert!(candidates(&[entry], &[], &refused, &mut 0).is_empty());
     }
 }

@@ -60,14 +60,18 @@ class Directory(BaseHTTPRequestHandler):
                 return
             keys = self.server.keys
             if self.server.mode == "headless":
-                keys = [*keys, *self.server.extra_keys]
+                keys = [None, {"kid": 7}, dict(keys[0], alg="unsupported"), *keys, *self.server.extra_keys]
             result = {"users": [{"email": "fixture@example.test", "keys": keys}]}
+            if self.server.mode == "headless":
+                result["users"].insert(0, {"email": "fixture@example.test.invalid", "keys": [None]})
             if self.server.mode == "oversize":
                 result["padding"] = "x" * (256 * 1024)
         else:
             self.send_error(404)
             return
         data = json.dumps(result).encode()
+        if self.server.mode == "upgrade" and self.path.startswith("/api/user-keys?"):
+            data = data.ljust(549)  # One user, two synthetic public keys, measured response size.
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -116,6 +120,12 @@ def run(mode):
             env["CONVERSATIONS_NO_STARTUP_BROWSER_APPROVAL"] = "1"
         stub.mode = mode
         stub.keys = [browser(x) for x in ["Blocked", "Phone\u202e", "Recovery", "Unanswered"]]
+        if mode == "upgrade":
+            stub.keys = stub.keys[:2]
+            subprocess.run([CLI, "credential", "identity"], cwd=home, env=env,
+                           stdout=subprocess.DEVNULL, check=True)
+            with sqlite3.connect(runtime / "authz.db") as db:
+                db.executescript("DROP TABLE refused_browser_keys; PRAGMA user_version=18;")
         stub.extra_keys = [browser(f"Extra {i}") for i in range(18)] if mode == "headless" else []
         stub.cookie = "conversations.sid=" + secrets.token_hex(16)
         stub.listing = threading.Event()
@@ -211,11 +221,16 @@ def run(mode):
                         assert stored == ("owner", base64.b64decode(recovery["public_key"]))
                         assert [row[0] for row in db.execute("SELECT cap FROM grants WHERE cred_id=? ORDER BY cap", (recovery["kid"],))] == GRANTS
                     conn.close()
+            elif mode == "upgrade":
+                text = output.until(b"Run conversations open on this host and choose Waiting for approval.")
+                assert b"2 browser key(s) waiting" in text
             elif mode == "optout":
                 output.until(b"pair with: conversations machine pair")
                 assert not stub.listing.wait(1)
             elif mode == "headless":
                 text = output.until(b"Run conversations open on this host and choose Waiting for approval.").decode()
+                assert "Skipped 3 invalid browser directory entries." in text
+                assert "2 more browser keys are waiting." in text
                 hint = text[text.index("No terminal: skipping the browser"):]
                 assert "20 browser key(s) waiting" in hint
                 assert stub.extra_keys[15]["kid"] in hint and stub.extra_keys[16]["kid"] not in hint
@@ -224,6 +239,7 @@ def run(mode):
                 assert stub.listing.wait(8)
                 assert socket_request(runtime, "web_bootstrap")["type"] == "web_bootstrap"
                 text = output.until(b"Run conversations open to approve later.", 8 if mode == "stall" else 3).decode()
+                assert ("timed out after 10 seconds" if mode == "stall" else "directory response too large") in text
                 print(text[text.index("Cannot list browser keys"):])
             assert socket_request(runtime, "web_bootstrap")["type"] == "web_bootstrap"
             if interactive:
@@ -262,6 +278,6 @@ if sys.argv[2:3] == ["--session"]:
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     run(sys.argv[3])
 else:
-    for scenario in sys.argv[2:] or ["terminal", "machine", "headless", "optout", "oversize", "stall"]:
+    for scenario in sys.argv[2:] or ["upgrade", "terminal", "machine", "headless", "optout", "oversize", "stall"]:
         subprocess.run([sys.executable, "-u", __file__, CLI, "--session", scenario],
                        start_new_session=True, check=True, timeout=35)

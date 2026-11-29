@@ -584,12 +584,14 @@ async fn server_get<T: serde::de::DeserializeOwned>(
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<T> {
-    let cookie = crate::credentials::cookie_for(server).context("no saved login")?;
+    let cookie = crate::credentials::cookie_for(server).context("not logged in to this server")?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    let mut url = reqwest::Url::parse(&format!("{}{path}", server.trim_end_matches('/')))?;
+        .build()
+        .context("could not prepare the request")?;
+    let mut url = reqwest::Url::parse(&format!("{}{path}", server.trim_end_matches('/')))
+        .context("invalid server address")?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
@@ -597,17 +599,31 @@ async fn server_get<T: serde::de::DeserializeOwned>(
         .get(url)
         .header(reqwest::header::COOKIE, cookie)
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .map_err(request_error)?;
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "server answered with status {}",
+        status.as_u16()
+    );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         anyhow::ensure!(
             chunk.len() <= 256 * 1024 - bytes.len(),
             "directory response too large"
         );
         bytes.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).context("could not read the answer")
+}
+
+fn request_error(err: reqwest::Error) -> anyhow::Error {
+    if err.is_timeout() {
+        anyhow::anyhow!("timed out after 15 seconds")
+    } else {
+        anyhow::anyhow!("could not read the answer")
+    }
 }
 
 async fn users(State(state): State<Arc<WebState>>, Query(search): Query<Search>) -> Response {
@@ -634,8 +650,14 @@ struct Me {
 /// never enrolled. Listing one grants nothing: the owner still
 /// compares its fingerprint and approves it here.
 async fn waiting_keys(State(state): State<Arc<WebState>>) -> Response {
-    match waiting_directory(&state.server, &state.dir).await {
-        Ok((email, candidates, refused)) => {
+    match waiting_directory(&state.server, &state.dir, true).await {
+        Ok(WaitingDirectory {
+            email,
+            candidates,
+            refused,
+            skipped,
+            more,
+        }) => {
             let keys: Vec<_> = candidates
                 .into_iter()
                 .map(|candidate| {
@@ -649,25 +671,36 @@ async fn waiting_keys(State(state): State<Arc<WebState>>) -> Response {
                     })
                 })
                 .collect();
-            Json(json!({ "email": email, "keys": keys })).into_response()
+            Json(json!({ "email": email, "keys": keys, "skipped": skipped, "more": more }))
+                .into_response()
         }
-        Err(_) => error(
+        Err(reason) => error(
             StatusCode::BAD_GATEWAY,
-            "Could not load your published browser keys. Check your saved server login.",
+            &format!("Cannot list browser keys: {reason}."),
         ),
     }
 }
+pub(super) struct WaitingDirectory {
+    email: String,
+    pub candidates: Vec<super::browser_pairing::Candidate>,
+    refused: std::collections::HashSet<String>,
+    pub skipped: usize,
+    pub more: usize,
+}
+
+#[derive(Deserialize)]
+struct WaitingResponse {
+    users: Vec<Value>,
+}
+
 pub(super) async fn waiting_directory(
     server: &str,
     dir: &Path,
-) -> Result<(
-    String,
-    Vec<super::browser_pairing::Candidate>,
-    std::collections::HashSet<String>,
-)> {
+    include_refused: bool,
+) -> Result<WaitingDirectory> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let me: Me = server_get(server, "/api/me", &[]).await?;
-        let directory: Directory = server_get(
+        let directory: WaitingResponse = server_get(
             server,
             "/api/user-keys",
             &[("q", &me.email), ("limit", "20")],
@@ -675,43 +708,71 @@ pub(super) async fn waiting_directory(
         .await?;
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || {
-            let entries =
-                unapproved_own_keys(directory, &me.email, &super::access_metadata::list(&dir)?);
-            let refused = Store::open(&dir)?
-                .refused_browser_keys()?
+            let credentials =
+                super::access_metadata::list(&dir).context("could not read local credentials")?;
+            let refused = Store::open(&dir)
+                .and_then(|s| s.refused_browser_keys())
+                .context("could not read local browser refusals")?
                 .into_iter()
                 .map(|r| r.kid)
                 .collect();
-            Ok((
+            Ok(select_waiting(
+                directory,
                 me.email,
-                super::browser_pairing::candidates(&entries, &[], &[]),
+                &credentials,
                 refused,
+                include_refused,
             ))
         })
-        .await?
+        .await
+        .context("could not read local approvals")?
     })
-    .await?
+    .await
+    .context("timed out after 10 seconds")?
 }
 
-/// Keys published by exactly `email` (the directory search is fuzzy) whose
-/// fingerprint has no credential row here, including revoked rows.
-fn unapproved_own_keys(
-    directory: Directory,
-    email: &str,
+fn select_waiting(
+    directory: WaitingResponse,
+    email: String,
     credentials: &[conversations_core::private_channel::AccessCredential],
-) -> Vec<DirectoryKey> {
-    directory
-        .users
-        .into_iter()
-        .filter(|user| user.email == email)
-        .flat_map(|user| user.keys)
-        .filter(|key| {
-            !credentials
-                .iter()
-                .any(|credential| credential.kid == key.kid)
-        })
-        .take(20)
-        .collect()
+    refused: std::collections::HashSet<String>,
+    include_refused: bool,
+) -> WaitingDirectory {
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    for user in directory.users {
+        let Some(owner) = user["email"].as_str() else {
+            skipped += 1;
+            continue;
+        };
+        if owner != email {
+            continue;
+        }
+        let Some(keys) = user["keys"].as_array() else {
+            skipped += 1;
+            continue;
+        };
+        for key in keys {
+            match serde_json::from_value::<DirectoryKey>(key.clone()) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+    let mut candidates =
+        super::browser_pairing::candidates(&entries, credentials, &[], &mut skipped);
+    if !include_refused {
+        candidates.retain(|c| !refused.contains(&c.kid));
+    }
+    let more = candidates.len().saturating_sub(20);
+    candidates.truncate(20);
+    WaitingDirectory {
+        email,
+        candidates,
+        refused,
+        skipped,
+        more,
+    }
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -883,47 +944,6 @@ mod tests {
     use ring::signature::KeyPair;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn waiting_keys_are_your_own_published_keys_without_an_active_credential() {
-        let key = |kid: &str| DirectoryKey {
-            kid: kid.into(),
-            alg: "es256".into(),
-            public_key_b64: "BB".into(),
-            label: kid.into(),
-            created_at: "2026-11-28T00:00:00Z".into(),
-        };
-        let credential =
-            |kid: &str, revoked| conversations_core::private_channel::AccessCredential {
-                kid: kid.into(),
-                label: kid.into(),
-                alg: "es256".into(),
-                kind: "owner".into(),
-                revoked,
-                grants: Vec::new(),
-            };
-        let directory = Directory {
-            users: vec![
-                DirectoryUser {
-                    email: "me@example.com".into(),
-                    display_name: None,
-                    keys: vec![key("approved"), key("revoked"), key("new")],
-                },
-                DirectoryUser {
-                    email: "me@example.com.evil".into(),
-                    display_name: None,
-                    keys: vec![key("lookalike")],
-                },
-            ],
-        };
-        let waiting = unapproved_own_keys(
-            directory,
-            "me@example.com",
-            &[credential("approved", false), credential("revoked", true)],
-        );
-        let kids: Vec<_> = waiting.iter().map(|key| key.kid.as_str()).collect();
-        assert_eq!(kids, ["new"]);
-    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
