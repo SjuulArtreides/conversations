@@ -448,6 +448,7 @@ const mockOpenPrivatePty = vi.fn(
     capturedHandlers = handlers;
     capturedSignal = signal ?? null;
     // Private subscribe success is the replay boundary — see `openPrivatePty`.
+    handlers.onAttachment?.(true);
     handlers.onOpen?.();
     handlers.onReplayComplete?.();
     return makeController(neverClosed());
@@ -473,6 +474,7 @@ function holdReplay() {
   mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers, signal) => {
     capturedHandlers = handlers;
     capturedSignal = signal ?? null;
+    handlers.onAttachment?.(true);
     handlers.onOpen?.();
     return makeController(neverClosed());
   });
@@ -613,6 +615,7 @@ beforeEach(() => {
   // clearAllMocks wipes call history but keeps implementations, so restore the
   // empty-rail defaults a per-case override may have left behind.
   mockListSessionLinearDocs.mockResolvedValue([]);
+  mockResizeLive.mockReset().mockResolvedValue({ delivered: true });
   mockListSessionPrs.mockResolvedValue([]);
   mockListPrComments.mockResolvedValue([]);
   mockLoadTerminalSnapshot.mockResolvedValue(null);
@@ -1406,7 +1409,8 @@ describe("LiveTerminal", () => {
 
   it("calls onEnded when the PTY stream ends with eof", async () => {
     mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers) => {
-      handlers.onOpen?.();
+      handlers.onAttachment?.(true);
+    handlers.onOpen?.();
       return makeController(Promise.resolve({ reason: "eof" }));
     });
     const onEnded = vi.fn();
@@ -1441,7 +1445,8 @@ describe("LiveTerminal", () => {
       // A clean close (`closed` resolves eof) means the host ended the stream
       // (the agent exited / channel closed) — terminal, so do not reconnect.
       mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers) => {
-        handlers.onOpen?.();
+        handlers.onAttachment?.(true);
+    handlers.onOpen?.();
         return makeController(Promise.resolve({ reason: "eof" }));
       });
 
@@ -4119,7 +4124,7 @@ describe("LiveTerminal first-open auto-fit", () => {
   // test proves one property of the rule and is designed to FAIL if that
   // property is broken (see each note for what change would break it).
 
-  it("grows a headless (e.g. handoff) session to fit the viewer's space on first open", async () => {
+  it("expands the columns even when the handoff needs fewer rows", async () => {
     // Sessions started by an MCP handoff or reopened from another device land
     // at the default 80x24; `fitNewSession` navigation state is never set. A
     // regression that again gated auto-fit on that state (as the first fix
@@ -4145,7 +4150,8 @@ describe("LiveTerminal first-open auto-fit", () => {
         />,
         { route: "/private/sess-handoff" },
       );
-      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      const { box } = measureTerminal({ viewportWidth: 1240, viewportHeight: 364 });
+      vi.spyOn(box, "getBoundingClientRect").mockReturnValue({ top: 392 } as DOMRect);
       act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
       await waitFor(() => expect(mockWrite).toHaveBeenCalled());
       act(() => capturedHandlers?.onReplayComplete?.());
@@ -4155,14 +4161,11 @@ describe("LiveTerminal first-open auto-fit", () => {
       for (let i = 0; i < 8 && !mockResizeLive.mock.calls.length; i++) {
         act(() => clock.advance());
       }
-      // 80x24 rendered at 640x384 with a 13px font projects to 100x47 at the
-      // desktop base font inside the 800x600 windowed viewport (height is the
-      // layout viewport, not `clientHeight`, when not fullscreen).
       await waitFor(() =>
         expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith(
           "sess-handoff",
-          100,
-          47,
+          155,
+          22,
         ),
       );
     } finally {
@@ -4208,53 +4211,6 @@ describe("LiveTerminal first-open auto-fit", () => {
     }
   });
 
-  it("does not shrink a session that is already larger than the viewer's space", async () => {
-    // A phone opening a session already sized for a desktop must not clobber
-    // the desktop's grid. Dropping the grow-only check from `postFittedGrid`
-    // would break this test: the phone would post a resize that shrinks it.
-    const clock = installAnimationFrameClock();
-    try {
-      render(
-        <LiveTerminal
-          privateHostId="host"
-          privateSessions={[
-            {
-              id: "sess-big",
-              agent: "claude",
-              cwd: "/work",
-              title: null,
-              messages: 1,
-              last_activity: null,
-              running: true,
-            },
-          ]}
-          id="sess-big"
-          viewerCanWrite
-        />,
-        { route: "/private/sess-big" },
-      );
-      // 200x60 source grid, rendered 1600x960 at the 13px base font
-      // (8x16 px cells). The 400x700 viewport fits 50 cols × 43 rows at the
-      // same cell size — shrinks cols.
-      measureTerminal({
-        viewportWidth: 400,
-        viewportHeight: 700,
-        renderedWidth: 1600,
-        renderedHeight: 960,
-      });
-      act(() => capturedHandlers?.onFrame(200, 60, new Uint8Array([72, 105])));
-      await waitFor(() => expect(mockWrite).toHaveBeenCalled());
-      act(() => capturedHandlers?.onReplayComplete?.());
-      await waitFor(() =>
-        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
-      );
-      for (let i = 0; i < 8; i++) act(() => clock.advance());
-      expect(mockResizeLive).not.toHaveBeenCalled();
-    } finally {
-      clock.restore();
-    }
-  });
-
   it("does not auto-fit when no CLI host is attached", async () => {
     // A detached session cannot act on resize; don't send a request only to
     // be refused. Dropping the `cliAttached` gate would break this test: the
@@ -4288,6 +4244,23 @@ describe("LiveTerminal first-open auto-fit", () => {
         expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
       );
       for (let i = 0; i < 8; i++) act(() => clock.advance());
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not send when the private stream detaches before the scheduled fit", async () => {
+    const clock = installAnimationFrameClock();
+    try {
+      render(<LiveTerminal id="detached" privateHostId="host" viewerCanWrite />);
+      measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      act(() => capturedHandlers?.onAttachment?.(false));
+      for (let i = 0; i < 12; i++) act(() => clock.advance());
       expect(mockResizeLive).not.toHaveBeenCalled();
     } finally {
       clock.restore();
@@ -5133,6 +5106,7 @@ describe("LiveTerminal (touch device)", () => {
         ]}
         id="sess-phone-windowed"
         viewerIsAuthor
+        autoFitCanWrite={false}
       />,
     );
 
@@ -6300,6 +6274,40 @@ describe("LiveTerminal scaling controls", () => {
         await Promise.resolve();
       });
   }
+
+  it.each(["manual first", "automatic first"])(
+    "keeps the explicit resize and its confirmation when %s",
+    async (order) => {
+      const clock = installAnimationFrameClock();
+      try {
+        render(<LiveTerminal id="priority" privateHostId="host" viewerCanWrite />);
+        measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+        act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
+        await waitFor(() =>
+          expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+        );
+        const automaticFirst = order === "automatic first";
+        const answer = deferResize();
+        if (automaticFirst) {
+          for (let i = 0; i < 4; i++) act(() => clock.advance());
+          expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("priority", 100, 47);
+        }
+        measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
+        await fitGridFromMenu();
+        for (let i = 0; i < 12; i++) act(() => clock.advance());
+        expect(mockResizeLive).toHaveBeenCalledTimes(1);
+        await answer(true);
+        await waitFor(() =>
+          expect(mockResizeLive).toHaveBeenLastCalledWith("priority", 125, 47),
+        );
+        act(() => capturedHandlers?.onFrame(125, 47, makeBytes([66])));
+        expect(await screen.findByText("Terminal is now 125×47.")).toBeInTheDocument();
+        expect(mockResizeLive).toHaveBeenCalledTimes(automaticFirst ? 2 : 1);
+      } finally {
+        clock.restore();
+      }
+    },
+  );
 
   it("changes the grid without switching zoom on", async () => {
     render(

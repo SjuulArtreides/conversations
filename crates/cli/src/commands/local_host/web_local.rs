@@ -15,6 +15,8 @@ pub(super) struct Page {
     running_only: bool,
     #[serde(default)]
     readiness: bool,
+    #[serde(default)]
+    terminal_fit: bool,
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -49,6 +51,7 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                                 .and_then(|(_, readiness)| *readiness)
                         })
                         .flatten(),
+                    can_write: page.terminal_fit.then_some(true),
                     running: running.contains(&row.session_id),
                     reopenable: Some(store.can_reopen_import(&row.session_id)?),
                     resume_mode: store.import_resume_mode(&row.session_id)?,

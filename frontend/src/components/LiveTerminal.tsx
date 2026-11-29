@@ -358,6 +358,8 @@ interface Props {
    * default `false` for older server responses.
    */
   viewerCanWrite?: boolean;
+  /** Host-reported effective access for automatic resize. */
+  autoFitCanWrite?: boolean | null;
   /**
    * Whether a CLI host is currently subscribed for this live session. Defaults
    * true for older callers/tests; the live route passes the server presence bit.
@@ -472,6 +474,7 @@ export function LiveTerminal({
   privateSessions = [],
   viewerIsAuthor = false,
   viewerCanWrite = false,
+  autoFitCanWrite = viewerIsAuthor || viewerCanWrite,
   cliAttached = true,
   privateHostId,
 }: Props) {
@@ -614,13 +617,19 @@ export function LiveTerminal({
   onEndedRef.current = onEnded;
 
   // The grid request still waiting for the session to redraw at its size.
+  const autoResizeInFlight = React.useRef<Promise<void> | null>(null);
+  const manualFitOverride = React.useRef(false);
+  const attachedRef = React.useRef(false);
   const gridRequestRef = React.useRef<GridRequest | null>(null);
   const settleGridRequest = React.useCallback(() => {
     const pending = gridRequestRef.current;
     if (pending?.timer != null) window.clearTimeout(pending.timer);
     gridRequestRef.current = null;
   }, []);
-  React.useEffect(() => settleGridRequest, [id, settleGridRequest]);
+  React.useEffect(() => {
+    manualFitOverride.current = false;
+    return settleGridRequest;
+  }, [id, settleGridRequest]);
 
   // Called for every frame with the source grid it carries.
   const observeSourceGrid = React.useCallback(
@@ -645,7 +654,10 @@ export function LiveTerminal({
   // a frame after entering fullscreen, when the closure value would still say
   // "windowed". Never touches zoom: the two scaling modes stay independent.
   const postFittedGrid = React.useCallback(
-    (quiet = false, growOnly = false) => {
+    (quiet = false, force = false) => {
+      if (quiet && (manualFitOverride.current || gridRequestRef.current || !attachedRef.current || !dimsRef.current)) {
+        return false;
+      }
       const term = termRef.current;
       const outer = outerRef.current;
       const screen = screenRef.current;
@@ -687,30 +699,30 @@ export function LiveTerminal({
         if (!quiet) toast("Could not measure the terminal size yet.", "error");
         return false;
       }
-      if (grid.cols === dims.cols && grid.rows === dims.rows) {
+      if (!force && grid.cols === dims.cols && grid.rows === dims.rows) {
         if (!quiet)
           toast(
             `Terminal already fits this screen at ${grid.cols}×${grid.rows}.`,
           );
         return true;
       }
-      // Grow-only: never SHRINK a session someone else may be viewing larger.
-      // The auto-fit on first open uses this so a phone (or any smaller viewer)
-      // opening a session already sized for a desktop does not clobber the
-      // desktop's grid; we only post when the proposed grid is at least as big
-      // in BOTH axes AND strictly bigger in at least one.
-      if (growOnly && (grid.cols < dims.cols || grid.rows < dims.rows)) {
+      if (quiet) {
+        if (autoResizeInFlight.current) return false;
+        const sending = hostControl.resizeSession(id, grid.cols, grid.rows, privateHostId)
+          .catch(() => {});
+        autoResizeInFlight.current = sending;
+        void sending.then(() => {
+          if (autoResizeInFlight.current === sending) autoResizeInFlight.current = null;
+        });
         return true;
       }
 
       settleGridRequest();
-      const request: GridRequest | null = quiet
-        ? null
-        : { ...grid, seen: false, timer: null };
+      const request: GridRequest = { ...grid, seen: false, timer: null };
       gridRequestRef.current = request;
       // Only the latest request reports; a newer one supersedes this answer.
       const current = () =>
-        request !== null && gridRequestRef.current === request;
+        gridRequestRef.current === request;
       void hostControl
         .resizeSession(id, grid.cols, grid.rows, privateHostId)
         .then(() => {
@@ -744,83 +756,81 @@ export function LiveTerminal({
     [id, preferredFontPx, privateHostId, settleGridRequest, toast],
   );
 
-  // Fit the source grid to the screen the viewer will actually READ it on. On a
-  // phone that is always the fullscreen overlay: a tap on the terminal promotes
-  // to fullscreen anyway, so fitting the windowed card first produced a grid
-  // sized for a fraction of the screen — the session then rendered as a short
-  // block of text at the top of the overlay with dead space below it, and no
-  // way to grow back. Enter fullscreen first and measure once the browser has
-  // committed that layout (two frames: one for React's commit, one for layout).
-  // The deferred measurement is two frames out, so it can outlive what it was
-  // measuring for: dropped back out of fullscreen, switched session, unmounted.
-  // Hold the frame handle so those transitions can cancel it, and re-check
-  // fullscreen before posting — a resize aimed at an overlay that is gone would
-  // saddle the session with a grid nobody asked for.
-  const pendingFitRafRef = React.useRef<number | null>(null);
-  const cancelPendingFit = React.useCallback(() => {
-    if (pendingFitRafRef.current != null) {
-      cancelAnimationFrame(pendingFitRafRef.current);
-      pendingFitRafRef.current = null;
-    }
-  }, []);
-  React.useEffect(() => cancelPendingFit, [id, cancelPendingFit]);
+  // On touch, measure the committed fullscreen layout. A concurrent route
+  // render can update fullscreenRef before the overlay exists in the DOM.
+  const pendingManualFullscreen = React.useRef<(() => void) | null>(null);
+  React.useLayoutEffect(() => {
+    if (!fullscreen || !pendingManualFullscreen.current) return;
+    const send = pendingManualFullscreen.current;
+    pendingManualFullscreen.current = null;
+    const frame = requestAnimationFrame(send);
+    return () => cancelAnimationFrame(frame);
+  }, [fullscreen]);
+  React.useEffect(() => () => {
+    pendingManualFullscreen.current = null;
+  }, [id, privateHostId]);
 
   const resizeTerminalToScreen = React.useCallback(() => {
-    if (isTouchDevice() && !fullscreenRef.current) {
-      setFullscreen(true);
-      cancelPendingFit();
-      pendingFitRafRef.current = requestAnimationFrame(() => {
-        pendingFitRafRef.current = requestAnimationFrame(() => {
-          pendingFitRafRef.current = null;
-          if (fullscreenRef.current) postFittedGrid();
+    manualFitOverride.current = true;
+    const sendManual = () => {
+      const automatic = autoResizeInFlight.current;
+      if (automatic) {
+        const term = termRef.current;
+        void automatic.then(() => {
+          if (term && termRef.current === term) postFittedGrid(false, true);
         });
-      });
+      } else {
+        postFittedGrid();
+      }
+    };
+    if (isTouchDevice() && !fullscreen) {
+      pendingManualFullscreen.current = sendManual;
+      setFullscreen(true);
       return;
     }
-    cancelPendingFit();
-    postFittedGrid();
-  }, [cancelPendingFit, postFittedGrid, setFullscreen]);
+    sendManual();
+  }, [fullscreen, postFittedGrid, setFullscreen]);
 
   const autoFitIdRef = React.useRef<string | null>(null);
   // A viewer who can type is also allowed to ask the host for a grid size — the
   // same gate `session.resize` is checked against on the host (see the capability
   // list in `authz/envelope.rs`). Read-only viewers never auto-fit.
   const canAutoFit =
-    active && !loading && (viewerIsAuthor || viewerCanWrite) && cliAttached;
+    active && !loading && cliAttached &&
+    (autoFitCanWrite === true || (autoFitCanWrite === null && fitNewSession));
   React.useEffect(() => {
     if (!canAutoFit || autoFitIdRef.current === id) return;
-    // A browser-opened session should fit the screen it is viewed on. Two
-    // paths reach here:
-    //   - The viewer clicked "New session" (`fitNewSession` carries the fresh
-    //     id). That session has no other viewers yet, so we fit EXACTLY —
-    //     growing or shrinking from the default 80x24 to this viewer's space.
-    //   - Any other first open: handoff that landed headless, reopen, sharee
-    //     joining, tab restored. The session may already be sized for another
-    //     viewer, so we GROW ONLY — if the proposed grid is smaller in either
-    //     axis we leave it alone (a phone opening a desktop session must not
-    //     shrink it; two viewers must not fight by alternately resizing). The
-    //     wrapper's own "browser override" rule (see wrapper.rs) still lets a
-    //     fresh local SIGWINCH override the browser.
-    const exactFit = fitNewSession;
     // Wait for replay and layout, and use fullscreen before measuring on touch.
-    if (exactFit && isTouchDevice() && !fullscreenRef.current)
+    if (fitNewSession && isTouchDevice() && !fullscreenRef.current)
       setFullscreen(true);
     let frame: number;
     let attempts = 0;
     const fitWhenMeasured = () => {
-      if (postFittedGrid(true, !exactFit)) {
+      if (postFittedGrid(true)) {
         autoFitIdRef.current = id;
       } else if (++attempts < 10) {
         frame = requestAnimationFrame(fitWhenMeasured);
       }
     };
-    frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(fitWhenMeasured);
-    });
+    let disposed = false;
+    const schedule = () => {
+      if (disposed) return;
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(fitWhenMeasured);
+      });
+    };
+    if (autoFitCanWrite === null) {
+      // Older hosts do not report the result. Repaint has the same scoped
+      // session.write check as resize and does not change the terminal grid.
+      void hostControl.repaintSession(id, privateHostId).then(schedule, () => {});
+    } else {
+      schedule();
+    }
     return () => {
+      disposed = true;
       cancelAnimationFrame(frame);
     };
-  }, [id, canAutoFit, fitNewSession, postFittedGrid, setFullscreen]);
+  }, [id, privateHostId, canAutoFit, autoFitCanWrite, fitNewSession, postFittedGrid, setFullscreen]);
 
   // The viewer's saved inline-code colour (per-user setting), used by the
   // Slack-friendly copy handler. Shared cache key with Settings / HostActions.
@@ -1447,6 +1457,9 @@ export function LiveTerminal({
         socketAuthorized = true;
         initializeFromCache();
       },
+      onAttachment(attached: boolean) {
+        attachedRef.current = attached;
+      },
       onReplayComplete() {
         acceptEvent({ type: "replay_complete" });
       },
@@ -1475,6 +1488,7 @@ export function LiveTerminal({
     // `term.reset()` here — doing so would only discard the scrollback the
     // replay is about to restore, and the replay overwrites any stale grid.
     const markEnded = () => {
+      attachedRef.current = false;
       ended = true;
       setConn("ended");
       setLoading(false);
@@ -1499,6 +1513,7 @@ export function LiveTerminal({
           markEnded(); // clean socket close — session done
           return;
         } catch (error) {
+          attachedRef.current = false;
           if (controller.signal.aborted) return;
           // Privately, only a dropped connection is worth retrying: a refusal
           // or a missing capability would be refused again.
@@ -1546,6 +1561,7 @@ export function LiveTerminal({
     })();
 
     return () => {
+      attachedRef.current = false;
       controller.abort();
       terminalDisposed = true;
       terminalOperations.dispose();
@@ -2218,7 +2234,10 @@ export function LiveTerminal({
   const display: DisplayControls = {
     canResize: viewerIsAuthor || viewerCanWrite,
     fit,
-    onToggleFit: () => setFit((value) => !value),
+    onToggleFit: () => {
+      if (!fit) manualFitOverride.current = false;
+      setFit(!fit);
+    },
     fullscreen,
     // Entering fullscreen as the host (author) auto-arms keyboard
     // capture: a host going fullscreen is there to drive the session.

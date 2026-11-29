@@ -360,6 +360,7 @@ pub enum Operation {
         limit: u32,
         running_only: bool,
         readiness: bool,
+        terminal_fit: bool,
     },
     /// Full-text search within one session's local history. Answered only on the
     /// private channel; the query never crosses the relay.
@@ -1947,6 +1948,7 @@ pub fn verify_as(
                 limit: 8,
                 running_only: false,
                 readiness: false,
+                terminal_fit: false,
             }))
         }
         "sessions.list" => {
@@ -1967,6 +1969,7 @@ pub fn verify_as(
                 limit: a.limit,
                 running_only: a.running_only,
                 readiness: a.readiness,
+                terminal_fit: a.terminal_fit,
             }))
         }
         "history.search" => {

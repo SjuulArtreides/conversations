@@ -55,7 +55,7 @@ it.each([null, false, 3, "finished", {}, ["ready"]])(
   },
 );
 
-it("negotiates readiness with old hosts and retries only an unsupported read", async () => {
+it("negotiates readiness and terminal fit metadata with old hosts and retries only an unsupported read", async () => {
   const calls: unknown[] = [];
   const operation: PrivateChannel["operation"] = async (
     _op,
@@ -63,11 +63,13 @@ it("negotiates readiness with old hosts and retries only an unsupported read", a
     args,
   ) => {
     calls.push(args);
-    return calls.length === 1
+    return calls.length <= 2
       ? {
           status: "refused",
           detail:
-            "malformed operation: unknown field `readiness`, expected one of `after`, `limit`, `running_only` at line 1 column 47",
+            calls.length === 1
+              ? "malformed operation: unknown field `readiness`"
+              : "malformed operation: unknown field `terminal_fit`",
           body: null,
         }
       : { status: "executed", detail: null, body: null };
@@ -76,7 +78,8 @@ it("negotiates readiness with old hosts and retries only an unsupported read", a
   await list(null, 50, true);
   await list("next", 50, true);
   expect(calls).toEqual([
-    { after: null, limit: 50, running_only: true, readiness: true },
+    { after: null, limit: 50, running_only: true, readiness: true, terminal_fit: true },
+    { after: null, limit: 50, running_only: true, terminal_fit: true },
     { after: null, limit: 50, running_only: true },
     { after: "next", limit: 50, running_only: true },
   ]);
@@ -87,4 +90,11 @@ it("negotiates readiness with old hosts and retries only an unsupported read", a
   });
   expect((await denied()).status).toBe("refused");
   expect(refused).toBe(1);
+});
+
+it("accepts host-reported terminal sizing metadata and checks its types", () => {
+  expect(checkBody(body({ can_write: false }))).toEqual(
+    body({ can_write: false }),
+  );
+  expect(() => checkBody(body({ can_write: "true" }))).toThrow();
 });

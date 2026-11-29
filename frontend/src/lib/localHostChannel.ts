@@ -219,7 +219,7 @@ export const localHostChannel: PrivateChannel = {
     read(`${path(session)}/search?${query({ query: text, limit })}`),
   sessionsList: (after = null, limit = 50, running_only = false) =>
     read(
-      `/api/local/sessions?${query({ after, limit, readiness: true, ...(running_only ? { running_only } : {}) })}`,
+      `/api/local/sessions?${query({ after, limit, readiness: true, terminal_fit: true, ...(running_only ? { running_only } : {}) })}`,
     ),
   settingsGet: () => read("/api/local/settings"),
   subscribeTerminal: subscribe,
