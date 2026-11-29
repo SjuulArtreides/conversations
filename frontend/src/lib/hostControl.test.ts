@@ -1040,6 +1040,26 @@ describe("signed keystroke input", () => {
     channel.close();
   });
 
+  it("sends legacy wheel bytes verbatim in the signed typing stream", async () => {
+    await pair();
+    await unlocked();
+    for (let i = 0; i < 3; i++) replies.push((r) => resultFor(r, "executed"));
+    const channel = createInputChannel("s1", () => {});
+    channel.send("a");
+    const wheel = Uint8Array.of(27, 91, 77, 96, 144, 36);
+    channel.send(wheel);
+    channel.send("b");
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    const [first, report, last] = sent.map(payloadOf);
+    expect(report.op).toBe("session.input");
+    expect([first, report, last].map((op) => op.args.ch)).toEqual(
+      Array(3).fill(first.args.ch),
+    );
+    expect([first, report, last].map((op) => op.args.seq)).toEqual([1, 2, 3]);
+    expect(atob(report.args.b64)).toBe(String.fromCharCode(...wheel));
+    channel.close();
+  });
+
   it("gives every caller its own channel so two tabs cannot collide on a sequence number", async () => {
     await pair();
     await unlocked();

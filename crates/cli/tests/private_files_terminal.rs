@@ -4,7 +4,8 @@
 //! process, the REAL `conversations` host binary with its normal
 //! backend and wrapper, and a REAL headless Chromium running the production
 //! `privateChannel.ts` (type-stripped by Node, not rebuilt). The coding agent is
-//! a recording stub that also prints to its terminal. TURN is a loopback
+//! a recording stub that also prints to its terminal. Run `npm ci` in frontend
+//! for the real xterm used by touch emulation. TURN is a loopback
 //! node-turn. Shared test fixtures live under `support/`.
 //!
 //! The test needs a Chromium and a Node with `node-turn` available, so it is
@@ -42,6 +43,15 @@ async fn scenario(chrome: String, node: String, modules: String) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let static_dir = build_static(&node, &root);
+    let xterm =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/node_modules/@xterm/xterm");
+    for (source, dest) in [
+        ("lib/xterm.mjs", "xterm.mjs"),
+        ("css/xterm.css", "xterm.css"),
+    ] {
+        std::fs::copy(xterm.join(source), static_dir.join(dest))
+            .expect("run npm ci in frontend before running the browser fixture");
+    }
     let central = start_central(&root, &static_dir).await;
     let mut host = Host::new(&root, &central.url);
     host.start(&central).await;
@@ -722,6 +732,8 @@ async fn scenario(chrome: String, node: String, modules: String) {
     browser.run("pt.channels.turn.close(); return true;").await;
     evidence.insert("relay_pair", relayed["pair"].clone());
 
+    exercise_touch_wheel(&mut browser, &host).await;
+
     // ---- the machine clipboard was never touched ----
     assert!(
         !host.stubs.join("clipboard.used").exists(),
@@ -810,4 +822,126 @@ async fn scenario(chrome: String, node: String, modules: String) {
     browser
         .run("pt.channels.direct.close(); return true;")
         .await;
+}
+
+async fn exercise_touch_wheel(browser: &mut Browser, host: &Host) {
+    browser
+        .cdp(
+            "Emulation.setTouchEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await;
+    let mounted = browser
+        .run(&format!(
+            r#"
+            const {{ Terminal }} = await import("/xterm.mjs");
+            const {{ bindTerminalTouchScroll, touchWheelInput }} =
+                await import("/lib/terminalTouchScroll.js");
+            const css = Object.assign(document.createElement("link"), {{
+                rel: "stylesheet", href: "/xterm.css"
+            }});
+            await new Promise((resolve, reject) => {{
+                css.onload = resolve;
+                css.onerror = reject;
+                document.head.append(css);
+            }});
+            const box = document.createElement("div");
+            box.style.touchAction = "pan-x pinch-zoom";
+            document.body.append(box);
+            const term = pt.touchTerm = new Terminal({{ disableStdin: true }});
+            term.open(box);
+            const channel = await pt.channel.openPrivateChannel({{
+                host: pt.host, key: pt.keys.main, dlg: null
+            }});
+            let seq = 0;
+            const ch = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                (b) => b.toString(16).padStart(2, "0")).join("");
+            const unbind = bindTerminalTouchScroll(box, {{
+                terminal: () => term,
+                canPan: () => false,
+                canSend: () => true,
+                onScrollGesture: () => {{}},
+                wheel: (terminal, lines, x, y) => {{
+                    const bytes = touchWheelInput(terminal, lines, x, y);
+                    if (bytes.length) {{
+                        pt.touchInput = channel.operation("session.input", {SESSION:?},
+                            {{ ch, seq: ++seq, b64: pt.auth.toBase64(bytes) }},
+                            {{ lifetime: 20 }});
+                    }}
+                }}
+            }});
+            const stream = await channel.subscribeTerminal({SESSION:?}, {{
+                onFrame(frame) {{
+                    if (frame.kind === "snapshot") term.reset();
+                    term.resize(frame.cols, frame.rows);
+                    term.write(frame.data);
+                }},
+                onEnd() {{}}
+            }});
+            pt.touchCleanup = () => {{
+                stream.close();
+                channel.close();
+                unbind();
+                term.dispose();
+                box.remove();
+            }};
+            return true;
+            "#,
+        ))
+        .await;
+    assert_eq!(mounted, json!(true), "mount touch terminal: {mounted}");
+    // The recording PTY program enables alternate screen and SGR mouse tracking.
+    say(host, SESSION, 7, "\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    until(
+        browser,
+        "pt.touchTerm.buffer.active.type === 'alternate' && pt.touchTerm.modes.mouseTrackingMode === 'vt200'",
+        "PTY to enable mouse tracking in xterm",
+    )
+    .await;
+    let point = browser
+        .eval(
+            r#"(() => {
+            const term = pt.touchTerm;
+            const r = term.element.querySelector(".xterm-screen").getBoundingClientRect();
+            return { x: r.left + 4.5 * r.width / term.cols, y: r.top + 7.5 * r.height / term.rows };
+        })()"#,
+        )
+        .await;
+    let x = point["x"].as_f64().expect("touch column");
+    let y = point["y"].as_f64().expect("touch row");
+    for (kind, points) in [
+        ("touchStart", json!([{ "x": x, "y": y - 42.0 }])),
+        ("touchMove", json!([{ "x": x, "y": y }])),
+    ] {
+        browser
+            .cdp(
+                "Input.dispatchTouchEvent",
+                json!({"type": kind, "touchPoints": points}),
+            )
+            .await;
+    }
+    until(
+        browser,
+        "Boolean(pt.touchInput)",
+        "touch drag to generate session input",
+    )
+    .await;
+    browser
+        .cdp(
+            "Input.dispatchTouchEvent",
+            json!({"type": "touchCancel", "touchPoints": []}),
+        )
+        .await;
+    assert_eq!(
+        browser.run("return (await pt.touchInput).status;").await,
+        "executed",
+    );
+    let reports = "\x1b[<64;5;8M".repeat(2);
+    wait(
+        "two wheel-up reports at cell (5, 8) to reach the PTY",
+        || host.stdin_of(SESSION).ends_with(&reports),
+    )
+    .await;
+    let cleanup = browser.run("pt.touchCleanup(); return true;").await;
+    assert_eq!(cleanup, json!(true));
 }
