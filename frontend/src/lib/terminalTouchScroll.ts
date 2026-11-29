@@ -81,6 +81,7 @@ export function bindTerminalTouchScroll(
   },
 ): () => void {
   let lastY: number | null = null;
+  let resumeOnMove = false;
   let x = 0;
   let touchY = 0;
   let startX = 0;
@@ -181,23 +182,50 @@ export function bindTerminalTouchScroll(
     momentumFrame = requestAnimationFrame(glide);
   };
 
-  const onTouchStart = (e: TouchEvent) => {
+  const resetGesture = () => {
+    lastY = null;
     stopMomentum();
-    onScrollGesture(false);
+  };
+
+  const interruptGesture = () => {
+    resumeOnMove = true;
+    resetGesture();
+  };
+
+  const anchorTouch = (touch: Touch) => {
+    resumeOnMove = false;
     axis = null;
-    const single = e.touches.length === 1;
-    lastY = single ? e.touches[0].clientY : null;
-    x = startX = single ? e.touches[0].clientX : 0;
-    touchY = lastY ?? 0;
-    startY = lastY ?? 0;
-    lastMoveAt = single ? performance.now() : 0;
+    x = startX = touch.clientX;
+    lastY = startY = touchY = touch.clientY;
+    lastMoveAt = performance.now();
+  };
+
+  // A second touch can start outside the box without producing a two-touch
+  // move inside it. Invalidate the drag as soon as that finger lands.
+  const onDocumentTouchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 1) interruptGesture();
+  };
+
+  const onTouchStart = (e: TouchEvent) => {
+    onScrollGesture(false);
+    if (e.touches.length !== 1) return;
+    stopMomentum();
+    anchorTouch(e.touches[0]);
   };
 
   const onTouchMove = (e: TouchEvent) => {
-    if (lastY == null || e.touches.length !== 1 || !terminal()) return;
+    if (e.touches.length !== 1) {
+      interruptGesture();
+      return;
+    }
+    if (!terminal()) return;
     if (e.defaultPrevented) {
-      lastY = null;
-      stopMomentum();
+      resumeOnMove = false;
+      resetGesture();
+      return;
+    }
+    if (lastY == null) {
+      if (resumeOnMove) anchorTouch(e.touches[0]);
       return;
     }
 
@@ -244,7 +272,12 @@ export function bindTerminalTouchScroll(
     applyScrollDelta(dy, now);
   };
 
-  const onTouchEnd = () => {
+  const onTouchEnd = (e: TouchEvent) => {
+    if (e.touches.length !== 0) {
+      interruptGesture();
+      return;
+    }
+    resumeOnMove = false;
     if (lastY == null) return;
     lastY = null;
     const fresh =
@@ -261,20 +294,21 @@ export function bindTerminalTouchScroll(
     }
   };
 
-  const onTouchCancel = () => {
-    lastY = null;
-    stopMomentum();
-  };
-
+  const doc = box.ownerDocument;
+  doc.addEventListener("touchstart", onDocumentTouchStart, {
+    capture: true,
+    passive: true,
+  });
   box.addEventListener("touchstart", onTouchStart, { passive: true });
   box.addEventListener("touchmove", onTouchMove, { passive: false });
   box.addEventListener("touchend", onTouchEnd, { passive: true });
-  box.addEventListener("touchcancel", onTouchCancel, { passive: true });
+  box.addEventListener("touchcancel", interruptGesture, { passive: true });
   return () => {
     stopMomentum();
+    doc.removeEventListener("touchstart", onDocumentTouchStart, true);
     box.removeEventListener("touchstart", onTouchStart);
     box.removeEventListener("touchmove", onTouchMove);
     box.removeEventListener("touchend", onTouchEnd);
-    box.removeEventListener("touchcancel", onTouchCancel);
+    box.removeEventListener("touchcancel", interruptGesture);
   };
 }

@@ -5486,8 +5486,12 @@ describe("LiveTerminal (touch device)", () => {
     }
   });
 
-  function renderTouchTui(viewerCanWrite = true, fullscreen = true) {
-    bufferType = "alternate";
+  function renderTouchTui(viewerCanWrite = true, fullscreen = true, {
+    attached = true,
+    buffer = "alternate",
+    mockWheel = true,
+  } = {}) {
+    bufferType = buffer;
     render(
       <LiveTerminal
         privateHostId="host"
@@ -5503,6 +5507,7 @@ describe("LiveTerminal (touch device)", () => {
           },
         ]}
         id="sess-phone-alt"
+        cliAttached={attached}
         viewerCanWrite={viewerCanWrite}
       />,
       { route: fullscreen ? "/sessions/sess-phone-alt?fullscreen=1" : "/sessions/sess-phone-alt" },
@@ -5523,9 +5528,9 @@ describe("LiveTerminal (touch device)", () => {
       const code = event.deltaY < 0 ? 64 : 65;
       for (const listener of dataListeners) listener(`\x1b[<${code};${col};${row}M`);
     });
-    grid.addEventListener("wheel", (event) => wheels(event as WheelEvent));
-    const touch = (y: number) => ({ touches: [{ clientX: 36, clientY: y }] });
-    return { box, touch, wheels };
+    if (mockWheel) grid.addEventListener("wheel", (event) => wheels(event as WheelEvent));
+    const touch = (y: number, x = 36) => ({ touches: [{ clientX: x, clientY: y }] });
+    return { box, grid, term, touch, wheels };
   }
 
   it("sends exact wheel reports at the touched cell in both directions", () => {
@@ -5552,6 +5557,141 @@ describe("LiveTerminal (touch device)", () => {
     expect(fireEvent.touchMove(box, touch(104))).toBe(false);
     expect(wheels).not.toHaveBeenCalled();
     expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("restarts from a fresh position after a second finger touches inside the box", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    const two = { touches: [...touch(76).touches, ...touch(80, 60).touches] };
+    fireEvent.touchStart(box, two);
+    fireEvent.touchMove(box, { touches: [...touch(96).touches, two.touches[1]] });
+    fireEvent.touchEnd(box, touch(96));
+    fireEvent.touchMove(box, touch(116));
+    fireEvent.touchMove(box, touch(124));
+    expect(mockSendInput).not.toHaveBeenCalled();
+    fireEvent.touchMove(box, touch(136));
+    expect(mockSendInput.mock.calls).toEqual([[btoa("\x1b[<64;5;9M")]]);
+  });
+
+  it.each(["alternate", "normal"])(
+    "ignores the stale drag after a second finger outside the box in the %s buffer",
+    (buffer) => {
+      const { box, touch } = renderTouchTui(true, false, { buffer });
+      fireEvent.touchStart(box, touch(64));
+      fireEvent.touchMove(box, touch(76));
+      const two = { touches: [...touch(76).touches, ...touch(80, 60).touches] };
+      fireEvent.touchStart(document.body, two);
+      fireEvent.touchMove(box, two);
+      fireEvent.touchEnd(document.body, touch(76));
+      fireEvent.touchMove(box, touch(116));
+      expect(mockSendInput).not.toHaveBeenCalled();
+      expect(mockScrollLines).not.toHaveBeenCalled();
+    },
+  );
+
+  it("invalidates a one-finger drag on a multi-touch move alone", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchMove(box, { touches: [...touch(76).touches, ...touch(80, 60).touches] });
+    fireEvent.touchMove(box, touch(116));
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("invalidates the drag on an outside second touch even without a two-touch move", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchStart(document.body, { touches: [...touch(76).touches, ...touch(80, 60).touches] });
+    fireEvent.touchEnd(document.body, touch(76));
+    fireEvent.touchMove(box, touch(116));
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("does not start momentum when the dragging finger ends with a touch remaining", () => {
+    const clock = installAnimationFrameClock();
+    try {
+      const { box, touch } = renderTouchTui();
+      fireEvent.touchStart(box, touch(64));
+      clock.advance();
+      fireEvent.touchMove(box, touch(104));
+      expect(mockSendInput).toHaveBeenCalledTimes(1);
+      fireEvent.touchEnd(box, touch(160, 60));
+      expect(clock.pending).toBe(0);
+      clock.advance(40);
+      expect(mockSendInput).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("discards a partial drag on touchcancel", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchCancel(box, touch(76));
+    fireEvent.touchMove(box, touch(116));
+    fireEvent.touchMove(box, touch(124));
+    expect(mockSendInput).not.toHaveBeenCalled();
+    fireEvent.touchMove(box, touch(136));
+    expect(mockSendInput.mock.calls).toEqual([[btoa("\x1b[<64;5;9M")]]);
+  });
+
+  it("sends no touch wheel input when the CLI is detached", () => {
+    const { box, touch, wheels } = renderTouchTui(true, true, { attached: false });
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(104));
+    expect(wheels).not.toHaveBeenCalled();
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { column: 96, encoded: 128 },
+    { column: 223, encoded: 255 },
+    { column: 224, encoded: null },
+  ])("handles legacy touch wheel encoding at column $column", async ({ column, encoded }) => {
+    const { Terminal } = await vi.importActual<typeof import("@xterm/xterm")>("@xterm/xterm");
+    const encoder = new Terminal({ cols: 225, rows: 24 });
+    try {
+      // Supply cell coordinates directly because jsdom lacks xterm layout.
+      const { coreMouseService } = (encoder as unknown as {
+        _core: {
+          coreMouseService: {
+            activeProtocol: string;
+            triggerMouseEvent(event: {
+              col: number; row: number; x: number; y: number;
+              button: number; action: number; ctrl: boolean; alt: boolean; shift: boolean;
+            }): boolean;
+          };
+        };
+      })._core;
+      coreMouseService.activeProtocol = "VT200";
+      const { box, grid, term, touch } = renderTouchTui(true, false, { mockWheel: false });
+      Object.assign(term, { onBinary: encoder.onBinary });
+      grid.addEventListener("wheel", (event) => {
+        const { clientX, clientY, deltaY } = event as WheelEvent;
+        coreMouseService.triggerMouseEvent({
+          col: Math.floor(clientX / 8),
+          row: Math.floor(clientY / 16),
+          x: clientX,
+          y: clientY,
+          button: 4, // WHEEL
+          action: deltaY < 0 ? 0 : 1, // UP / DOWN
+          ctrl: false,
+          alt: false,
+          shift: false,
+        });
+      });
+      const x = (column - 1) * 8;
+      fireEvent.touchStart(box, touch(64, x));
+      fireEvent.touchMove(box, touch(84, x));
+      expect(mockSendInput.mock.calls).toEqual(
+        encoded === null ? [] : [[btoa(String.fromCharCode(27, 91, 77, 96, encoded, 38))]],
+      );
+    } finally {
+      encoder.dispose();
+    }
   });
 
   it("bounds the wheel messages and reports during a long fast drag", () => {
