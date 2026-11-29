@@ -18,13 +18,12 @@ pub mod human;
 pub mod passkey;
 pub mod sessions;
 pub mod store;
-// Stage 1 of the paired-machine browser vouch feature: receive-side types
-// and store wiring. Stage 2 adds the sender path and the private-channel
-// variants that call into these; until then every item here is unreachable
-// from runtime code and the whole module is allow(dead_code) so that CI
-// (clippy -D warnings) stays clean without turning stage 2's sending on
-// prematurely. See the branch cover letter for staging rules.
-#[allow(dead_code)]
+// Paired-machine browser vouch feature. Stage 1: receive-side primitive
+// (parse, verify, admit under pairing-current + per-sender monotone seq).
+// Stage 2: sender path, `machine.vouch` operation, outbox for grants,
+// start-time and at-pairing resync. Stage 3: withdrawal emission on
+// revoke and on unpair with retry across restarts, sticky local
+// refusal. Stage 4: UI and docs.
 pub mod vouch;
 
 pub use envelope::SignedFrame;

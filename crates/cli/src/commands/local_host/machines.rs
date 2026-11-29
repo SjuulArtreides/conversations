@@ -350,6 +350,9 @@ pub struct Spread {
 /// `new` that already paired this machine passes its own machines on), then
 /// pass the pairing on to the machines paired here.
 pub async fn after_owner_pairing(net: &Net<'_>, dir: &Path, new: &Card) -> Vec<Spread> {
+    if let Err(error) = super::vouch_send::resync(dir, Some(&new.host_id)) {
+        eprintln!("Browser vouch resync: {error:#}");
+    }
     let introduced = match own_card(dir) {
         Ok(own) => send_pair(net, dir, &new.host_key, &own).await,
         Err(error) => format!("unreachable: {error:#}"),

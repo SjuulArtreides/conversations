@@ -280,6 +280,29 @@ CREATE TABLE IF NOT EXISTS refused_vouched_keys(
   cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
   label TEXT NOT NULL, refused_at INTEGER NOT NULL,
   PRIMARY KEY(cred_id, source_host_id));
+-- Stage 2: sender-side per-receiver monotone counter. One row per paired
+-- receiver; advanced only at the moment a statement is written to the
+-- channel, so an outbox retry reuses the same `seq` embedded in the signed
+-- statement. The receiver's `vouch_rx_seq` mirrors this value under its
+-- own write lock.
+CREATE TABLE IF NOT EXISTS vouch_tx_seq(
+  target_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+-- Stage 2 + 3 durable outbox for vouch statements this host has committed
+-- to sending to a paired machine. One row per (target, cred_id, op): a
+-- later queued action replaces an earlier queued one for the same
+-- (target, cred_id). The `statement` and `signature` are the exact
+-- already-signed bytes so a retry across a host restart reuses the same
+-- signed form and the same `seq`. `attempts` and `last_error` are
+-- diagnostic; the loop never gives up (unpair clears the row). Removal is
+-- the sender's own commit after the receiver acknowledged with
+-- `status=executed`.
+CREATE TABLE IF NOT EXISTS vouch_outbox(
+  target_host_id TEXT NOT NULL, cred_id TEXT NOT NULL, op TEXT NOT NULL,
+  seq INTEGER NOT NULL, statement BLOB NOT NULL, signature BLOB NOT NULL,
+  queued_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at INTEGER, last_error TEXT,
+  PRIMARY KEY(target_host_id, cred_id));
+CREATE INDEX IF NOT EXISTS vouch_outbox_by_queued ON vouch_outbox(queued_at);
 "#;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
@@ -1738,6 +1761,7 @@ impl Store {
                 params![cred_id],
             )?;
         }
+        super::vouch::queue_grants(&tx, Some(&cred_id), None, now_secs())?;
         tx.commit()?;
         Ok(cred_id)
     }

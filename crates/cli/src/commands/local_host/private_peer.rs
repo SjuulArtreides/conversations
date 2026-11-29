@@ -316,6 +316,25 @@ async fn run(
             None => effect(),
         }
     };
+    let vouch = if super::authz::envelope::claimed_operation(&prepared.payload).as_deref()
+        == Some("machine.vouch")
+    {
+        let envelope: serde_json::Value = serde_json::from_slice(&prepared.payload)?;
+        Some((
+            B64.decode(
+                envelope["args"]["payload"]
+                    .as_str()
+                    .context("missing vouch payload")?,
+            )?,
+            B64.decode(
+                envelope["args"]["signature"]
+                    .as_str()
+                    .context("missing vouch signature")?,
+            )?,
+        ))
+    } else {
+        None
+    };
     let start = Instant::now();
     let mut sent_at: Option<Instant> = None;
     let mut connected = false;
@@ -351,12 +370,23 @@ async fn run(
                                     )
                                     .await?;
                                 }
-                                with_pair(&mut || {
+                                let mut write = || {
                                     let mut open = rtc.channel(channel).context("channel vanished")?;
                                     open.write(false, &request)
                                         .context("could not send the operation")?;
                                     Ok(())
-                                })?;
+                                };
+                                if let Some((payload, signature)) = &vouch {
+                                    super::authz::store::Store::open(dir)?.with_current_vouch(
+                                        &prepared.host_id,
+                                        &prepared.host_key,
+                                        payload,
+                                        signature,
+                                        write,
+                                    )?;
+                                } else {
+                                    with_pair(&mut write)?;
+                                }
                                 sent_at = Some(Instant::now());
                             }
                             Event::ChannelClose(_) => bail!("the recipient host closed the channel"),

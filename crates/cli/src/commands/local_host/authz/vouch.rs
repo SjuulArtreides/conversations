@@ -75,15 +75,6 @@ pub enum VouchOp {
     Withdraw,
 }
 
-impl VouchOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            VouchOp::Grant => "grant",
-            VouchOp::Withdraw => "withdraw",
-        }
-    }
-}
-
 /// The payload bytes a sender signs and a receiver parses after the
 /// signature check succeeds. Unknown fields are refused: a future
 /// extension lifts the protocol version instead.
@@ -142,6 +133,10 @@ impl VouchStatement {
 #[derive(Debug, Clone)]
 pub struct Verified {
     pub statement: VouchStatement,
+    /// The exact bytes the sender signed. Kept here so stage 3's
+    /// withdrawal re-signing can quote them in diagnostics; the
+    /// receive-side effect reads from `statement` and `key_bytes`.
+    #[allow(dead_code)]
     pub payload: Vec<u8>,
     /// The raw browser public key bytes, decoded once at verification.
     pub key_bytes: Vec<u8>,
@@ -250,6 +245,9 @@ pub fn verify(
         return Err(Reject::Malformed("nonce wrong length".into()));
     }
     let alg = Alg::parse(&statement.key_alg).ok_or(Reject::InvalidKey)?;
+    if alg != Alg::Es256 {
+        return Err(Reject::InvalidKey);
+    }
     let key_bytes = B64
         .decode(statement.key.as_bytes())
         .map_err(|_| Reject::InvalidKey)?;
@@ -299,12 +297,24 @@ impl Store {
     /// Verify `(payload, sig)` against `pairing` and apply the vouch on
     /// this host atomically. The caller is the receive-side wire handler
     /// (not yet wired in stage 1): admission here is the firewall point.
+    #[cfg(test)]
     pub fn apply_vouch(
         &mut self,
         payload: &[u8],
         sig: &[u8],
         pairing: &PairedMachine,
         now: i64,
+    ) -> Result<std::result::Result<Applied, Reject>> {
+        self.apply_admitted_vouch(payload, sig, pairing, now, None)
+    }
+
+    pub fn apply_admitted_vouch(
+        &mut self,
+        payload: &[u8],
+        sig: &[u8],
+        pairing: &PairedMachine,
+        now: i64,
+        authority: Option<&super::envelope::Verified>,
     ) -> Result<std::result::Result<Applied, Reject>> {
         let host_id = self.host_id()?;
         let verified = match verify(payload, sig, pairing, &host_id, now) {
@@ -321,13 +331,21 @@ impl Store {
         // committed between account_machines() and here cannot sneak an
         // acceptance past the gate.
         let still_paired: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE host_id=?1 AND host_key=?2 AND unpaired_at IS NULL)",
-            params![pairing.host_id, pairing.host_key],
+            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE host_id=?1 AND host_key=?2 AND agent_kid=?3 AND unpaired_at IS NULL)",
+            params![pairing.host_id, pairing.host_key, pairing.agent_kid],
             |r| r.get(0),
         )?;
         if !still_paired {
             tx.rollback()?;
             return Ok(Err(Reject::PairingAbsent));
+        }
+        if let Some(op) = authority {
+            ensure!(
+                op.dlg.is_none()
+                    && op.kid == pairing.agent_kid
+                    && super::store::same_authority(&tx, op, now)?,
+                "vouch authority changed"
+            );
         }
         // Per-sender monotone seq, inside the same transaction as the
         // enrol/withdraw so a crash cannot leave a seq advanced without
@@ -383,6 +401,7 @@ impl Store {
     /// sender. The next time that sender re-sends the same key (stage 2
     /// resync), it is rejected without enrolling. The receiver's existing
     /// local approvals of the key, if any, are untouched.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn refuse_vouched_key(
         &mut self,
         cred_id: &str,
@@ -406,6 +425,7 @@ impl Store {
     /// Forget a refusal recorded by [`Store::refuse_vouched_key`]. Used
     /// by the "undo refusal" path the owner reaches from the local keys
     /// list (wired in stage 4).
+    #[allow(dead_code)]
     pub fn clear_vouched_refusal(&mut self, cred_id: &str, source_host_id: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM refused_vouched_keys WHERE cred_id=?1 AND source_host_id=?2",
@@ -414,7 +434,8 @@ impl Store {
     }
 
     /// The highest sender sequence this host has applied from each
-    /// paired sender. Stage 2 uses this to decide the next outgoing seq.
+    /// paired sender. Used by tests and by the stage-3 diagnostics.
+    #[allow(dead_code)]
     pub fn last_vouch_seq(&self, source_host_id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -426,9 +447,261 @@ impl Store {
             .optional()?)
     }
 
+    /// Every browser key held locally on THIS host that may be vouched
+    /// for to a paired machine, together with the bytes a sender needs
+    /// to build the statement. The restrictive filter: owner-kind raw
+    /// key (not a passkey), es256 or ed25519, currently unrevoked, with
+    /// every cap in [`VOUCHED_CAPS`] held unrevoked host-wide, and whose
+    /// own approver is not another sender's `pairing:*` edge (so a key a
+    /// paired machine vouched for here is never re-vouched onward). The
+    /// restriction is point 10 of the security rule.
+    #[cfg(test)]
+    fn vouchable_browser_keys(&self) -> Result<Vec<VouchableKey>> {
+        vouchable_browser_keys(&self.conn, None)
+    }
+}
+
+fn vouchable_browser_keys(
+    conn: &rusqlite::Connection,
+    kid: Option<&str>,
+) -> Result<Vec<VouchableKey>> {
+    let mut stmt = conn.prepare(
+        "SELECT cred_id, alg, public_key, label FROM credentials
+         WHERE kind='owner' AND auth='raw_key' AND alg='es256' AND revoked_at IS NULL
+           AND (approver IS NULL OR approver NOT LIKE 'pairing:%')
+           AND (?1 IS NULL OR cred_id=?1)
+         ORDER BY cred_id",
+    )?;
+    let rows = stmt.query_map([kid], |row| {
+        Ok(VouchableKey {
+            cred_id: row.get(0)?,
+            alg: row.get(1)?,
+            public_key: row.get(2)?,
+            label: row.get(3)?,
+        })
+    })?;
+    let mut keys = Vec::new();
+    for row in rows {
+        let row = row?;
+        let mut current = true;
+        for cap in VOUCHED_CAPS {
+            let Ok(epoch) =
+                super::store::current_grant(conn, &row.cred_id, cap, None, false, None)?
+            else {
+                current = false;
+                break;
+            };
+            let independent: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants g
+                 WHERE g.cred_id=?1 AND g.session_id='*' AND g.cap=?2
+                   AND COALESCE(g.epoch,0)=?3 AND g.revoked_at IS NULL
+                   AND (g.approver IS NULL OR g.approver NOT LIKE 'pairing:%'))",
+                params![row.cred_id, cap.as_str(), epoch],
+                |row| row.get(0),
+            )?;
+            current &= independent;
+        }
+        if current {
+            keys.push(row);
+        }
+    }
+    Ok(keys)
+}
+
+fn next_vouch_tx_seq(tx: &rusqlite::Transaction<'_>, target: &str) -> Result<i64> {
+    Ok(tx.query_row(
+        "INSERT INTO vouch_tx_seq(target_host_id,last_seq) VALUES(?1,1)
+         ON CONFLICT(target_host_id) DO UPDATE SET last_seq=last_seq+1
+         RETURNING last_seq",
+        [target],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn queue_grants(
+    tx: &rusqlite::Transaction<'_>,
+    kid: Option<&str>,
+    target: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let mut peers = tx.prepare("SELECT host_id FROM paired_machines WHERE unpaired_at IS NULL AND (?1 IS NULL OR host_id=?1)")?;
+    let peers = peers
+        .query_map([target], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if peers.is_empty() {
+        return Ok(());
+    }
+    for key in vouchable_browser_keys(tx, kid)? {
+        for peer in &peers {
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2)",
+                params![peer, key.cred_id],
+                |row| row.get(0),
+            )?;
+            if pending {
+                continue;
+            }
+            let seq = next_vouch_tx_seq(tx, peer)?;
+            let (_, payload, signature) = build_statement(
+                tx,
+                peer,
+                VouchOp::Grant,
+                &key.cred_id,
+                &key.public_key,
+                &key.alg,
+                &machine_label(&key.label),
+                seq,
+                now,
+            )?;
+            tx.execute(
+                "INSERT INTO vouch_outbox(target_host_id,cred_id,op,seq,statement,signature,queued_at)
+                 VALUES(?1,?2,'grant',?3,?4,?5,?6)
+                 ON CONFLICT(target_host_id,cred_id) DO NOTHING",
+                params![peer, key.cred_id, seq, payload, signature, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn resync_vouch_grants(&mut self, target: Option<&str>, now: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        queue_grants(&tx, None, target, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn with_current_vouch<R>(
+        &self,
+        target: &str,
+        host_key: &[u8],
+        payload: &[u8],
+        signature: &[u8],
+        effect: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        ensure!(
+            self.paired_machine(target)?
+                .is_some_and(|peer| peer.host_key == host_key),
+            "machine pairing changed during vouch"
+        );
+        let current: Option<(String, String)> = tx.query_row(
+            "SELECT cred_id,op FROM vouch_outbox WHERE target_host_id=?1 AND statement=?2 AND signature=?3",
+            params![target, payload, signature],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let (kid, op) = current.context("vouch was superseded")?;
+        if op == "grant" {
+            ensure!(
+                !vouchable_browser_keys(&tx, Some(&kid))?.is_empty(),
+                "browser approval changed during vouch"
+            );
+        }
+        let result = effect()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// The highest sender-side seq this host used toward `target_host_id`
+    /// (`None` before the first send). Used by tests and by the outbox
+    /// replay to decide whether a queued row is still the latest.
+    #[allow(dead_code)]
+    pub fn last_vouch_tx_seq(&self, target_host_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_seq FROM vouch_tx_seq WHERE target_host_id=?1",
+                params![target_host_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Pending rows in receiver sequence order.
+    pub fn pending_vouches(&self, target_host_id: &str) -> Result<Vec<PendingVouch>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_host_id, cred_id, op, seq, statement, signature, queued_at, attempts
+             FROM vouch_outbox WHERE target_host_id=?1
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![target_host_id], |r| {
+            Ok(PendingVouch {
+                target_host_id: r.get(0)?,
+                cred_id: r.get(1)?,
+                op: match r.get::<_, String>(2)?.as_str() {
+                    "grant" => VouchOp::Grant,
+                    "withdraw" => VouchOp::Withdraw,
+                    _ => VouchOp::Grant,
+                },
+                seq: r.get(3)?,
+                payload: r.get(4)?,
+                signature: r.get(5)?,
+                queued_at: r.get(6)?,
+                attempts: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Every outbox row across targets, used by the drain loop so it
+    /// can iterate currently paired machines without redoing joins.
+    pub fn all_pending_vouch_targets(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT target_host_id FROM vouch_outbox")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Drop the queued row for one (target, cred_id). Called after the
+    /// receiver answered `status=executed`, so a retry does not re-send.
+    pub fn clear_vouch_outbox(
+        &mut self,
+        target_host_id: &str,
+        cred_id: &str,
+        seq: i64,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3",
+            params![target_host_id, cred_id, seq],
+        )? > 0)
+    }
+
+    /// Clear every queued row for a target. Used by the unpair path so a
+    /// re-pair does not immediately re-send withdraws from the previous
+    /// pairing.
+    pub fn clear_vouch_outbox_for_target(&mut self, target_host_id: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM vouch_outbox WHERE target_host_id=?1",
+            params![target_host_id],
+        )?)
+    }
+
+    /// Record a failed delivery attempt against one row (increments
+    /// `attempts`, writes a diagnostic message). Keeps the row in the
+    /// queue for the next drain pass.
+    pub fn record_vouch_attempt(
+        &mut self,
+        target_host_id: &str,
+        cred_id: &str,
+        now: i64,
+        error: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE vouch_outbox SET attempts=attempts+1, last_attempt_at=?3, last_error=?4
+             WHERE target_host_id=?1 AND cred_id=?2",
+            params![target_host_id, cred_id, now, error],
+        )?;
+        Ok(())
+    }
+
     /// Every vouched browser key currently applied here, with the sender
     /// that vouched for it. Used by the local keys list (wired in stage
     /// 4).
+    #[allow(dead_code)]
     pub fn vouched_browser_keys(&self) -> Result<Vec<VouchedKey>> {
         let mut stmt = self.conn.prepare(
             "SELECT v.cred_id, v.source_host_id, v.label, v.seq, v.applied_at
@@ -450,6 +723,7 @@ impl Store {
 }
 
 /// One row the receiver kept for a vouched browser key.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VouchedKey {
     pub cred_id: String,
@@ -457,6 +731,116 @@ pub struct VouchedKey {
     pub label: String,
     pub seq: i64,
     pub applied_at: i64,
+}
+
+/// One locally held browser key the sender is allowed to vouch for to
+/// a paired machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VouchableKey {
+    pub cred_id: String,
+    pub alg: String,
+    pub public_key: Vec<u8>,
+    pub label: String,
+}
+
+/// One queued statement the sender still has to deliver. The bytes are
+/// the exact signed form; a retry never re-signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingVouch {
+    pub target_host_id: String,
+    pub cred_id: String,
+    pub op: VouchOp,
+    pub seq: i64,
+    pub payload: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub queued_at: i64,
+    pub attempts: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Build a signed [`VouchStatement`] for `receiver_host_id` under `op`.
+/// The sender's host identity key signs over `VOUCH_DOMAIN || payload`;
+/// the receiver verifies the inner signature against the pinned
+/// `host_key` of the pairing.
+///
+/// `seq` is the sender's monotone counter against `receiver_host_id` at
+/// the moment of signing; the caller advances it via
+/// `next_vouch_tx_seq` inside the same workflow as the
+/// outbox write, so a retry reuses the identical signed bytes (and the
+/// receiver treats a replay as `StaleSequence` or `AlreadyApplied`).
+///
+/// A random 128-bit `nonce` is generated here. Labels longer than 64
+/// characters are refused rather than silently trimmed: a sender must
+/// present the label shape the receiver will accept.
+pub fn build_statement(
+    conn: &rusqlite::Connection,
+    receiver_host_id: &str,
+    op: VouchOp,
+    cred_id: &str,
+    public_key: &[u8],
+    public_key_alg: &str,
+    label: &str,
+    seq: i64,
+    now: i64,
+) -> Result<(VouchStatement, Vec<u8>, Vec<u8>)> {
+    use ring::rand::SecureRandom;
+    ensure!(seq >= 1, "sender sequence must be positive");
+    let public: Vec<u8> = conn.query_row(
+        "SELECT public_key FROM host_identity WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let sender_host_id = key_id(&public);
+    ensure!(
+        sender_host_id != receiver_host_id,
+        "cannot vouch to this machine itself"
+    );
+    let alg = Alg::parse(public_key_alg).context("unsupported key algorithm")?;
+    ensure!(
+        alg.valid_public_key(public_key),
+        "public key does not match {} shape",
+        alg.as_str()
+    );
+    let cleaned = machine_label(label);
+    ensure!(
+        cleaned == label,
+        "sender must present the already-cleaned label"
+    );
+    ensure!(
+        key_id(public_key) == cred_id,
+        "credential id does not match the public key"
+    );
+    let mut raw = [0u8; NONCE_BYTES];
+    ring::rand::SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| anyhow::anyhow!("random number generator failed"))?;
+    let statement = VouchStatement {
+        v: 1,
+        typ: "vouch".into(),
+        op,
+        from: sender_host_id,
+        to: receiver_host_id.to_owned(),
+        seq: u64::try_from(seq).context("sender sequence out of range")?,
+        nonce: B64.encode(raw),
+        iat: now,
+        exp: now
+            .checked_add(MAX_LIFETIME_SECS)
+            .context("clock out of range")?,
+        key_alg: alg.as_str().into(),
+        key: B64.encode(public_key),
+        label: label.to_owned(),
+    };
+    let payload =
+        serde_json::to_vec(&statement).context("serialising a vouch statement cannot fail")?;
+    let message = VouchStatement::signing_bytes(&payload);
+    let pkcs8: Vec<u8> =
+        conn.query_row("SELECT pkcs8 FROM host_identity WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+    let pair = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8)
+        .map_err(|_| anyhow::anyhow!("host identity key is unreadable"))?;
+    let signature = pair.sign(&message).as_ref().to_vec();
+    Ok((statement, payload, signature))
 }
 
 fn apply_grant(
@@ -1151,5 +1535,251 @@ mod tests {
         ));
         let outcome = store.apply_vouch(&payload, &sig, &pairing, now).unwrap();
         assert!(matches!(outcome, Ok(Applied::AlreadyWithdrawn { .. })));
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 2: sender-side build + enqueue + no-onward + resync tests
+    // ------------------------------------------------------------------
+
+    use crate::commands::local_host::authz::enroll_from_cli;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn migration_from_lineage_preserves_existing_pairings() {
+        let dir = private_dir();
+        let mut store = open(dir.path());
+        let peer = Sender::new();
+        let pairing = peer.pin(&mut store, 100);
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE vouch_rx_seq; DROP TABLE vouched_browser_keys;
+             DROP TABLE refused_vouched_keys; DROP TABLE vouch_tx_seq; DROP TABLE vouch_outbox;
+             PRAGMA user_version=22;",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = open(dir.path());
+        assert_eq!(store.paired_machine(&peer.host_id).unwrap(), Some(pairing));
+        assert!(store.all_pending_vouch_targets().unwrap().is_empty());
+        assert!(store.vouched_browser_keys().unwrap().is_empty());
+    }
+
+    /// A sender's own view of the receiver: adds a browser key locally
+    /// then uses the sender-side helpers to vouch for it to a paired
+    /// peer, verifying both the queued state and the exact signed form.
+    #[test]
+    fn stage2_sender_builds_a_statement_a_receiver_accepts() {
+        let dir = private_dir();
+        let now = 1_700_000_000;
+        let (key, cred_id) = fresh_browser_key();
+        let mut sender_store = open(dir.path());
+        // Pretend a paired peer whose host identity key we pin.
+        let peer = Sender::new();
+        let peer_pairing = peer.pin(&mut sender_store, now);
+        // Locally approve the browser key on THIS (sender) host so it
+        // is vouchable. `enroll_from_cli` triggers the sender-side
+        // enqueue; we then read the queue and verify.
+        drop(sender_store);
+        enroll_from_cli(
+            dir.path(),
+            "owner",
+            "es256",
+            &STANDARD.encode(&key),
+            "phone-chrome",
+            &VOUCHED_CAPS
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let sender_store = open(dir.path());
+        let queued = sender_store.pending_vouches(&peer_pairing.host_id).unwrap();
+        assert_eq!(queued.len(), 1, "one grant per paired peer per key");
+        assert_eq!(queued[0].cred_id, cred_id);
+        assert_eq!(queued[0].op, VouchOp::Grant);
+        assert_eq!(queued[0].seq, 1);
+        // Now stand up a fresh receiver that pins the sender and tries
+        // to apply the exact queued bytes.
+        let receiver_dir = private_dir();
+        let mut receiver_store = open(receiver_dir.path());
+        let sender_host_public = {
+            let mut s = open(dir.path());
+            s.host_public_key().unwrap()
+        };
+        let sender_host_id = key_id(&sender_host_public);
+        // The receiver needs the sender in `paired_machines` under the
+        // sender's host key; a convenience dummy agent key is enough.
+        let dummy_agent = [7u8; 32];
+        receiver_store
+            .pair_machine(&sender_host_public, &dummy_agent, "sender", now)
+            .unwrap();
+        let pairing = receiver_store
+            .paired_machine(&sender_host_id)
+            .unwrap()
+            .unwrap();
+        // The statement is addressed to `peer_pairing.host_id`, not to
+        // this receiver. A properly firewalled receive-side rejects it
+        // with WrongAudience before any effect.
+        let outcome = receiver_store
+            .apply_vouch(&queued[0].payload, &queued[0].signature, &pairing, now)
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(Reject::WrongAudience)),
+            "cross-delivery must be rejected, got {outcome:?}"
+        );
+    }
+
+    /// The round trip: sender's queued statement reaches the ACTUAL
+    /// addressed receiver and is admitted as a grant with the lineage
+    /// edge the receiver will cascade on unpair.
+    ///
+    /// `enroll_from_cli` reads the current wall clock when signing the
+    /// vouch, so the receiver has to admit at a matching `now` for the
+    /// signed expiry window to still be valid.
+    #[test]
+    fn stage2_sender_statement_is_accepted_by_the_addressed_receiver() {
+        let now = super::super::store::now_secs();
+        let (key, cred_id) = fresh_browser_key();
+        // Receiver: a fresh host with its own identity.
+        let receiver_dir = private_dir();
+        let mut receiver_store = open(receiver_dir.path());
+        let receiver_host_id = receiver_store.host_id().unwrap();
+        // Sender: another fresh host; receiver pairs it in.
+        let sender_dir = private_dir();
+        let mut sender_store = open(sender_dir.path());
+        let sender_host_public = sender_store.host_public_key().unwrap();
+        let sender_host_id = key_id(&sender_host_public);
+        let sender_agent = {
+            let (_pkcs8, pub_bytes) = sender_store.agent_key().unwrap();
+            pub_bytes
+        };
+        receiver_store
+            .pair_machine(&sender_host_public, &sender_agent, "sender", now)
+            .unwrap();
+        let pairing_on_receiver = receiver_store
+            .paired_machine(&sender_host_id)
+            .unwrap()
+            .unwrap();
+        // The sender also records the receiver as a paired machine so
+        // its enqueue path picks it up. The sender needs the
+        // receiver's identity key and a receiver-side agent key — the
+        // former is the receiver's host_id key, the latter does not
+        // matter here.
+        let receiver_host_public = {
+            let mut s = open(receiver_dir.path());
+            s.host_public_key().unwrap()
+        };
+        sender_store
+            .pair_machine(&receiver_host_public, &[9u8; 32], "receiver", now)
+            .unwrap();
+        drop(sender_store);
+        // Locally approve the browser key on the sender; this triggers
+        // enqueue toward the receiver.
+        enroll_from_cli(
+            sender_dir.path(),
+            "owner",
+            "es256",
+            &STANDARD.encode(&key),
+            "phone-chrome",
+            &VOUCHED_CAPS
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let sender_store = open(sender_dir.path());
+        let pending = sender_store.pending_vouches(&receiver_host_id).unwrap();
+        assert_eq!(pending.len(), 1);
+        // The receiver admits the queued statement.
+        let outcome = receiver_store
+            .apply_vouch(
+                &pending[0].payload,
+                &pending[0].signature,
+                &pairing_on_receiver,
+                now,
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, Ok(Applied::Enrolled { .. })),
+            "receiver should enrol, got {outcome:?}"
+        );
+        // The receiver now lists it as vouched.
+        let listed = receiver_store.vouched_browser_keys().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cred_id, cred_id);
+        assert_eq!(listed[0].source_host_id, sender_host_id);
+    }
+
+    /// No onward vouching: a key already on this host only because
+    /// another paired machine vouched for it (`approver LIKE
+    /// 'pairing:*'`) is NOT re-vouched to a third machine.
+    #[test]
+    fn stage2_no_onward_vouching_of_pairing_approved_keys() {
+        let now = 1_700_000_000;
+        let (key, cred_id) = fresh_browser_key();
+        let middle_dir = private_dir();
+        let mut middle_store = open(middle_dir.path());
+        // A -> middle: middle is paired to A (sender) AND to C (third
+        // machine). A sends us a vouch for a key. We must NOT then
+        // vouch it onward to C.
+        let a = Sender::new();
+        let pairing_a = a.pin(&mut middle_store, now);
+        // Pair C into middle (receiver side of middle).
+        let c_host = [5u8; 32];
+        let c_agent = [6u8; 32];
+        middle_store
+            .pair_machine(&c_host, &c_agent, "C", now)
+            .unwrap();
+        let middle_host_id = middle_store.host_id().unwrap();
+        // A vouches the key to middle.
+        let (payload, sig) = a.sign(&statement(
+            &a,
+            &middle_host_id,
+            VouchOp::Grant,
+            &key,
+            1,
+            now,
+        ));
+        let outcome = middle_store
+            .apply_vouch(&payload, &sig, &pairing_a, now)
+            .unwrap();
+        assert!(matches!(outcome, Ok(Applied::Enrolled { .. })));
+        // Middle's sender-side set should NOT include this key: its
+        // approver is `pairing:{a.host_id}`.
+        let vouchable = middle_store.vouchable_browser_keys().unwrap();
+        assert!(
+            vouchable.iter().all(|k| k.cred_id != cred_id),
+            "vouched key must not reappear in the sender-side vouchable set"
+        );
+        // The eligibility probe reports exactly that reason.
+        middle_store.resync_vouch_grants(None, now).unwrap();
+        assert!(middle_store.all_pending_vouch_targets().unwrap().is_empty());
+    }
+
+    /// `build_statement` refuses an uncleaned label so the sender
+    /// cannot launder a label that would survive on the receiver.
+    #[test]
+    fn stage2_build_statement_refuses_uncleaned_label() {
+        let now = 1_700_000_000;
+        let dir = private_dir();
+        let mut store = open(dir.path());
+        let peer = Sender::new();
+        let _pairing = peer.pin(&mut store, now);
+        let (key, cred_id) = fresh_browser_key();
+        let dirty = "  trailing-space ";
+        let outcome = super::build_statement(
+            &store.conn,
+            &peer.host_id,
+            VouchOp::Grant,
+            &cred_id,
+            &key,
+            "es256",
+            dirty,
+            1,
+            now,
+        );
+        assert!(outcome.is_err(), "uncleaned label must be refused");
     }
 }

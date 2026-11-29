@@ -6470,6 +6470,96 @@ exit 0
     }
 
     #[test]
+    fn paired_hosts_receive_full_browser_approval_only() {
+        if !isolated("write::paired_hosts_receive_full_browser_approval_only") {
+            return;
+        }
+        use crate::commands::local_host::{machines, vouch_send};
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        runtime().block_on(async {
+            let m = Machines::new().await;
+            let sender = m.sender.dir();
+            let receiver = m.receiver.dir();
+            let mut source = Store::open(sender).unwrap();
+            let rng = ring::rand::SystemRandom::new();
+            let approve = |source: &mut Store, grants: &[authz::store::Grant]| {
+                let key =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+                let key =
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key.as_ref(), &rng)
+                        .unwrap();
+                source
+                    .enroll(
+                        authz::store::Kind::Owner,
+                        authz::envelope::Alg::Es256,
+                        key.public_key().as_ref(),
+                        "Phone",
+                        grants,
+                    )
+                    .unwrap()
+            };
+            let full: Vec<_> = authz::vouch::VOUCHED_CAPS
+                .iter()
+                .map(|cap| authz::store::Grant::parse(cap.as_str()).unwrap())
+                .collect();
+            let existing = approve(&mut source, &full);
+            machines::pair_card(receiver, &machine_card(sender)).unwrap();
+            machines::pair_card(sender, &machine_card(receiver)).unwrap();
+            let http = reqwest::Client::new();
+            let net = machines::Net {
+                http: &http,
+                server: &m.central,
+                cookie: None,
+            };
+            vouch_send::resync(sender, Some(&m.receiver.host_id)).unwrap();
+            let later = approve(&mut source, &full);
+            let scoped = approve(
+                &mut source,
+                &[authz::store::Grant::parse(&format!("session.write:{A}")).unwrap()],
+            );
+            vouch_send::drain(&net, sender).await.unwrap();
+            let target = Store::open(receiver).unwrap();
+            let keys = target.vouched_browser_keys().unwrap();
+            assert_eq!(keys.len(), 2);
+            for kid in [existing, later] {
+                assert!(keys
+                    .iter()
+                    .any(|key| key.cred_id == kid && key.source_host_id == m.sender.host_id));
+            }
+            assert!(!keys.iter().any(|key| key.cred_id == scoped));
+            vouch_send::resync(sender, None).unwrap();
+            vouch_send::drain(&net, sender).await.unwrap();
+            assert_eq!(target.vouched_browser_keys().unwrap(), keys);
+
+            // Form a chain without the usual automatic introduction, so C
+            // really is paired only with B. B must not repeat A's approvals.
+            let (third, _) = world();
+            let (third_host, _third_terminals) = arc_host(&third);
+            serve_socket(third.dir(), third_host.clone());
+            m.relay
+                .routes
+                .lock()
+                .unwrap()
+                .insert(third.host_id.clone(), third_host);
+            machines::pair_card(third.dir(), &machine_card(receiver)).unwrap();
+            machines::pair_card(receiver, &machine_card(third.dir())).unwrap();
+            assert!(target.paired_machine(&third.host_id).unwrap().is_some());
+            assert!(source.paired_machine(&third.host_id).unwrap().is_none());
+            vouch_send::resync(receiver, None).unwrap();
+            assert!(
+                target.pending_vouches(&third.host_id).unwrap().is_empty(),
+                "vouched approvals must not be queued onward"
+            );
+            vouch_send::drain(&net, receiver).await.unwrap();
+            assert!(Store::open(third.dir())
+                .unwrap()
+                .vouched_browser_keys()
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
     fn paired_machines_control_each_other_for_every_session_until_either_unpairs() {
         if !isolated(
             "write::paired_machines_control_each_other_for_every_session_until_either_unpairs",
