@@ -236,7 +236,7 @@ impl MessagingMcp {
                 .request(Method::POST, path, Some(json!(request)))
                 .await?;
             if let Some(id) = result["session_id"].as_str() {
-                result["session_url"] = json!(client.session_url(id)?);
+                result["session_url"] = json!(client.session_url(id, result["host_id"].as_str())?);
             }
             let status = result["status"].as_str().unwrap_or("unknown");
             let dispatched = result["dispatched"].as_bool().unwrap_or(false);

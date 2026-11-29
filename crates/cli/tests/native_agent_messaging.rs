@@ -857,12 +857,15 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .to_owned();
 
     // 1. Paired start: request a session on B with an explicit cwd on B.
-    let cwd_on_b = b.work.display().to_string();
+    let explicit = b.root.join("different-project");
+    std::fs::create_dir(&explicit).unwrap();
+    let cwd_on_b = explicit.display().to_string();
+    let brief = "write a poem\nKeep  spaces, \"quotes\", and 🪶.\n";
     let paired = mcp
         .tool(
             "sessions_handoff",
             json!({
-                "brief": "write a poem",
+                "brief": brief,
                 "idempotency_key": "paired-1",
                 "agent": "claude",
                 "machine": machine_label,
@@ -881,6 +884,10 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     assert_eq!(paired["status"], "started", "{paired}");
     assert_eq!(paired["machine"], machine_label);
     let child = paired["session_id"].as_str().expect("child id").to_owned();
+    assert_eq!(
+        paired["session_url"],
+        format!("{}/private/{}?host={}", central.url, child, b_id)
+    );
     // The signed child UUID is recorded on the target and bound to this source.
     let recorded_child: String = rusqlite::Connection::open_with_flags(
         b.runtime.join("authz.db"),
@@ -908,12 +915,35 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     )
     .unwrap();
     assert_eq!(origin, "signed_start");
+    let recorded_cwd: String = rusqlite::Connection::open(b.runtime.join("authz.db"))
+        .unwrap()
+        .query_row(
+            "SELECT cwd FROM sessions WHERE session_id=?1",
+            [&child],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(recorded_cwd).unwrap(),
+        std::fs::canonicalize(&explicit).unwrap()
+    );
+    let argv_path = b.stubs.join(format!("claude.argv.{child}"));
+    wait_until("the paired launch received its brief", 10, || {
+        argv_path.exists()
+    })
+    .await;
+    let argv: Vec<String> = serde_json::from_slice(&std::fs::read(argv_path).unwrap()).unwrap();
+    let prompt = argv.windows(2).find(|args| args[0] == "--").unwrap()[1].as_str();
+    assert_eq!(
+        prompt.split_once("\n\n").unwrap().1.as_bytes(),
+        brief.as_bytes()
+    );
     // 2b. Replayed by idempotency key: the same child is returned, nothing starts twice.
     let replay = mcp
         .tool(
             "sessions_handoff",
             json!({
-                "brief": "write a poem",
+                "brief": brief,
                 "idempotency_key": "paired-1",
                 "agent": "claude",
                 "machine": machine_label,
@@ -923,6 +953,7 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .await
         .unwrap();
     assert_eq!(replay["session_id"], child, "{replay}");
+
     let starts_on_b: i64 = rusqlite::Connection::open_with_flags(
         b.runtime.join("authz.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1076,8 +1107,53 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .display()
         .to_string();
     assert!(
-        default_cwd == cwd_on_b || default_cwd == canonical,
-        "default cwd {default_cwd} did not match {cwd_on_b} or {canonical}"
+        default_cwd == b.work.to_string_lossy() || default_cwd == canonical,
+        "default cwd {default_cwd} did not match {canonical}"
+    );
+
+    let home = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "use the target home",
+                "idempotency_key": "paired-home",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": "~/different-project",
+            }),
+        )
+        .await
+        .unwrap();
+    let home_child = home["session_id"].as_str().unwrap();
+    let home_cwd: String = rusqlite::Connection::open(b.runtime.join("authz.db"))
+        .unwrap()
+        .query_row(
+            "SELECT cwd FROM sessions WHERE session_id=?1",
+            [home_child],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(home_cwd).unwrap(),
+        std::fs::canonicalize(&explicit).unwrap()
+    );
+
+    let oversize = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "\\".repeat(8192),
+                "idempotency_key": "paired-oversize",
+                "agent": "claude",
+                "machine": machine_label,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        oversize.contains("too large after JSON encoding")
+            && oversize.contains("shorten the brief"),
+        "{oversize}"
     );
 
     // 4. Missing directory → the target's own filesystem error.
@@ -1118,10 +1194,11 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
 
     // 6. Guest-writable source: block paired starts via paired_tools_allowed.
-    a.authz_sql(&format!(
+    let grant_guest = format!(
         "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
          INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{S}','session.write',0,NULL);"
-    ));
+    );
+    a.authz_sql(&grant_guest);
     let guest_blocked = mcp
         .tool(
             "sessions_handoff",
@@ -1139,8 +1216,124 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         guest_blocked.contains("Other people can type into this session"),
         "guest-writable error: {guest_blocked}"
     );
+    let guest_end = mcp
+        .tool("sessions_end", json!({"session_id": child}))
+        .await
+        .unwrap_err();
+    assert!(
+        guest_end.contains("Other people can type into this session"),
+        "{guest_end}"
+    );
     // Clean the fake guest grant up: the rest of the test wants the normal rule.
-    a.authz_sql("DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';");
+    let remove_guest = "DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';";
+    a.authz_sql(remove_guest);
+
+    let barrier = root.join("channel-write-barrier");
+    std::fs::create_dir(&barrier).unwrap();
+    let extra = [("CONVERSATIONS_TEST_PEER_BEFORE_WRITE", barrier.as_path())];
+    let mut paused = a.mcp(S, false, &extra).await;
+    for (tool, args) in [
+        (
+            "sessions_handoff",
+            json!({
+                "brief": "prepared before a guest grant",
+                "idempotency_key": "paired-write-guard",
+                "agent": "claude",
+                "machine": b_id,
+            }),
+        ),
+        ("sessions_end", json!({"session_id": child})),
+    ] {
+        let hold = barrier.join("hold");
+        let ready = barrier.join("ready");
+        std::fs::write(&hold, b"hold").unwrap();
+        let (result, ()) = tokio::join!(paused.tool(tool, args), async {
+            wait_until("the paired request is ready to write", 8, || ready.exists()).await;
+            a.authz_sql(&grant_guest);
+            std::fs::remove_file(ready).unwrap();
+            std::fs::remove_file(hold).unwrap();
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("Other people can type into this session"),
+            "{tool}: {error}"
+        );
+        a.authz_sql(remove_guest);
+    }
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE idem='paired-write-guard'"),
+        0
+    );
+
+    let hold = barrier.join("hold");
+    let ready = barrier.join("ready");
+    std::fs::write(&hold, b"hold").unwrap();
+    let (collision, collided_child) = tokio::join!(
+        paused.tool(
+            "sessions_handoff",
+            json!({
+                "brief": "a colliding paired start",
+                "idempotency_key": "paired-collision",
+                "agent": "claude",
+                "machine": b_id,
+            }),
+        ),
+        async {
+            wait_until("the colliding request is ready", 8, || ready.exists()).await;
+            let child: String = rusqlite::Connection::open(a.runtime.join("authz.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT child_session_id FROM paired_start_sends
+                     WHERE source_session=?1 AND idem='paired-collision'",
+                    [S],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            b.start_session(&child).await;
+            std::fs::remove_file(ready).unwrap();
+            std::fs::remove_file(hold).unwrap();
+            child
+        }
+    );
+    let collision = collision.unwrap_err();
+    assert!(collision.contains("session already exists"), "{collision}");
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE idem='paired-collision'"),
+        0,
+    );
+    let refused_end = mcp
+        .tool("sessions_end", json!({ "session_id": collided_child }))
+        .await
+        .unwrap_err();
+    assert!(
+        refused_end.contains("paired target refused the end"),
+        "{refused_end}"
+    );
+
+    a.start_session(U).await;
+    let mut another_source = a.mcp(U, false, &[]).await;
+    let wrong_source = another_source
+        .tool("sessions_end", json!({"session_id": child}))
+        .await
+        .unwrap_err();
+    assert!(
+        wrong_source.contains("did not start the session"),
+        "{wrong_source}"
+    );
+    assert!(!b.stubs.join(format!("claude.done.{child}")).exists());
+
+    let pid_file = b.stubs.join(format!("claude.pid.{child}"));
+    wait_until("the exact paired child started", 10, || pid_file.exists()).await;
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let child_alive = || {
+        std::process::Command::new("/bin/ps")
+            .args(["-p", pid.trim(), "-o", "pid="])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(child_alive(), "the child was not running before the end");
 
     // 7. sessions_end on a paired-started child routes to the target over the
     // private channel. The target records a journal entry for the signed
@@ -1151,18 +1344,22 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .unwrap();
     assert_eq!(ended["status"], "ending", "{ended}");
     assert_eq!(ended["machine"], machine_label);
-    let end_journaled: i64 = rusqlite::Connection::open_with_flags(
+    wait_until("the exact paired child exited", 10, || !child_alive()).await;
+    let end_record: String = rusqlite::Connection::open_with_flags(
         b.runtime.join("authz.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap()
     .query_row(
-        "SELECT COUNT(*) FROM op_journal WHERE cap='session.write' AND state IN ('dispatching','done')",
-        [],
+        "SELECT result FROM op_journal WHERE cap='session.write' AND state='done' AND session_id=?1",
+        [&child],
         |r| r.get(0),
     )
     .unwrap();
-    assert!(end_journaled >= 1, "the paired end was not journaled on B");
+    assert_eq!(
+        serde_json::from_str::<Value>(&end_record).unwrap(),
+        json!({"event": "paired_end", "source_host": a_id, "source_session": S, "child_session": child})
+    );
     // A random UUID that this source never started is refused: it is not in
     // paired_start_sends, so the end goes to the local socket path and fails
     // because the local host has no such registered session.
@@ -1189,7 +1386,7 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .tool(
             "sessions_handoff",
             json!({
-                "brief": "write a poem",
+                "brief": brief,
                 "idempotency_key": "paired-1",
                 "agent": "claude",
                 "machine": c_id,
@@ -1204,7 +1401,8 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
     assert!(!c.stubs.join("claude.runs").exists());
 
-    // Prevent the unpair notification from updating the source's view.
+    // 8. Unpair on B: a paired start is refused from A, even if A's local
+    // pairing is still there (because the notification from B never arrived).
     *central.hostile.blocked_relay.lock().unwrap() = Some(a_id.clone());
     let unpair = b.cli(&["machine", "unpair", "--yes", &a_id]);
     *central.hostile.blocked_relay.lock().unwrap() = None;
@@ -1213,14 +1411,13 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         a.authz_count(&format!(
             "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id='{b_id}'"
         )),
-        1,
+        1
     );
     assert_eq!(
-        b.authz_count(&format!(
-            "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id='{a_id}'"
-        )),
-        0,
+        b.authz_count("SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL"),
+        0
     );
+    let offers_before = central.recorded.relay_requests(&b_id, "peer_offer");
     let after_unpair = mcp
         .tool(
             "sessions_handoff",
@@ -1236,12 +1433,31 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .unwrap_err();
     assert!(
         after_unpair.contains("only a currently paired machine"),
-        "post-unpair error: {after_unpair}"
+        "{after_unpair}"
+    );
+    assert!(central.recorded.relay_requests(&b_id, "peer_offer") > offers_before);
+
+    a.authz_sql("UPDATE paired_machines SET label='same label' WHERE unpaired_at IS NULL");
+    let ambiguous = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "ambiguous destination",
+                "idempotency_key": "paired-ambiguous",
+                "agent": "claude",
+                "machine": "same label",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("more than one paired machine")
+            && ambiguous.matches("same label (").count() == 2,
+        "{ambiguous}"
     );
 
-    // 8. The local handoff path is unchanged by Stage 2: no `machine` set,
-    // and B is never asked.
-    let before_b = central.recorded.relay_requests(&b_id, "peer_offer");
+    // A local handoff requires no paired target and starts its child on A.
+    let before_b = b.authz_count("SELECT COUNT(*) FROM paired_session_starts");
     let local = mcp
         .tool(
             "sessions_handoff",
@@ -1254,7 +1470,7 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         .await
         .unwrap();
     assert_eq!(
-        central.recorded.relay_requests(&b_id, "peer_offer"),
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts"),
         before_b
     );
     assert!(local["session_id"].as_str().is_some(), "{local}");

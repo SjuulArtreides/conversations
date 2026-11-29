@@ -165,11 +165,19 @@ impl MessagingClient {
         self
     }
 
-    pub(crate) fn session_url(&self, session: &str) -> Result<String> {
+    pub(crate) fn session_url(&self, session: &str, host_id: Option<&str>) -> Result<String> {
         let mut url = self.origin.clone();
+        let route = if host_id.is_some() {
+            "private"
+        } else {
+            "sessions"
+        };
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid origin"))?
-            .extend(["sessions", session]);
+            .extend([route, session]);
+        if let Some(host_id) = host_id {
+            url.query_pairs_mut().append_pair("host", host_id);
+        }
         Ok(url.into())
     }
 
@@ -976,7 +984,7 @@ fn other_static(state: &str) -> &'static str {
 
 fn paired_note(state: &str) -> &'static str {
     match state {
-        "started" => "The paired target reports the child session has started on that machine. Follow it in that host's UI; ending it from here is not available yet.",
+        "started" => "The paired target reports the child session has started on that machine. Follow it in that host's UI or use sessions_end with its session id.",
         "replayed" => "The paired target already held this request and replayed its earlier result; no second child was started.",
         "failed" => "The paired target refused the start. See the error in the response for details.",
         "uncertain" => "The paired target did not confirm the start in time. Retry with the same idempotency key.",

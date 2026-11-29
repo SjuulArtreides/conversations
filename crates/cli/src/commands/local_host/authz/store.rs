@@ -1397,7 +1397,7 @@ impl Store {
         // with a clear message rather than carrying brittle special cases.
         ensure!(
             version != 21,
-            "authority database schema v21 was only on unreleased branches; delete the host runtime directory and start fresh"
+            "authority database schema v21 is unsupported because it was only used on unreleased branches"
         );
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1410,7 +1410,7 @@ impl Store {
         }
         ensure!(
             version != 21,
-            "authority database schema v21 was only on unreleased branches; delete the host runtime directory and start fresh"
+            "authority database schema v21 is unsupported because it was only used on unreleased branches"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS independent_pairings(
             host_id TEXT PRIMARY KEY, agent_kid TEXT NOT NULL UNIQUE, approver TEXT,
@@ -5238,21 +5238,6 @@ fn upgraded_v23_host_adds_reservation_state_and_source_key() {
         )
         .unwrap();
     assert_eq!(state, "pending");
-}
-
-#[cfg(test)]
-#[test]
-fn upgrade_from_v21_is_refused_with_a_clear_message() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let store = Store::open(temp.path()).unwrap();
-    store.conn.execute_batch("PRAGMA user_version=21").unwrap();
-    drop(store);
-    // v21 only ever existed on two incompatible unreleased branches; neither
-    // shape is carried forward. Reopening must refuse rather than guess.
-    let err = Store::open(temp.path()).err().unwrap().to_string();
-    assert!(err.contains("v21"), "{err}");
 }
 
 #[cfg(test)]

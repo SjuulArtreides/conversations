@@ -151,6 +151,12 @@ fn sign_op_for(
         "op": op, "sess": target, "jti": jti,
         "iat": now, "exp": now + lifetime, "args": args,
     }))?;
+    if op == "agent.paired.start" {
+        ensure!(
+            payload.len() <= authz::envelope::MAX_PAYLOAD_BYTES,
+            "paired start request is too large after JSON encoding; shorten the brief or working directory"
+        );
+    }
     let pair = signature::Ed25519KeyPair::from_pkcs8(&pkcs8)
         .map_err(|_| anyhow::anyhow!("agent key is unreadable"))?;
     let mut signed = DOMAIN_OP.to_vec();

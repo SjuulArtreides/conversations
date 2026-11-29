@@ -115,6 +115,7 @@ export interface SessionEntry {
   last_activity: string | null;
   running: boolean;
   readiness?: AgentReadiness;
+  paired_source?: { host_id: string; session_id: string } | null;
   prs?: string[];
   /** False when native continuation data is unavailable; absent on older hosts. */
   reopenable?: boolean;
