@@ -146,6 +146,7 @@ pub struct Listed {
     pub label: String,
     pub this_machine: bool,
     pub paired: bool,
+    pub approver: Option<String>,
     /// `true` when the exact identity key was permanently refused here from a
     /// startup prompt. `machine pair` clears it.
     #[serde(default)]
@@ -203,6 +204,10 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
             (card.host_id == host.id).then(|| Listed {
                 fingerprint: fingerprint(&card.host_id),
                 this_machine: card.host_id == own,
+                approver: paired
+                    .iter()
+                    .find(|m| m.host_id == card.host_id)
+                    .and_then(|m| m.approver.clone()),
                 paired: paired.iter().any(|m| m.host_id == card.host_id),
                 refused: refused.iter().any(|m| m.host_id == card.host_id),
                 host_id: card.host_id.clone(),
@@ -219,6 +224,7 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
                 label: machine.label,
                 this_machine: false,
                 paired: true,
+                approver: machine.approver,
                 refused: false,
                 card: None,
             });
@@ -234,6 +240,7 @@ pub async fn account_machines(net: &Net<'_>, dir: &Path) -> Result<Vec<Listed>> 
                 label: machine.label,
                 this_machine: false,
                 paired: false,
+                approver: None,
                 refused: true,
                 card: None,
             });
@@ -490,28 +497,37 @@ pub struct Unpaired {
 
 /// Unpair `host_id` here (revoking its credential at once), then ask it to
 /// drop this machine too while this machine can still reach it.
+#[cfg(test)]
 pub async fn unpair(net: &Net<'_>, dir: &Path, host_id: &str) -> Result<Unpaired> {
-    let machine = {
-        let (dir, host_id) = (dir.to_path_buf(), host_id.to_owned());
-        tokio::task::spawn_blocking(move || -> Result<Option<PairedMachine>> {
-            authz::ensure_dir(&dir)?;
-            let store = Store::open(&dir)?;
-            Ok(store
-                .paired_machines()?
-                .into_iter()
-                .find(|m| m.host_id == host_id || fingerprint(&m.host_id) == host_id))
+    let (machine, expected) = unpair_preview(dir, host_id)?;
+    unpair_confirmed(net, dir, machine, expected).await
+}
+
+pub fn unpair_preview(dir: &Path, host_id: &str) -> Result<(PairedMachine, Vec<String>)> {
+    let mut store = Store::open(dir)?;
+    let machine = store
+        .paired_machines()?
+        .into_iter()
+        .find(|m| m.host_id == host_id || fingerprint(&m.host_id) == host_id)
+        .context("that machine is not paired here")?;
+    let preview = store.revocation_preview(&machine.agent_kid)?;
+    Ok((machine, preview))
+}
+
+pub async fn unpair_confirmed(
+    net: &Net<'_>,
+    dir: &Path,
+    machine: PairedMachine,
+    expected: Vec<String>,
+) -> Result<Unpaired> {
+    let revoked = {
+        let (dir, kid) = (dir.to_path_buf(), machine.agent_kid.clone());
+        tokio::task::spawn_blocking(move || {
+            Store::open(&dir)?.revoke_confirmed(&kid, now_secs(), Some(&expected))
         })
         .await??
     };
-    let Some(machine) = machine else {
-        bail!("that machine is not paired here");
-    };
-    let revoked = {
-        let (dir, host_id) = (dir.to_path_buf(), machine.host_id.clone());
-        tokio::task::spawn_blocking(move || Store::open(&dir)?.unpair_machine(&host_id, now_secs()))
-            .await??
-            .context("that machine is not paired here")?
-    };
+    let _ = super::request(dir, super::ClientMessage::AuthorityChanged).await;
     let other = match send(
         net,
         dir,

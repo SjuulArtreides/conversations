@@ -3228,7 +3228,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList
-        | authz::envelope::Operation::AccessList
+        | authz::envelope::Operation::AccessList { .. }
         | authz::envelope::Operation::LinearList { .. }
         | authz::envelope::Operation::SessionProjectGet { .. }
         | authz::envelope::Operation::SessionInput { .. }
@@ -3858,8 +3858,9 @@ async fn passkey_channel(
     authz::dispatch::begin(&host.dir, op)?;
     let dir = host.dir.clone();
     let server = host.server.clone();
+    let op = op.clone();
     tokio::task::spawn_blocking(move || {
-        authz::passkey::handle_channel(&dir, &server, request, authz::store::now_secs())
+        authz::passkey::handle_channel(&dir, &server, request, authz::store::now_secs(), Some(&op))
     })
     .await?
 }
@@ -3974,7 +3975,15 @@ async fn machine_pair_signed(
         if signer.as_ref().is_some_and(|m| m.host_id == card.host_id) {
             return Ok((card, Next::Spread));
         }
-        machines::pair_card(&dir, &card)?;
+        let mut store = authz::store::Store::open(&dir)?;
+        store.pair_machine_approved(
+            &card.host_key,
+            &card.agent_key,
+            &card.label,
+            authz::store::now_secs(),
+            Some(&verified),
+        )?;
+        store.clear_machine_refusal(&card.host_id)?;
         Ok((
             card,
             if signer.is_none() {

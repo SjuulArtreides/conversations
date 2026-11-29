@@ -2428,7 +2428,7 @@ mod passkey {
         let fixture = Fixture::new(dir.path());
         rt().block_on(async {
             let mut passkey = SoftPasskey::new(true);
-            approved(&fixture, &mut passkey, &["browser_trust.manage", "passkey.manage", "history.read"]).await;
+            let approver = approved(&fixture, &mut passkey, &["browser_trust.manage", "passkey.manage", "history.read"]).await;
             let signer = Signer::new();
             let (signer_kid, host_id) = authz::enroll_from_cli(
                 dir.path(), "owner", "ed25519", &STANDARD.encode(&signer.public),
@@ -2539,6 +2539,13 @@ mod passkey {
             let (status, detail) = execute_signed(&host, sign_delegated("browser_trust.finish", &finish, 11)).await;
             assert_eq!(status, OpStatus::Executed, "{detail:?}");
             assert_eq!(count(dir.path(), "SELECT COUNT(*) FROM credentials WHERE label = 'Second recipient' AND ceiling = 'history.read'"), 1);
+            let mut store = Store::open(dir.path()).unwrap();
+            let preview = store.revocation_preview(&approver).unwrap();
+            for label in ["Recipient", "Second recipient"] {
+                assert!(preview.iter().any(|item| item.ends_with(label)), "{preview:?}");
+            }
+            store.revoke_confirmed(&approver, now_secs(), Some(&preview)).unwrap();
+            assert_eq!(count(dir.path(), "SELECT COUNT(*) FROM credentials WHERE label IN ('Recipient','Second recipient') AND revoked_at IS NULL"), 0);
         });
     }
 
@@ -6566,6 +6573,12 @@ exit 0
             let machines = Store::open(receiver.dir()).unwrap().paired_machines().unwrap();
             assert_eq!(machines.len(), 1);
             assert_eq!(machines[0].host_id, other.host_id);
+            let mut store = Store::open(receiver.dir()).unwrap();
+            let parent = super::authz::envelope::key_id(&browser.public);
+            assert_eq!(machines[0].approver.as_ref(), Some(&parent));
+            store.revoke_credential(&parent, now_secs()).unwrap();
+            assert!(store.paired_machines().unwrap().is_empty());
+            assert!(!store.holds_full_control(&other_kid).unwrap());
         });
     }
 
@@ -6627,6 +6640,16 @@ exit 0
             let rename = json!({"session": A, "title": "Renamed by the new machine"});
             assert_eq!(machine_op(&net, new.dir(), old.dir(), A, "session.rename", rename.clone()).await, "executed");
             assert_eq!(machine_op(&net, old.dir(), new.dir(), A, "session.rename", rename).await, "executed");
+            let mut store = Store::open(old.dir()).unwrap();
+            let intro = store.paired_machines().unwrap().into_iter().find(|p| p.host_id == new.host_id).unwrap();
+            assert_eq!(intro.approver, Some(kid(mine)));
+            let (independent, _temp) = world();
+            machines::pair_card(old.dir(), &machine_card(independent.dir())).unwrap();
+            relay.routes.lock().unwrap().clear();
+            store.unpair_machine(&mine.host_id, now_secs()).unwrap();
+            assert!(!trusts(old, mine));
+            assert!(!trusts(old, new));
+            assert!(trusts(old, &independent));
             drop(terminals);
         });
     }

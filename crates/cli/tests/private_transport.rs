@@ -294,7 +294,7 @@ finally:
         self.command()
             .args(["credential", "--runtime-dir"])
             .arg(&self.runtime)
-            .args(["revoke", kid, "--json"])
+            .args(["revoke", kid, "--json", "--yes"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -521,6 +521,17 @@ async fn scenario(chrome: String, node: String, modules: String) {
         barrier["public"].as_str().unwrap(),
         &[format!("history.read:{SESSION}")],
     );
+    // Seed a known approval edge in this temporary host. The WebAuthn
+    // ceremony and the write of that edge are exercised by the host tests.
+    let parent = browser.run("return await pt.extraKey('approver');").await;
+    let parent_kid = host.enroll("es256", parent["public"].as_str().unwrap(), &reader_grants);
+    assert!(host
+        .authz_sql(&format!(
+            "UPDATE credentials SET approver='{parent_kid}' WHERE cred_id='{barrier_kid}'"
+        ))
+        .wait()
+        .unwrap()
+        .success());
     let writer = browser.run("return await pt.extraKey('writer');").await;
     host.enroll(
         "es256",
@@ -831,7 +842,14 @@ async fn scenario(chrome: String, node: String, modules: String) {
     evidence.insert("relay_pair", relayed["pair"].clone());
 
     // ---- the final delivery gate holds across processes ----
-    delivery_barrier(&mut browser, &host, &barrier_kid, &mut evidence).await;
+    delivery_barrier(
+        &mut browser,
+        &host,
+        &barrier_kid,
+        &parent_kid,
+        &mut evidence,
+    )
+    .await;
 
     // ---- challenges are single use and do not survive a restart ----
     let reuse = browser
@@ -1033,6 +1051,7 @@ async fn delivery_barrier(
     browser: &mut Browser,
     host: &Host,
     kid: &str,
+    parent_kid: &str,
     evidence: &mut BTreeMap<&'static str, Value>,
 ) {
     let barrier = &host.barrier;
@@ -1101,7 +1120,7 @@ async fn delivery_barrier(
         barrier.join("inside").exists()
     })
     .await;
-    let mut revoker = host.revoke_credential(kid);
+    let mut revoker = host.revoke_credential(parent_kid);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let waited = revoker.try_wait().unwrap().is_none();
     assert!(
@@ -1113,12 +1132,18 @@ async fn delivery_barrier(
     finished(&mut revoker);
     let delivered = browser.run("return await pt.pending;").await;
     assert_eq!(delivered["status"], "executed", "{delivered}");
+    wait("host to close the descendant browser channel", || {
+        std::fs::read_to_string(host.root.join("host.log"))
+            .unwrap_or_default()
+            .contains("Private connection closed: channel approval ended")
+    })
+    .await;
     let next = browser
         .run(&format!(
             "return await pt.channels.inside.historyGet({SESSION:?}).then(r => ({{ status: r.status }}), e => ({{ code: e.code }}));"
         ))
         .await;
-    assert_eq!(next["status"], "refused", "{next}");
+    assert_eq!(next["code"], "unavailable", "{next}");
     browser
         .run("pt.channels.inside.close(); return true;")
         .await;

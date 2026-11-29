@@ -54,7 +54,8 @@ pub(super) async fn operate(
             Request::Approve { cred_id } => PasskeyRequest::Approve { cred_id },
             Request::Vouch { .. } => unreachable!(),
         };
-        match passkey::handle_channel(dir, &state.server, request, authz::store::now_secs())? {
+        match passkey::handle_channel(dir, &state.server, request, authz::store::now_secs(), None)?
+        {
             PasskeyResponse::Started { challenge, options } => {
                 let descriptor = authz::attest::descriptor(dir)?;
                 let link =

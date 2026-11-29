@@ -624,6 +624,7 @@ mod tests {
         let (fresh, _public_fresh, fresh_kid) = directory_entry("Fresh");
         let (refused, _public_refused, refused_kid) = directory_entry("Refused earlier");
         let credentials = vec![AccessCredential {
+            approver: None,
             kid: approved_kid.clone(),
             label: "already".into(),
             alg: "es256".into(),
@@ -659,6 +660,7 @@ mod tests {
         // The credential row survives revocation and cannot be enrolled again.
         let (fresh, _public, fresh_kid) = directory_entry("Laptop");
         let credentials = vec![AccessCredential {
+            approver: None,
             kid: fresh_kid.clone(),
             label: "old".into(),
             alg: "es256".into(),

@@ -562,7 +562,7 @@ pub fn pending(store: &Store) -> Result<PasskeyResponse> {
 }
 
 pub fn approve(store: &mut Store, cred_id: &str, now: i64) -> Result<PasskeyResponse> {
-    approve_pending(store, cred_id, now, false)
+    approve_pending(store, cred_id, now, false, None)
 }
 
 fn approve_pending(
@@ -570,6 +570,7 @@ fn approve_pending(
     cred_id: &str,
     now: i64,
     channel: bool,
+    approval: Option<&super::envelope::Verified>,
 ) -> Result<PasskeyResponse> {
     let tx = store
         .conn
@@ -635,6 +636,13 @@ fn approve_pending(
                 now
             ],
         )?;
+    }
+    if let Some(op) = approval {
+        ensure!(
+            super::store::same_authority(&tx, op, now)?,
+            "approval authority changed"
+        );
+        Store::set_enrollment_parent(&tx, cred_id, &op.approval_parent())?;
     }
     tx.execute(
         "DELETE FROM pending_credentials WHERE cred_id = ?1",
@@ -1176,6 +1184,7 @@ pub(in crate::commands::local_host) fn browser_trust(
                 &approval.request.label,
                 &grants,
             )?;
+            Store::set_enrollment_parent(&tx, &kid, &approver)?;
             tx.commit()?;
             Ok(serde_json::json!({ "kid": kid }))
         }
@@ -1201,6 +1210,7 @@ pub(in crate::commands::local_host) fn handle_channel(
     server: &str,
     request: PasskeyRequest,
     now: i64,
+    approval: Option<&super::envelope::Verified>,
 ) -> Result<PasskeyResponse> {
     let mut store = Store::open(dir)?;
     match request {
@@ -1230,7 +1240,9 @@ pub(in crate::commands::local_host) fn handle_channel(
             enroll_start(&mut store, &webauthn, &rp_id, &label, &kind, &grants, now)
         }
         PasskeyRequest::Pending => pending(&store),
-        PasskeyRequest::Approve { cred_id } => approve_pending(&mut store, &cred_id, now, true),
+        PasskeyRequest::Approve { cred_id } => {
+            approve_pending(&mut store, &cred_id, now, true, approval)
+        }
         _ => bail!("this passkey operation is not available on the channel"),
     }
 }

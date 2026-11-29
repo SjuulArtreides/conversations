@@ -125,7 +125,7 @@ def run(mode):
             subprocess.run([CLI, "credential", "identity"], cwd=home, env=env,
                            stdout=subprocess.DEVNULL, check=True)
             with sqlite3.connect(runtime / "authz.db") as db:
-                db.executescript("DROP TABLE refused_browser_keys; PRAGMA user_version=18;")
+                db.executescript("ALTER TABLE credentials DROP COLUMN approver; ALTER TABLE grants DROP COLUMN approver; DROP TABLE refused_browser_keys; PRAGMA user_version=18;")
         stub.extra_keys = [browser(f"Extra {i}") for i in range(18)] if mode == "headless" else []
         stub.cookie = "conversations.sid=" + secrets.token_hex(16)
         stub.listing = threading.Event()

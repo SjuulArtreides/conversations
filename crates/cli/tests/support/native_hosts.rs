@@ -481,7 +481,7 @@ impl NativeHost {
     }
 
     pub fn revoke(&self, credential: &str) {
-        self.cli(&["credential", "revoke", credential, "--json"]);
+        self.cli(&["credential", "revoke", credential, "--json", "--yes"]);
     }
 
     /// Fixture-only change to the local authority database (grant removal).

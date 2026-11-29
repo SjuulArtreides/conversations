@@ -457,6 +457,8 @@ async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Bindi
         mpsc::channel::<ChannelReply>(conversations_core::private_channel::MAX_INBOUND_TRANSFERS);
     let mut awaiting: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
     let mut active = Instant::now();
+    let mut check_authority = tokio::time::interval(Duration::from_millis(250));
+    check_authority.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reason = loop {
         let timeout = match drain(
             &mut rtc,
@@ -777,6 +779,12 @@ async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Bindi
                     }
                 }
                 None
+            }
+            _ = check_authority.tick() => {
+                match store.signing_key(&binding.kid, binding.dlg.as_deref(), authz::store::now_secs()) {
+                    Ok(Some(_)) => None,
+                    _ => break "channel approval ended".into(),
+                }
             }
             _ = tokio::time::sleep(wait) => None,
         };
@@ -1928,8 +1936,8 @@ fn answer_read(
                 next,
             }
         }
-        Operation::AccessList => ReplyBody::Access {
-            credentials: super::super::access_metadata::list(dir)?,
+        Operation::AccessList { lineage } => ReplyBody::Access {
+            credentials: super::super::access_metadata::list_with_lineage(dir, *lineage)?,
         },
         Operation::ProjectsList => ReplyBody::Projects {
             projects: super::super::projects::Projects::open(dir)?.list()?,

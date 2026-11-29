@@ -193,7 +193,7 @@ export function HostSharing({
                   value={credential.kid}
                   disabled={credential.revoked}
                 >
-                  {credential.label || credential.kid}
+                  {credential.label || credential.kid}{credential.approver && ` · approved by ${credential.approver}`}
                   {credential.revoked ? " (revoked)" : ""}
                 </option>
               ))}

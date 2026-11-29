@@ -157,6 +157,7 @@ fn change_session_grants(
     caps: &[Cap],
     remove: bool,
     now: i64,
+    approver: Option<&str>,
 ) -> Result<Option<&'static str>> {
     if remove {
         // Exactly the named recipient's rows for THIS session: a host-wide
@@ -224,16 +225,16 @@ fn change_session_grants(
         }
         for cap in caps {
             tx.execute(
-                    "INSERT INTO grants(cred_id, session_id, cap, granted_at) VALUES(?1, ?2, ?3, ?4)
-                     ON CONFLICT(cred_id, session_id, cap) DO UPDATE SET revoked_at = NULL, granted_at = ?4",
-                    params![recipient, session, cap.as_str(), now],
+                    "INSERT INTO grants(cred_id, session_id, cap, granted_at, approver) VALUES(?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(cred_id, session_id, cap) DO UPDATE SET revoked_at = NULL, granted_at = ?4, approver = excluded.approver WHERE grants.revoked_at IS NOT NULL",
+                    params![recipient, session, cap.as_str(), now, approver],
                 )?;
         }
     }
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 20;
+pub(super) const SCHEMA_VERSION: i64 = 21;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -436,6 +437,7 @@ pub struct PairedMachine {
     pub agent_kid: String,
     pub label: String,
     pub paired_at: i64,
+    pub approver: Option<String>,
 }
 
 /// One machine permanently refused here from the startup pairing prompt.
@@ -1190,7 +1192,10 @@ impl Store {
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
         tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
         if version >= 18 {
-            // The changes since v18 only add tables.
+            // These schemas already contain the authority tables. NULL preserves
+            // legacy approvals whose signer was never durably recorded.
+            tx.execute_batch("ALTER TABLE credentials ADD COLUMN approver TEXT;
+                              ALTER TABLE grants ADD COLUMN approver TEXT;")?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
@@ -1221,6 +1226,8 @@ impl Store {
         }
         for (table, column, ddl) in [
             ("sessions", "handoff_model", "TEXT"),
+            ("credentials", "approver", "TEXT"),
+            ("grants", "approver", "TEXT"),
             ("credentials", "auth", "TEXT NOT NULL DEFAULT 'raw_key'"),
             ("credentials", "webauthn", "TEXT"),
             ("credentials", "rp_id", "TEXT"),
@@ -1405,6 +1412,22 @@ impl Store {
         Ok(cred_id)
     }
 
+    pub(super) fn set_enrollment_parent(
+        tx: &rusqlite::Transaction<'_>,
+        kid: &str,
+        approver: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE credentials SET approver=?2 WHERE cred_id=?1",
+            [kid, approver],
+        )?;
+        tx.execute(
+            "UPDATE grants SET approver=?2 WHERE cred_id=?1",
+            [kid, approver],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn insert_credential(
         tx: &rusqlite::Transaction<'_>,
         kind: Kind,
@@ -1494,7 +1517,7 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO grants(cred_id, session_id, cap, granted_at) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(cred_id, session_id, cap) DO UPDATE SET revoked_at=NULL, granted_at=excluded.granted_at
+                 ON CONFLICT(cred_id, session_id, cap) DO UPDATE SET revoked_at=NULL, granted_at=excluded.granted_at, approver=NULL
                  WHERE grants.revoked_at IS NOT NULL",
                 params![cred_id, ANY_SESSION, cap.as_str(), now],
             )?;
@@ -1869,9 +1892,15 @@ impl Store {
             recipient, caps, ..
         } = &op.op
         {
-            if let Some(reason) =
-                change_session_grants(&tx, op.op.session_id(), recipient, caps, false, now)?
-            {
+            if let Some(reason) = change_session_grants(
+                &tx,
+                op.op.session_id(),
+                recipient,
+                caps,
+                false,
+                now,
+                Some(&op.approval_parent()),
+            )? {
                 return Ok(Admission::Denied(reason));
             }
             tx.execute(
@@ -1896,7 +1925,7 @@ impl Store {
         } = &op.op
         {
             if let Some(reason) =
-                change_session_grants(&tx, op.op.session_id(), recipient, caps, true, now)?
+                change_session_grants(&tx, op.op.session_id(), recipient, caps, true, now, None)?
             {
                 return Ok(Admission::Denied(reason));
             }
@@ -2135,52 +2164,97 @@ impl Store {
         if let Some(reason) = unknown_session(&tx, session)? {
             return Ok(Some(reason));
         }
-        if let Some(reason) = change_session_grants(&tx, session, recipient, caps, remove, now)? {
+        if let Some(reason) =
+            change_session_grants(&tx, session, recipient, caps, remove, now, None)?
+        {
             return Ok(Some(reason));
         }
         tx.commit()?;
         Ok(None)
     }
 
+    #[cfg(test)]
     pub fn revoke_credential(&mut self, cred_id: &str, now: i64) -> Result<Revocation> {
+        self.revoke_confirmed(cred_id, now, None)
+    }
+
+    pub fn revoke_confirmed(
+        &mut self,
+        cred_id: &str,
+        now: i64,
+        expected: Option<&[String]>,
+    ) -> Result<Revocation> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revoked_at: Option<Option<i64>> = tx
+        if let Some(expected) = expected {
+            ensure!(
+                Self::preview_in(&tx, cred_id)? == expected,
+                "affected approvals changed; review the revocation again"
+            );
+        }
+        let result = Self::revoke_tree(&tx, cred_id, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn collect_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str) -> Result<()> {
+        // A delegation is an approval in its own right. Its signing browser may also
+        // hold unrelated delegations, so use the specific delegation ID as the edge.
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS revoked_tree(id TEXT PRIMARY KEY);
+                          DELETE FROM revoked_tree;",
+        )?;
+        tx.execute("WITH RECURSIVE tree(id) AS (
+            VALUES(?1)
+            UNION SELECT c.cred_id FROM credentials c JOIN tree t ON c.approver=t.id
+            UNION SELECT 'delegation:' || d.dlg_id FROM delegations d JOIN tree t ON d.parent_cred=t.id
+        ) INSERT INTO revoked_tree SELECT id FROM tree", [cred_id])?;
+        Ok(())
+    }
+
+    fn preview_in(tx: &rusqlite::Transaction<'_>, kid: &str) -> Result<Vec<String>> {
+        Self::collect_tree(tx, kid)?;
+        let mut stmt = tx.prepare("SELECT 'credential ' || cred_id || ' ' || label FROM credentials WHERE revoked_at IS NULL AND cred_id IN revoked_tree
+            UNION ALL SELECT 'delegation ' || dlg_id || ' browser ' || browser_kid FROM delegations WHERE revoked_at IS NULL AND parent_cred IN revoked_tree
+            UNION ALL SELECT 'grant ' || cred_id || ' ' || session_id || ' ' || cap || ' (epoch ' || COALESCE(epoch,0) || ')' FROM grants WHERE revoked_at IS NULL AND (cred_id IN revoked_tree OR approver IN revoked_tree)
+            UNION ALL SELECT 'machine ' || host_id || ' ' || label FROM paired_machines WHERE unpaired_at IS NULL AND agent_kid IN revoked_tree ORDER BY 1")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn revocation_preview(&mut self, kid: &str) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        Self::preview_in(&tx, kid)
+    }
+
+    fn revoke_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str, now: i64) -> Result<Revocation> {
+        let earlier: Option<i64> = tx
             .query_row(
-                "SELECT revoked_at FROM credentials WHERE cred_id = ?1",
-                params![cred_id],
+                "SELECT revoked_at FROM credentials WHERE cred_id=?1",
+                [cred_id],
                 |r| r.get(0),
             )
-            .optional()?;
-        let Some(earlier) = revoked_at else {
-            bail!("unknown credential {cred_id}");
-        };
-        tx.execute(
-            "UPDATE credentials SET revoked_at = ?2 WHERE cred_id = ?1 AND revoked_at IS NULL",
-            params![cred_id, now],
-        )?;
+            .optional()?
+            .context("unknown credential")?;
+        Self::collect_tree(tx, cred_id)?;
+        tx.execute("UPDATE credentials SET revoked_at=?1 WHERE revoked_at IS NULL AND cred_id IN revoked_tree", [now])?;
+        tx.execute("UPDATE paired_machines SET unpaired_at=?1 WHERE unpaired_at IS NULL AND agent_kid IN revoked_tree", [now])?;
         let grants = tx.execute(
-            "UPDATE grants SET revoked_at = ?2 WHERE cred_id = ?1 AND revoked_at IS NULL",
-            params![cred_id, now],
+            "UPDATE grants SET revoked_at=?1 WHERE revoked_at IS NULL
+            AND (cred_id IN revoked_tree OR approver IN revoked_tree)",
+            [now],
         )?;
-        let delegations = tx.execute(
-            "UPDATE delegations SET revoked_at = ?2 WHERE parent_cred = ?1 AND revoked_at IS NULL",
-            params![cred_id, now],
-        )?;
-        let messages = tx.execute(
-            "UPDATE agent_inbox SET state = 'revoked', state_at = ?2
-             WHERE kid = ?1 AND state IN ('queued','received')",
-            params![cred_id, now],
-        )?;
-        let browser_keys = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT browser_kid FROM delegations WHERE parent_cred = ?1 ORDER BY browser_kid",
-            )?;
-            let rows = stmt.query_map(params![cred_id], |r| r.get::<_, String>(0))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        tx.commit()?;
+        let delegations = tx.execute("UPDATE delegations SET revoked_at=?1 WHERE revoked_at IS NULL AND parent_cred IN revoked_tree", [now])?;
+        let messages = tx.execute("UPDATE agent_inbox SET state='revoked',state_at=?1 WHERE state IN ('queued','received')
+            AND (kid IN revoked_tree OR EXISTS (SELECT 1 FROM grants g WHERE g.cred_id=agent_inbox.kid
+              AND g.session_id=agent_inbox.session_id AND g.cap='session.write' AND g.approver IN revoked_tree AND g.revoked_at=?1))", [now])?;
+        let mut stmt = tx.prepare("SELECT DISTINCT browser_kid FROM delegations WHERE parent_cred IN revoked_tree ORDER BY browser_kid")?;
+        let browser_keys = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Revocation {
             already: earlier.is_some(),
             grants,
@@ -3340,6 +3414,17 @@ impl Store {
         label: &str,
         now: i64,
     ) -> Result<String> {
+        self.pair_machine_approved(host_key, agent_key, label, now, None)
+    }
+
+    pub fn pair_machine_approved(
+        &mut self,
+        host_key: &[u8],
+        agent_key: &[u8],
+        label: &str,
+        now: i64,
+        approval: Option<&Verified>,
+    ) -> Result<String> {
         ensure!(
             Alg::Ed25519.valid_public_key(host_key) && Alg::Ed25519.valid_public_key(agent_key),
             "machine keys must be Ed25519"
@@ -3354,6 +3439,18 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(op) = approval {
+            ensure!(
+                op.dlg.is_none() && same_authority(&tx, op, now)?,
+                "pairing authority changed"
+            );
+            for cap in FULL_CONTROL {
+                ensure!(
+                    current_grant(&tx, &op.kid, cap, None, false, None)?.is_ok(),
+                    "pairing authority changed"
+                );
+            }
+        }
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT alg, ceiling FROM credentials WHERE cred_id = ?1",
@@ -3380,8 +3477,19 @@ impl Store {
                     &credential_label,
                     &grants,
                 )?;
+                if let Some(op) = approval {
+                    Self::set_enrollment_parent(&tx, &cred_id, &op.kid)?;
+                }
             }
             Some((alg, ceiling)) => {
+                if approval.is_some() {
+                    // A card identifies its own agent. It cannot take over a different
+                    // existing credential, revive a revoked one, or change its parent.
+                    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM paired_machines p JOIN credentials c ON c.cred_id=p.agent_kid
+                        WHERE p.host_id=?1 AND p.agent_kid=?2 AND p.unpaired_at IS NULL AND c.revoked_at IS NULL)",
+                        params![host_id, cred_id], |r| r.get::<_, bool>(0))?, "pair this existing key locally");
+                    return Ok(cred_id);
+                }
                 ensure!(
                     alg == Alg::Ed25519.as_str(),
                     "that key is enrolled here with another algorithm"
@@ -3394,7 +3502,7 @@ impl Store {
                 caps.extend(full.iter().map(|c| (*c).to_owned()));
                 let ceiling = caps.into_iter().collect::<Vec<_>>().join(",");
                 tx.execute(
-                    "UPDATE credentials SET kind = 'owner', ceiling = ?2, label = ?3, revoked_at = NULL
+                    "UPDATE credentials SET kind = 'owner', ceiling = ?2, label = ?3, approver = CASE WHEN revoked_at IS NULL THEN approver ELSE NULL END, revoked_at = NULL
                      WHERE cred_id = ?1",
                     params![cred_id, ceiling, credential_label],
                 )?;
@@ -3402,7 +3510,7 @@ impl Store {
                     tx.execute(
                         "INSERT INTO grants(cred_id, session_id, cap, granted_at) VALUES(?1, ?2, ?3, ?4)
                          ON CONFLICT(cred_id, session_id, cap) DO UPDATE SET revoked_at = NULL,
-                           granted_at = excluded.granted_at
+                           granted_at = excluded.granted_at, approver = NULL
                          WHERE grants.revoked_at IS NOT NULL",
                         params![cred_id, ANY_SESSION, cap, now],
                     )?;
@@ -3418,14 +3526,7 @@ impl Store {
             )
             .optional()?;
         if let Some(previous) = previous.filter(|p| *p != cred_id) {
-            tx.execute(
-                "UPDATE credentials SET revoked_at = ?2 WHERE cred_id = ?1 AND revoked_at IS NULL",
-                params![previous, now],
-            )?;
-            tx.execute(
-                "UPDATE grants SET revoked_at = ?2 WHERE cred_id = ?1 AND revoked_at IS NULL",
-                params![previous, now],
-            )?;
+            Self::revoke_tree(&tx, &previous, now)?;
         }
         tx.execute(
             "INSERT INTO paired_machines(host_id, host_key, agent_kid, label, paired_at, unpaired_at)
@@ -3442,7 +3543,7 @@ impl Store {
     /// The machines paired here now, by label.
     pub fn paired_machines(&self) -> Result<Vec<PairedMachine>> {
         let mut stmt = self.conn.prepare(
-            "SELECT host_id, host_key, agent_kid, label, paired_at FROM paired_machines
+            "SELECT host_id, host_key, agent_kid, label, paired_at, (SELECT approver FROM credentials WHERE cred_id=agent_kid) FROM paired_machines
              WHERE unpaired_at IS NULL ORDER BY label, host_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3452,6 +3553,7 @@ impl Store {
                 agent_kid: r.get(2)?,
                 label: r.get(3)?,
                 paired_at: r.get(4)?,
+                approver: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -3507,14 +3609,21 @@ impl Store {
     /// Unpair `host_id`: revoke its credential (as `credential revoke` does)
     /// and mark the row. `None` when it was not paired.
     pub fn unpair_machine(&mut self, host_id: &str, now: i64) -> Result<Option<Revocation>> {
-        let Some(machine) = self.paired_machine(host_id)? else {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kid: Option<String> = tx
+            .query_row(
+                "SELECT agent_kid FROM paired_machines WHERE host_id=?1 AND unpaired_at IS NULL",
+                [host_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kid) = kid else {
             return Ok(None);
         };
-        let revoked = self.revoke_credential(&machine.agent_kid, now)?;
-        self.conn.execute(
-            "UPDATE paired_machines SET unpaired_at = ?2 WHERE host_id = ?1 AND unpaired_at IS NULL",
-            params![host_id, now],
-        )?;
+        let revoked = Self::revoke_tree(&tx, &kid, now)?;
+        tx.commit()?;
         Ok(Some(revoked))
     }
 
@@ -3800,17 +3909,46 @@ pub(crate) mod test_clock {
 
 #[cfg(test)]
 #[test]
-fn upgraded_v18_host_can_list_browser_refusals() {
-    let temp = tempfile::tempdir().unwrap();
+fn legacy_host_keeps_unknown_approvals_as_local_roots() {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let store = Store::open(temp.path()).unwrap();
-    // Pre-0.75 hosts already had version 18, without the browser refusal table.
-    store
-        .conn
-        .execute_batch("DROP TABLE refused_browser_keys; PRAGMA user_version=18")
-        .unwrap();
-    drop(store);
-    let upgraded = Store::open(temp.path()).unwrap();
-    assert!(upgraded.refused_browser_keys().unwrap().is_empty());
+    for version in [18, 19, 20] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = Store::open(temp.path()).unwrap();
+        let first = store
+            .pair_machine(&[1; 32], &[2; 32], "Laptop", 10)
+            .unwrap();
+        let second = store
+            .pair_machine(&[3; 32], &[4; 32], "Laptop", 10)
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE credentials DROP COLUMN approver;
+            ALTER TABLE grants DROP COLUMN approver;",
+            )
+            .unwrap();
+        if version == 18 {
+            store
+                .conn
+                .execute_batch("DROP TABLE refused_browser_keys")
+                .unwrap();
+        }
+        store
+            .conn
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        drop(store);
+        let mut upgraded = Store::open(temp.path()).unwrap();
+        assert!(upgraded.refused_browser_keys().unwrap().is_empty());
+        assert!(upgraded
+            .paired_machines()
+            .unwrap()
+            .iter()
+            .all(|m| m.approver.is_none()));
+        assert!(upgraded.holds_full_control(&first).unwrap());
+        upgraded.revoke_credential(&first, 20).unwrap();
+        assert!(upgraded.holds_full_control(&second).unwrap());
+        assert_eq!(upgraded.paired_machines().unwrap().len(), 1);
+    }
 }

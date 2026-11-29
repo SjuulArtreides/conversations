@@ -122,6 +122,7 @@ export interface SessionEntry {
 }
 
 export interface AccessCredential {
+  approver?: string;
   kid: string;
   label: string;
   alg: string;
@@ -1596,7 +1597,9 @@ export function checkBody(body: unknown): ReplyBody | null {
     if (!Array.isArray(b.credentials)) throw bad();
     for (const raw of b.credentials) {
       const credential = record(raw);
+      if ("approver" in credential && typeof credential.approver !== "string") throw bad();
       exactKeys(credential, [
+        ...("approver" in credential ? ["approver"] : []),
         "kid",
         "label",
         "alg",

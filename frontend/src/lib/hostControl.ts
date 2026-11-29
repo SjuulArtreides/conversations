@@ -1526,9 +1526,12 @@ export const hostControl = {
 
   async listAccess(hostId?: string) {
     const host = hostOrActive(hostId);
-    const result = await withPrivateChannel(host, (channel) =>
-      channel.operation("access.list", HOST_SCOPE, {}),
-    );
+    const result = await withPrivateChannel(host, async (channel) => {
+      const reply = await channel.operation("access.list", HOST_SCOPE, { lineage: true });
+      if (reply.status === "refused")
+        return channel.operation("access.list", HOST_SCOPE, {});
+      return reply;
+    });
     await outcomeOf(host, result.status, result.detail);
     if (result.body?.kind !== "access")
       throw new HostControlError(

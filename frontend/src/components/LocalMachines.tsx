@@ -10,6 +10,7 @@ interface Machine {
   label: string;
   this_machine: boolean;
   paired: boolean;
+  approver?: string;
 }
 
 interface MachineList {
@@ -46,11 +47,16 @@ export function LocalMachines() {
     },
   });
   const unpair = useMutation({
-    mutationFn: (host_id: string) =>
-      localRequest<{ label: string; other: { told: boolean } }>(
+    mutationFn: async (host_id: string) => {
+      const { preview } = await localRequest<{ preview: string[] }>("/api/machines/unpair-preview", {
+        method: "POST", body: JSON.stringify({ host_id }),
+      });
+      if (!window.confirm(["Unpair this machine and revoke these approvals?", ...preview].join("\n"))) return;
+      return localRequest<{ label: string; other: { told: boolean } }>(
         "/api/machines/unpair",
-        { method: "POST", body: JSON.stringify({ host_id }) },
-      ),
+        { method: "POST", body: JSON.stringify({ host_id, confirmed: preview }) },
+      );
+    },
     onSuccess: refresh,
   });
 
@@ -88,7 +94,7 @@ export function LocalMachines() {
             className="space-y-2 rounded-lg border border-border p-3"
           >
             <div className="text-sm font-medium">
-              {machine.label} {machine.paired ? "· paired" : ""}
+              {machine.label} {machine.paired ? `· paired · approved by ${machine.approver ?? "local"}` : ""}
             </div>
             <code className="block select-all text-xs">
               {machine.fingerprint}

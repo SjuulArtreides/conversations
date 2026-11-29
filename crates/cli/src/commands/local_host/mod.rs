@@ -189,6 +189,9 @@ pub enum MachineCommand {
     },
     /// Unpair a machine here, and ask it to unpair this one.
     Unpair {
+        /// Confirm the displayed revocation scope without reading stdin.
+        #[arg(long)]
+        yes: bool,
         #[arg(allow_hyphen_values = true)]
         machine: String,
     },
@@ -331,6 +334,9 @@ pub enum CredentialCommand {
     /// interrupt the current interaction of affected sessions (never ending
     /// them); when it is not running the revocation still holds.
     Revoke {
+        /// Confirm the displayed revocation scope without reading stdin.
+        #[arg(long)]
+        yes: bool,
         /// The credential id printed by `credential add` / `passkey approve`.
         /// Ids are base64url, so one may start with `-` or `--`.
         #[arg(allow_hyphen_values = true)]
@@ -879,8 +885,9 @@ pub fn credential(args: &CredentialArgs) -> Result<()> {
         }
         CredentialCommand::Revoke {
             credential_id,
+            yes,
             json,
-        } => revoke_credential(&dir, credential_id, *json)?,
+        } => revoke_credential(&dir, credential_id, *json, *yes)?,
         CredentialCommand::Identity => println!("{}", authz::host_id(&dir)?),
         CredentialCommand::Descriptor => println!("{}", authz::attest::descriptor(&dir)?),
         CredentialCommand::AgentKey => {
@@ -1261,7 +1268,18 @@ pub fn machine(global: &GlobalOpts, args: &MachineArgs) -> Result<()> {
                     } else {
                         "not paired"
                     };
-                    println!("{}  {}  ({state})", machine.fingerprint, machine.label);
+                    let lineage = if machine.paired {
+                        format!(
+                            ", approved by {}",
+                            machine.approver.as_deref().unwrap_or("local")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{}  {}  ({state}{lineage})",
+                        machine.fingerprint, machine.label
+                    );
                 }
                 Ok(())
             }
@@ -1280,8 +1298,10 @@ pub fn machine(global: &GlobalOpts, args: &MachineArgs) -> Result<()> {
                 );
                 Ok(())
             }
-            MachineCommand::Unpair { machine } => {
-                let unpaired = machines::unpair(&net, &dir, machine).await?;
+            MachineCommand::Unpair { machine, yes } => {
+                let (paired, expected) = machines::unpair_preview(&dir, machine)?;
+                confirm_revocation(&expected, *yes)?;
+                let unpaired = machines::unpair_confirmed(&net, &dir, paired, expected).await?;
                 println!(
                     "Unpaired {}: {} grant(s) revoked here.",
                     unpaired.label, unpaired.revoked.grants
@@ -1311,8 +1331,24 @@ pub fn machine(global: &GlobalOpts, args: &MachineArgs) -> Result<()> {
 /// `credential revoke`: commit the revocation locally first (it holds
 /// whether or not a host is running), then ask a running host to interrupt the
 /// affected interactions and report exactly what it did.
-fn revoke_credential(dir: &Path, credential_id: &str, json: bool) -> Result<()> {
-    let (revoked, interrupted) = revoke_and_interrupt(dir, credential_id)?;
+fn confirm_revocation(expected: &[String], yes: bool) -> Result<()> {
+    for item in expected {
+        eprintln!("  {item}");
+    }
+    if yes {
+        return Ok(());
+    }
+    eprintln!("Revoke these approvals? Type yes to confirm.");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "yes", "revocation cancelled");
+    Ok(())
+}
+
+fn revoke_credential(dir: &Path, credential_id: &str, json: bool, yes: bool) -> Result<()> {
+    let expected = authz::store::Store::open(dir)?.revocation_preview(credential_id)?;
+    confirm_revocation(&expected, yes)?;
+    let (revoked, interrupted) = revoke_and_interrupt_checked(dir, credential_id, Some(&expected))?;
     if json {
         println!(
             "{}",
@@ -1357,6 +1393,7 @@ fn revoke_credential(dir: &Path, credential_id: &str, json: bool) -> Result<()> 
 
 /// The revocation, then the running host's interruptions (`None`: no host
 /// answered, so nothing could be interrupted now).
+#[cfg(test)]
 fn revoke_and_interrupt(
     dir: &Path,
     credential_id: &str,
@@ -1364,9 +1401,23 @@ fn revoke_and_interrupt(
     authz::store::Revocation,
     Option<Vec<protocol::Interruption>>,
 )> {
+    revoke_and_interrupt_checked(dir, credential_id, None)
+}
+
+fn revoke_and_interrupt_checked(
+    dir: &Path,
+    credential_id: &str,
+    expected: Option<&[String]>,
+) -> Result<(
+    authz::store::Revocation,
+    Option<Vec<protocol::Interruption>>,
+)> {
     authz::ensure_dir(dir)?;
-    let revoked = authz::store::Store::open(dir)?
-        .revoke_credential(credential_id, authz::store::now_secs())?;
+    let revoked = authz::store::Store::open(dir)?.revoke_confirmed(
+        credential_id,
+        authz::store::now_secs(),
+        expected,
+    )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

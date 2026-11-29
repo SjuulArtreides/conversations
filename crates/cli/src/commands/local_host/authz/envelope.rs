@@ -153,7 +153,9 @@ pub enum Operation {
         session: String,
         url: String,
     },
-    AccessList,
+    AccessList {
+        lineage: bool,
+    },
     AttentionRecipients {
         session: String,
     },
@@ -488,7 +490,7 @@ impl Operation {
             | Self::TerminalSubscribe { session } => session,
             Self::MigrationImport { .. }
             | Self::NotificationsList { .. }
-            | Self::AccessList
+            | Self::AccessList { .. }
             | Self::ProjectsList
             | Self::ProjectCreate { .. }
             | Self::StartupFolder
@@ -509,7 +511,7 @@ impl Operation {
     pub fn global_owner_metadata(&self) -> bool {
         matches!(
             self,
-            Self::ProjectsList | Self::ProjectCreate { .. } | Self::AccessList
+            Self::ProjectsList | Self::ProjectCreate { .. } | Self::AccessList { .. }
         )
     }
     pub fn owner_metadata(&self) -> bool {
@@ -544,7 +546,7 @@ impl Operation {
             | Self::LinearUnlink { .. }
             | Self::ProjectsList
             | Self::ProjectCreate { .. }
-            | Self::AccessList
+            | Self::AccessList { .. }
             | Self::SessionProjectGet { .. }
             | Self::SessionProjectSet { .. }
             | Self::AgentMessage { .. }
@@ -732,6 +734,13 @@ pub struct Verified {
 }
 
 impl Verified {
+    pub fn approval_parent(&self) -> String {
+        match &self.dlg {
+            Some(dlg) => format!("delegation:{dlg}"),
+            None => self.kid.clone(),
+        }
+    }
+
     /// A host-scoped `history.read` operation (the session listing): authorized
     /// per listed session, not by a host-wide grant.
     pub fn is_listing(&self) -> bool {
@@ -943,6 +952,13 @@ struct PrCommentArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessArgs {
+    #[serde(default)]
+    lineage: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1564,9 +1580,11 @@ pub fn verify_as(
             }))
         }
         "access.list" => {
-            let envelope: Envelope<NoArgs> = expect.envelope()?;
+            let envelope: Envelope<AccessArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
-            Ok(verified(envelope, frame, |_| Operation::AccessList))
+            Ok(verified(envelope, frame, |args| Operation::AccessList {
+                lineage: args.lineage,
+            }))
         }
         "projects.list" => {
             let envelope: Envelope<NoArgs> = expect.envelope()?;
