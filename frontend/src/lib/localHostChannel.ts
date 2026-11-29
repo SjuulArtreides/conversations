@@ -219,7 +219,7 @@ export const localHostChannel: PrivateChannel = {
     read(`${path(session)}/search?${query({ query: text, limit })}`),
   sessionsList: (after = null, limit = 50, running_only = false) =>
     read(
-      `/api/local/sessions?${query({ after, limit, readiness: true, ...(running_only ? { running_only } : {}) })}`,
+      `/api/local/sessions?${query({ after, limit, readiness: true, terminal_fit: true, ...(running_only ? { running_only } : {}) })}`,
     ),
   settingsGet: () => read("/api/local/settings"),
   subscribeTerminal: subscribe,
@@ -425,7 +425,9 @@ export const localHostChannel: PrivateChannel = {
         send(session, { type: "input", b64: args.b64 });
         return done();
       case "session.resize":
-        send(session, { type: "resize", cols: args.cols, rows: args.rows });
+        send(session, args.interaction_ms === undefined
+          ? { type: "resize", cols: args.cols, rows: args.rows }
+          : { type: "fit", ch: args.ch, interaction_ms: args.interaction_ms, cols: args.cols, rows: args.rows });
         return done();
       case "session.repaint":
         send(session, { type: "repaint" });

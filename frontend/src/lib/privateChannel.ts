@@ -114,6 +114,8 @@ export interface SessionEntry {
   messages: number;
   last_activity: string | null;
   running: boolean;
+  can_write?: boolean;
+  headless?: boolean;
   readiness?: AgentReadiness;
   prs?: string[];
   /** False when native continuation data is unavailable; absent on older hosts. */
@@ -1215,24 +1217,27 @@ export function sessionListing(
   operation: PrivateChannel["operation"],
 ): PrivateChannel["sessionsList"] {
   let readiness = true;
+  let terminalFit = true;
   return async (after = null, limit = 50, running_only = false) => {
     const args = { after, limit, ...(running_only ? { running_only } : {}) };
-    const answer = await operation("sessions.list", HOST_SCOPE, {
-      ...args,
-      ...(readiness ? { readiness: true } : {}),
-    });
-    if (
-      readiness &&
-      answer.status === "refused" &&
-      answer.detail?.startsWith(
-        "malformed operation: unknown field `readiness`",
-      )
-    ) {
-      // The old host cannot parse the additive request. Retry this read only.
-      readiness = false;
-      return operation("sessions.list", HOST_SCOPE, args);
+    for (;;) {
+      const answer = await operation("sessions.list", HOST_SCOPE, {
+        ...args,
+        ...(readiness ? { readiness: true } : {}),
+        ...(terminalFit ? { terminal_fit: true } : {}),
+      });
+      if (answer.status === "refused") {
+        if (terminalFit && answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")) {
+          terminalFit = false;
+          continue;
+        }
+        if (readiness && answer.detail?.startsWith("malformed operation: unknown field `readiness`")) {
+          readiness = false;
+          continue;
+        }
+      }
+      return answer;
     }
-    return answer;
   };
 }
 
@@ -1352,6 +1357,8 @@ export function checkBody(body: unknown): ReplyBody | null {
           reopenable: s.reopenable,
           resume_mode: s.resume_mode,
           readiness: s.readiness,
+          can_write: s.can_write,
+          headless: s.headless,
         },
         [
           "id",
@@ -1365,6 +1372,8 @@ export function checkBody(body: unknown): ReplyBody | null {
           "reopenable",
           "resume_mode",
           "readiness",
+          "can_write",
+          "headless",
         ],
       );
       if (
@@ -1375,6 +1384,8 @@ export function checkBody(body: unknown): ReplyBody | null {
         !count(s.messages) ||
         (s.last_activity !== null && typeof s.last_activity !== "string") ||
         typeof s.running !== "boolean" ||
+        (s.can_write !== undefined && typeof s.can_write !== "boolean") ||
+        (s.headless !== undefined && typeof s.headless !== "boolean") ||
         (s.readiness !== undefined &&
           ![
             "unknown",

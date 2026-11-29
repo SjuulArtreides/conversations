@@ -1486,13 +1486,15 @@ export const hostControl = {
     cols: number,
     rows: number,
     hostId?: string,
+    automatic?: { interaction_ms?: number },
   ): Promise<void> {
     await channelOperation(
       hostOrActive(hostId),
       "session.resize",
       sessionId,
-      { ...nextResize(), cols, rows },
+      { ...nextResize(), cols, rows, ...automatic },
       STREAM_LIFETIME_SECS,
+      !automatic,
     );
   },
 

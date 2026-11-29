@@ -111,6 +111,8 @@ pub struct SessionsListArgs {
     pub running_only: bool,
     #[serde(default)]
     pub readiness: bool,
+    #[serde(default)]
+    pub terminal_fit: bool,
 }
 fn required_list_cursor<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -424,6 +426,12 @@ pub struct SessionEntry {
     pub last_activity: Option<String>,
     /// The host has a running terminal for it.
     pub running: bool,
+    /// Whether the requesting credential may resize or write to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_write: Option<bool>,
+    /// True when the current wrapper has no local terminal or cmux pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<AgentReadiness>,
     /// Explicit false means this host cannot reopen the stored history.

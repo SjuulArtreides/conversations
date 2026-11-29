@@ -250,6 +250,7 @@ pub enum Operation {
         seq: u64,
         cols: u16,
         rows: u16,
+        interaction_ms: Option<u64>,
     },
     /// Idempotent keyframe request. Replay-protected by `jti`; no ordering.
     SessionRepaint {
@@ -360,6 +361,7 @@ pub enum Operation {
         limit: u32,
         running_only: bool,
         readiness: bool,
+        terminal_fit: bool,
     },
     /// Full-text search within one session's local history. Answered only on the
     /// private channel; the query never crosses the relay.
@@ -886,6 +888,7 @@ struct ResizeArgs {
     seq: u64,
     cols: u16,
     rows: u16,
+    interaction_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1171,7 +1174,7 @@ struct RepaintArgs {
 }
 
 /// A stream channel id: random, chosen by the signer, 16–64 hex characters.
-fn valid_channel(ch: &str) -> bool {
+pub(in crate::commands::local_host) fn valid_channel(ch: &str) -> bool {
     (16..=64).contains(&ch.len()) && ch.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1715,6 +1718,7 @@ pub fn verify_as(
                 seq: a.seq,
                 cols: a.cols,
                 rows: a.rows,
+                interaction_ms: a.interaction_ms,
             }))
         }
         "session.repaint" => {
@@ -1947,6 +1951,7 @@ pub fn verify_as(
                 limit: 8,
                 running_only: false,
                 readiness: false,
+                terminal_fit: false,
             }))
         }
         "sessions.list" => {
@@ -1967,6 +1972,7 @@ pub fn verify_as(
                 limit: a.limit,
                 running_only: a.running_only,
                 readiness: a.readiness,
+                terminal_fit: a.terminal_fit,
             }))
         }
         "history.search" => {

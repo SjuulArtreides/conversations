@@ -767,7 +767,8 @@ function PrivateSessionContent({
           agent={agent}
           privateHostId={hostId}
           privateSessions={sessions ?? []}
-          viewerCanWrite={!readOnly}
+          viewerCanWrite={entry?.can_write ?? !readOnly}
+          autoFitCanWrite={entry?.can_write ?? null}
         />
       )}
       {hostId && (
