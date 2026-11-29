@@ -433,6 +433,19 @@ pub struct SessionEntry {
     pub resume_mode: Option<String>,
     #[serde(default)]
     pub prs: Vec<String>,
+    /// When present, this session was started here by another paired machine
+    /// via `agent.paired.start`: the signer's host id and the source session
+    /// it was started from. Older hosts omit the field; agents that know it
+    /// render "started from <machine> / <session>" in the UI origin row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_source: Option<PairedSessionSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedSessionSource {
+    pub host_id: String,
+    pub session_id: String,
 }
 
 /// The one `a=fingerprint` of an SDP, normalized to `sha-256 AB:…`. Exactly one

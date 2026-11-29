@@ -1847,6 +1847,12 @@ fn answer_read(
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
+                let paired_origin = store.paired_start_by_child(&row.session_id)?.map(|rec| {
+                    conversations_core::private_channel::PairedSessionSource {
+                        host_id: rec.source_host,
+                        session_id: rec.source_session,
+                    }
+                });
                 sessions.push(SessionEntry {
                     readiness: None,
                     running: running.contains(&row.session_id),
@@ -1875,6 +1881,7 @@ fn answer_read(
                         .or_else(|| paired_source.as_ref().map(|_| row.created_at))
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
+                    paired_source: paired_origin,
                 });
             }
             if paired_source.is_some() {

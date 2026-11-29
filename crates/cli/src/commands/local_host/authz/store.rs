@@ -693,11 +693,9 @@ pub struct PairedStartRow {
     pub admitted_at: i64,
 }
 
-/// The full durable record of a remote start on this host, used for origin
-/// lookups and end authority. Fields are read by callers added in later stages
-/// (`sessions_end` authority, the UI origin row); allowed here so the shape is
-/// settled by the migration that writes the table.
-#[allow(dead_code)]
+/// The full durable record of a remote start on this host, used for the UI
+/// origin row of a paired-started session and for the paired-end authority
+/// (via a scoped SQL query).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedStartRecord {
     pub source_host: String,
@@ -4321,9 +4319,8 @@ impl Store {
     }
 
     /// The reservation row for `child`, when one exists. Used to resolve a
-    /// child's remote origin and to check that an end request names a child
-    /// this source actually started.
-    #[allow(dead_code)]
+    /// child's remote origin for the UI and to render the `paired_source`
+    /// field in session listings.
     pub fn paired_start_by_child(&self, child: &str) -> Result<Option<PairedStartRecord>> {
         Ok(self
             .conn
