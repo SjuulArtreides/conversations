@@ -658,6 +658,7 @@ impl MessagingClient {
             })),
             BeginPairedStart::Post {
                 prepared,
+                lookup,
                 child,
                 label,
             } => {
@@ -690,9 +691,18 @@ impl MessagingClient {
                     "no signed answer: the paired start may or may not have been admitted; retry with the same idempotency_key",
                 ))?;
                 let host_id = prepared.host_id.clone();
-                match status.as_str() {
+                let status = if lookup && status == "executed" {
+                    match detail.as_deref() {
+                        Some("started") => "replayed",
+                        Some("failed") => "failed",
+                        _ => "uncertain",
+                    }
+                } else {
+                    status.as_str()
+                };
+                match status {
                     "executed" | "replayed" => {
-                        let state = match status.as_str() {
+                        let state = match status {
                             "executed" => "started",
                             _ => "replayed",
                         };
@@ -728,16 +738,24 @@ impl MessagingClient {
                         let source = self.session.clone();
                         let idem_c = idem.clone();
                         let reason_for_store = reason.clone();
+                        let state = if other == "failed" {
+                            "failed"
+                        } else {
+                            "uncertain"
+                        };
                         tokio::task::spawn_blocking(move || {
                             link::mark_paired_started(
                                 &dir,
                                 &source,
                                 &idem_c,
-                                "failed",
+                                state,
                                 Some(&reason_for_store),
                             )
                         })
                         .await??;
+                        if state == "uncertain" {
+                            bail!("the paired start was not confirmed ({reason}); retry with the same idempotency_key")
+                        }
                         bail!("the paired target refused the start ({reason})")
                     }
                 }

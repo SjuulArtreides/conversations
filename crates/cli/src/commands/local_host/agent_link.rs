@@ -475,6 +475,7 @@ pub enum BeginPairedStart {
     /// Post exactly these stored bytes to the target.
     Post {
         prepared: Prepared,
+        lookup: bool,
         child: String,
         label: String,
     },
@@ -525,6 +526,7 @@ fn sign_paired_start(
     idem: &str,
     model_json: Option<&serde_json::Value>,
     now: i64,
+    lifetime: i64,
 ) -> Result<Prepared> {
     let mut args = serde_json::json!({
         "session": child,
@@ -552,7 +554,7 @@ fn sign_paired_start(
         args,
         &jti,
         now,
-        120,
+        lifetime,
     )?;
     Ok(Prepared {
         message_id: child.to_owned(),
@@ -610,55 +612,31 @@ pub fn begin_paired_start(
         "machine pairing changed since discovery"
     );
     if let Some(row) = store.paired_start_send_get(source, idem)? {
-        // The source binds one (source_session, idempotency_key) to one target
-        // and one child. Using the same key against a different paired target
-        // is refused rather than signed into a second start.
-        ensure!(
-            row.host_id == machine.host_id,
-            "idempotency key already used for a paired start on another machine"
-        );
-        let digest = paired_start_digest(
-            source,
-            &machine.host_id,
-            &row.child,
+        return use_paired_start_send(
+            &mut store,
+            row,
+            machine,
             agent,
             cwd,
             brief,
             launcher,
             model_str.as_deref(),
+            now,
         );
-        ensure!(
-            row.request_sha256 == digest,
-            "idempotency key already used for a different paired-machine start"
-        );
-        return Ok(match row.state.as_str() {
-            "prepared" if now <= row.exp => BeginPairedStart::Post {
-                prepared: Prepared {
-                    message_id: row.child.clone(),
-                    host_id: row.host_id.clone(),
-                    host_key: machine.host_key.clone(),
-                    kid: row.kid.clone(),
-                    payload: row.payload.clone(),
-                    sig: row.sig.clone(),
-                },
-                child: row.child.clone(),
-                label: machine.label.clone(),
-            },
-            "prepared" => bail!(
-                "delivery unknown for paired-start {}; the signed request expired. Use the same idempotency key to retry so no second child session can start",
-                row.child
-            ),
-            state => BeginPairedStart::Done {
-                child: row.child.clone(),
-                host_id: row.host_id.clone(),
-                label: machine.label.clone(),
-                state: state.to_owned(),
-            },
-        });
     }
+
     let child = uuid::Uuid::new_v4().hyphenated().to_string();
+    let lifetime = if cfg!(debug_assertions)
+        && std::env::var_os("CONVERSATIONS_TEST_SHORT_PAIRED_START")
+            .is_some_and(|marker| std::path::Path::new(&marker).exists())
+    {
+        6
+    } else {
+        120
+    };
     let prepared = sign_paired_start(
         &mut store, machine, source, &child, agent, cwd, brief, launcher, idem, model, now,
+        lifetime,
     )?;
     let digest = paired_start_digest(
         source,
@@ -679,15 +657,117 @@ pub fn begin_paired_start(
         payload: prepared.payload.clone(),
         sig: prepared.sig.clone(),
         kid: prepared.kid.clone(),
-        exp: now + 120,
+        exp: now + lifetime,
         state: "prepared".into(),
         detail: None,
     };
-    store.paired_start_send_put(&row)?;
+    if !store.paired_start_send_put(&row)? {
+        let winner = store
+            .paired_start_send_get(source, idem)?
+            .context("paired start reservation disappeared")?;
+        return use_paired_start_send(
+            &mut store,
+            winner,
+            machine,
+            agent,
+            cwd,
+            brief,
+            launcher,
+            model_str.as_deref(),
+            now,
+        );
+    }
     Ok(BeginPairedStart::Post {
         prepared,
+        lookup: false,
         child,
         label: machine.label.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn use_paired_start_send(
+    store: &mut Store,
+    row: PairedStartSendRow,
+    machine: &PairedMachine,
+    agent: &str,
+    cwd: Option<&str>,
+    brief: &str,
+    launcher: Option<&str>,
+    model: Option<&str>,
+    now: i64,
+) -> Result<BeginPairedStart> {
+    // The source binds one (source_session, idempotency_key) to one target
+    // and one child. Using the same key against a different paired target
+    // is refused rather than signed into a second start.
+    ensure!(
+        row.host_id == machine.host_id,
+        "idempotency key already used for a paired start on another machine"
+    );
+    let digest = paired_start_digest(
+        &row.source_session,
+        &machine.host_id,
+        &row.child,
+        agent,
+        cwd,
+        brief,
+        launcher,
+        model,
+    );
+    ensure!(
+        row.request_sha256 == digest,
+        "idempotency key already used for a different paired-machine start"
+    );
+    Ok(match row.state.as_str() {
+        "prepared" if now <= row.exp => BeginPairedStart::Post {
+            prepared: Prepared {
+                message_id: row.child.clone(),
+                host_id: row.host_id.clone(),
+                host_key: machine.host_key.clone(),
+                kid: row.kid.clone(),
+                payload: row.payload.clone(),
+                sig: row.sig.clone(),
+            },
+            lookup: false,
+            child: row.child.clone(),
+            label: machine.label.clone(),
+        },
+        "prepared" | "uncertain" => {
+            let args = serde_json::json!({
+                "session": row.child,
+                "source": row.source_session,
+                "source_host": store.host_id()?,
+                "idem": row.idem,
+            });
+            let (kid, payload, sig) = sign_op(
+                store,
+                &row.host_id,
+                &row.child,
+                "agent.paired.start.outcome",
+                args,
+                &uuid::Uuid::new_v4().simple().to_string(),
+                now,
+            )?;
+            BeginPairedStart::Post {
+                prepared: Prepared {
+                    message_id: row.child.clone(),
+                    host_id: row.host_id,
+                    host_key: machine.host_key.clone(),
+                    kid,
+                    payload,
+                    sig,
+                },
+                lookup: true,
+                child: row.child,
+                label: machine.label.clone(),
+            }
+        }
+        state => BeginPairedStart::Done {
+            child: row.child.clone(),
+            host_id: row.host_id.clone(),
+            label: machine.label.clone(),
+            state: state.to_owned(),
+        },
     })
 }
 

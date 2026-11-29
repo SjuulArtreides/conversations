@@ -819,12 +819,37 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     b.start().await;
     a.start_session(S).await;
     let (a_id, b_id) = (a.id(), b.id());
+    let (a_key, _) = a.agent_key();
+    b.cli(&[
+        "credential",
+        "add",
+        "--kind",
+        "owner",
+        "--alg",
+        "ed25519",
+        "--public-key",
+        &a_key,
+        "--label",
+        "independent start grant",
+        "--grant",
+        "session.start",
+    ]);
     a.cli(&["machine", "pair", &b_id]);
     b.cli(&["machine", "pair", &a_id]);
 
     // Discover the paired machine to get its label + fingerprint as the agent
     // would see it. Use that label for the handoff.
-    let mut mcp = a.mcp(S, false, &[]).await;
+    let markers = root.join("paired-reply-markers");
+    std::fs::create_dir(&markers).unwrap();
+    let short_lifetime = markers.join("short");
+    let sender_env = [
+        ("CONVERSATIONS_TEST_PEER_DROP_REPLY", markers.as_path()),
+        (
+            "CONVERSATIONS_TEST_SHORT_PAIRED_START",
+            short_lifetime.as_path(),
+        ),
+    ];
+    let mut mcp = a.mcp(S, false, &sender_env).await;
     let listed = mcp.tool("sessions_list", json!({})).await.unwrap();
     let machine_label = listed["reachable_machines"][0]["label"]
         .as_str()
@@ -908,6 +933,118 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     })
     .unwrap();
     assert_eq!(starts_on_b, 1, "a replayed key must not reserve another");
+
+    for (key, expire_envelope) in [("lost-live", false), ("lost-expired", true)] {
+        if expire_envelope {
+            std::fs::write(&short_lifetime, b"short").unwrap();
+        }
+        let request = json!({
+            "brief": "recover this child",
+            "idempotency_key": key,
+            "agent": "claude",
+            "machine": machine_label,
+        });
+        let marker = markers.join("drop");
+        std::fs::write(&marker, b"once").unwrap();
+        let error = mcp
+            .tool("sessions_handoff", request.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("no signed answer"), "{error}");
+        assert!(!marker.exists(), "the verified reply was not dropped");
+        let (expected_child, expiry, payload): (String, i64, Vec<u8>) =
+            rusqlite::Connection::open(a.runtime.join("authz.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT child_session_id, exp, payload FROM paired_start_sends
+                     WHERE source_session=?1 AND idem=?2",
+                    [S, key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        if expire_envelope {
+            std::fs::remove_file(&short_lifetime).unwrap();
+            let signed: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(signed["exp"], expiry);
+            assert_eq!(signed["iat"].as_i64().unwrap() + 6, expiry);
+            wait_until("the signed request actually expired", 10, || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    > expiry
+            })
+            .await;
+        }
+        let retry = mcp.tool("sessions_handoff", request).await.unwrap();
+        assert_eq!(retry["session_id"], expected_child);
+        assert_eq!(retry["status"], "started");
+        wait_until(
+            "the recovered child reached the agent executable",
+            10,
+            || {
+                std::fs::read_to_string(b.stubs.join("claude.runs"))
+                    .unwrap_or_default()
+                    .contains(&expected_child)
+            },
+        )
+        .await;
+        let launches = std::fs::read_to_string(b.stubs.join("claude.runs")).unwrap();
+        assert_eq!(
+            launches
+                .lines()
+                .filter(|line| line.contains(&expected_child))
+                .count(),
+            1
+        );
+    }
+
+    let count_children = || {
+        std::fs::read_dir(&b.stubs)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("claude.pid.")
+            })
+            .count()
+    };
+    let launches_before = count_children();
+    let same_key = json!({
+        "brief": "start concurrently",
+        "idempotency_key": "concurrent",
+        "agent": "claude",
+        "machine": machine_label,
+    });
+    let mut other = a.mcp(S, false, &[]).await;
+    let (first, second) = tokio::join!(
+        mcp.tool("sessions_handoff", same_key.clone()),
+        other.tool("sessions_handoff", same_key)
+    );
+    let concurrent = first
+        .or(second)
+        .expect("one concurrent caller must confirm the launch");
+    let concurrent_id = concurrent["session_id"].as_str().unwrap();
+    let count_launches = |id: &str| {
+        std::fs::read_to_string(b.stubs.join("claude.runs"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(id))
+            .count()
+    };
+    wait_until("the concurrent request launched a child", 10, || {
+        count_launches(concurrent_id) > 0
+    })
+    .await;
+    assert_eq!(count_launches(concurrent_id), 1);
+    assert_eq!(
+        count_children(),
+        launches_before + 1,
+        "the concurrent requests must not launch an additional child",
+    );
 
     // 3. No cwd → target's startup folder (B's default `work` folder).
     let default_dir = mcp
@@ -1039,9 +1176,51 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         "ending an unknown session must fail"
     );
 
-    // 8. Unpair on B: a paired start is refused from A, even if A's local
-    // pairing is still there (because the notification from B never arrived).
-    b.cli(&["machine", "unpair", "--yes", &a_id]);
+    let mut c = NativeHost::new(
+        &root.join("c"),
+        &central.url,
+        json!({"candidate_ips": ["127.0.0.1"]}),
+    );
+    c.start().await;
+    let c_id = c.id();
+    a.cli(&["machine", "pair", &c_id]);
+    c.cli(&["machine", "pair", &a_id]);
+    let other_target = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "write a poem",
+                "idempotency_key": "paired-1",
+                "agent": "claude",
+                "machine": c_id,
+                "cwd": &cwd_on_b,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        other_target.contains("already used") && other_target.contains("another machine"),
+        "{other_target}"
+    );
+    assert!(!c.stubs.join("claude.runs").exists());
+
+    // Prevent the unpair notification from updating the source's view.
+    *central.hostile.blocked_relay.lock().unwrap() = Some(a_id.clone());
+    let unpair = b.cli(&["machine", "unpair", "--yes", &a_id]);
+    *central.hostile.blocked_relay.lock().unwrap() = None;
+    assert!(unpair.contains("could not be told"), "{unpair}");
+    assert_eq!(
+        a.authz_count(&format!(
+            "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id='{b_id}'"
+        )),
+        1,
+    );
+    assert_eq!(
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id='{a_id}'"
+        )),
+        0,
+    );
     let after_unpair = mcp
         .tool(
             "sessions_handoff",
@@ -1049,14 +1228,14 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
                 "brief": "too late",
                 "idempotency_key": "paired-6",
                 "agent": "claude",
-                "machine": machine_label,
+                "machine": b_id,
                 "cwd": &cwd_on_b,
             }),
         )
         .await
         .unwrap_err();
     assert!(
-        after_unpair.contains("refused the start") || after_unpair.contains("no paired machine"),
+        after_unpair.contains("only a currently paired machine"),
         "post-unpair error: {after_unpair}"
     );
 

@@ -3069,6 +3069,25 @@ async fn execute_signed_operation(
             let (status, detail) = replay_outcome(&state);
             return (status, Some(detail.into()));
         }
+        Ok(Ok(Decision::PairedStartOutcome(op, outcome))) => {
+            let Some(reply_authority) = private_authority else {
+                return (
+                    OpStatus::Refused,
+                    Some("private connection required".into()),
+                );
+            };
+            let status = if matches!(op.op, authz::envelope::Operation::PairedAgentStart { .. }) {
+                match outcome {
+                    "started" => OpStatus::Replayed,
+                    "failed" => OpStatus::Failed,
+                    _ => OpStatus::Uncertain,
+                }
+            } else {
+                OpStatus::Executed
+            };
+            *reply_authority = Some(op);
+            return (status, Some(outcome.into()));
+        }
         Ok(Ok(Decision::Applied(detail))) => {
             if detail == "removed" {
                 // The removal is committed whatever happens next; the caller is
@@ -3276,6 +3295,7 @@ async fn execute_signed_operation(
         // refused before admission (private reads).
         authz::envelope::Operation::GrantAdd { .. }
         | authz::envelope::Operation::GrantRemove { .. }
+        | authz::envelope::Operation::PairedStartOutcome { .. }
         | authz::envelope::Operation::CommunicationsList { .. }
         | authz::envelope::Operation::AttentionRequest { .. }
         | authz::envelope::Operation::AttentionRecipients { .. }

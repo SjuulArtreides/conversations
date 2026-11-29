@@ -427,6 +427,13 @@ pub enum Operation {
         idem: String,
         model: Option<conversations_core::messaging::HandoffModel>,
     },
+    /// Read the recorded outcome for one paired start, without launching.
+    PairedStartOutcome {
+        session: String,
+        source: String,
+        source_host: String,
+        idem: String,
+    },
     /// End the session this paired machine's source session previously started
     /// here. Authority is the matching `paired_session_starts` row, re-checked
     /// just before the effect. A guest-writable target session is never endable
@@ -483,6 +490,7 @@ impl Operation {
             Self::MigrationExport { session, .. }
             | Self::SessionStart { session, .. }
             | Self::PairedAgentStart { session, .. }
+            | Self::PairedStartOutcome { session, .. }
             | Self::PairedAgentEnd { session, .. }
             | Self::SessionReopen { session }
             | Self::SessionRename { session, .. }
@@ -560,6 +568,7 @@ impl Operation {
             Self::StartupFolder
             | Self::SessionStart { .. }
             | Self::PairedAgentStart { .. }
+            | Self::PairedStartOutcome { .. }
             | Self::MigrationImport { .. } => Cap::SessionStart,
             Self::SessionReopen { .. } => Cap::SessionReopen,
             Self::GrantAdd { .. }
@@ -902,6 +911,15 @@ struct PairedEndArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PairedStartOutcomeArgs {
+    session: String,
+    source: String,
+    source_host: String,
+    idem: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PairedStartArgs {
     session: String,
     source: String,
@@ -1125,6 +1143,7 @@ pub fn channel_only(op: &str) -> bool {
             | "agent.message"
             | "agent.paired.message"
             | "agent.paired.start"
+            | "agent.paired.start.outcome"
             | "agent.paired.end"
             | "agent.paired.status"
             | "agent.status"
@@ -1799,6 +1818,28 @@ pub fn verify_as(
                 cwd: a.cwd,
                 idem: a.idem,
                 model: a.model,
+            }))
+        }
+        "agent.paired.start.outcome" => {
+            let envelope: Envelope<PairedStartOutcomeArgs> = expect.envelope()?;
+            let a = &envelope.args;
+            check_session(&envelope.sess, &a.session)?;
+            if !valid_session_id(&a.source) || !valid_key_id(&a.source_host) {
+                return Err(Reject::BadIdentifier("source or source host"));
+            }
+            if a.source == a.session
+                || !(1..=MAX_PAIRED_IDEM_BYTES).contains(&a.idem.len())
+                || a.idem.chars().any(char::is_control)
+            {
+                return Err(Reject::Malformed("source or idempotency key".into()));
+            }
+            Ok(verified(envelope, frame, |a| {
+                Operation::PairedStartOutcome {
+                    session: a.session,
+                    source: a.source,
+                    source_host: a.source_host,
+                    idem: a.idem,
+                }
             }))
         }
         "agent.paired.end" => {

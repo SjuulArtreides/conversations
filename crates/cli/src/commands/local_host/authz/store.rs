@@ -608,6 +608,7 @@ pub enum Admission {
     /// The operation was applied inside the admission transaction (a local
     /// authority change); there is no separate effect to run.
     Applied(&'static str),
+    PairedStartOutcome(&'static str),
     Duplicate {
         state: String,
         result: Option<String>,
@@ -964,7 +965,8 @@ pub(super) fn paired_operation_denial(
     now: i64,
 ) -> Result<Option<&'static str>> {
     match &op.op {
-        Operation::PairedAgentStart { source_host, .. } => {
+        Operation::PairedAgentStart { source_host, .. }
+        | Operation::PairedStartOutcome { source_host, .. } => {
             let paired: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid=?1 AND unpaired_at IS NULL AND host_id=?2)",
                 params![cred_id, source_host], |row| row.get(0))?;
@@ -1048,7 +1050,9 @@ fn authority_denial(
     }
     if matches!(
         op.op,
-        Operation::PairedAgentStart { .. } | Operation::PairedAgentEnd { .. }
+        Operation::PairedAgentStart { .. }
+            | Operation::PairedStartOutcome { .. }
+            | Operation::PairedAgentEnd { .. }
     ) {
         if let Some(reason) = paired_operation_denial(tx, cred_id, op, via_delegation, now)? {
             return Ok(Some(reason));
@@ -1175,6 +1179,7 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let pairing_epoch = match &op.op {
         Operation::PairedAgentStart { source_host, .. }
+        | Operation::PairedStartOutcome { source_host, .. }
         | Operation::PairedAgentEnd { source_host, .. } => tx
             .query_row(
                 "SELECT epoch FROM pairing_activations WHERE host_id=?1",
@@ -2140,6 +2145,39 @@ impl Store {
         };
         if let Some(reason) = authority_denial(&tx, &parent, op, op.dlg.is_some(), now)? {
             return Ok(Admission::Denied(reason));
+        }
+        if let Operation::PairedStartOutcome {
+            session,
+            source,
+            source_host,
+            idem,
+        }
+        | Operation::PairedAgentStart {
+            session,
+            source,
+            source_host,
+            idem,
+            ..
+        } = &op.op
+        {
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM paired_session_starts
+                     WHERE source_host=?1 AND source_session=?2 AND idem=?3 AND child_session_id=?4",
+                    params![source_host, source, idem, session],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if state.is_some() || matches!(op.op, Operation::PairedStartOutcome { .. }) {
+                let outcome = match state.as_deref() {
+                    Some("started") => "started",
+                    Some("failed") => "failed",
+                    _ => "uncertain",
+                };
+                op.admitted_under = Some(authority_rows(&tx, &parent, op)?);
+                tx.commit()?;
+                return Ok(Admission::PairedStartOutcome(outcome));
+            }
         }
         // A start names the session it creates. Another start for the same id
         // (under a fresh operation id) must not run unless the earlier one
@@ -4601,10 +4639,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Fetch this host's row for a logical paired start it requested, if any.
-    /// A key is bound to one target forever: the stored `host_id` must match
-    /// what the caller asks for, else the lookup returns `None` so the caller
-    /// surfaces the real reason (same key, different target) to the user.
+    /// Fetch the winning row regardless of which target the caller requested.
     pub fn paired_start_send_get(
         &self,
         source: &str,
@@ -4635,14 +4670,12 @@ impl Store {
             .optional()?)
     }
 
-    /// Insert a FRESH paired-start send row. A row already exists for this
-    /// (source_session, idem) is a programmer error: callers must look up
-    /// first and reuse the stored envelope, since replacing it would abandon
-    /// the signed bytes that may already be in flight.
-    pub fn paired_start_send_put(&mut self, row: &PairedStartSendRow) -> Result<()> {
-        self.conn.execute(
+    /// Keep the first envelope when concurrent callers reserve the same key.
+    pub fn paired_start_send_put(&mut self, row: &PairedStartSendRow) -> Result<bool> {
+        Ok(self.conn.execute(
             "INSERT INTO paired_start_sends(source_session,host_id,idem,request_sha256,child_session_id,payload,sig,kid,exp,state,detail)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(source_session, idem) DO NOTHING",
             params![
                 row.source_session,
                 row.host_id,
@@ -4656,8 +4689,7 @@ impl Store {
                 row.state,
                 row.detail,
             ],
-        )?;
-        Ok(())
+        )? == 1)
     }
 
     /// Advance a stored row to a terminal state (the target vouched for it).
@@ -4670,7 +4702,7 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE paired_start_sends SET state=?3, detail=?4
-             WHERE source_session=?1 AND idem=?2",
+             WHERE source_session=?1 AND idem=?2 AND state IN ('prepared', 'uncertain')",
             params![source, idem, state, detail],
         )?;
         Ok(())

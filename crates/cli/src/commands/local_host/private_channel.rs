@@ -1537,7 +1537,7 @@ async fn transfer_answer(
             return (status, Some(detail.into()), None);
         }
         Ok(Ok(Decision::Refused(reason))) => return (OpStatus::Refused, Some(reason), None),
-        Ok(Ok(Decision::Stream(_) | Decision::Applied(_))) => {
+        Ok(Ok(Decision::Stream(_) | Decision::Applied(_) | Decision::PairedStartOutcome(..))) => {
             return (OpStatus::Refused, Some("not a transfer".into()), None)
         }
         Ok(Err(error)) => {
@@ -1717,7 +1717,7 @@ fn read_now_at(
             return Ok((status, Some(detail.to_owned()), None));
         }
         Decision::Refused(reason) => return Ok((OpStatus::Refused, Some(reason), None)),
-        Decision::Stream(_) | Decision::Applied(_) => {
+        Decision::Stream(_) | Decision::Applied(_) | Decision::PairedStartOutcome(..) => {
             return Ok((OpStatus::Refused, Some("not a read".into()), None))
         }
     };

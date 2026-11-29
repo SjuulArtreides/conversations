@@ -287,7 +287,12 @@ async fn run(
     let paired_request = prepared.is_paired_message()
         || matches!(
             super::authz::envelope::claimed_operation(&prepared.payload).as_deref(),
-            Some("agent.sessions.list" | "agent.paired.start" | "agent.paired.end")
+            Some(
+                "agent.sessions.list"
+                    | "agent.paired.start"
+                    | "agent.paired.start.outcome"
+                    | "agent.paired.end"
+            )
         );
     let source = if paired_request {
         let envelope: serde_json::Value = serde_json::from_slice(&prepared.payload)?;
@@ -339,6 +344,9 @@ async fn run(
                                 connected && id == channel && label == CHANNEL_LABEL,
                                 "unexpected data channel"
                             );
+                            if paired_request {
+                                test_hooks::pause_before_write().await?;
+                            }
                             with_pair(&mut || {
                                 let mut open = rtc.channel(channel).context("channel vanished")?;
                                 open.write(false, &request)
@@ -820,6 +828,25 @@ mod test_hooks {
         }
         #[cfg(not(debug_assertions))]
         let _ = io;
+    }
+
+    /// A one-shot fixture barrier after preparing the request and before its channel write.
+    pub(super) async fn pause_before_write() -> anyhow::Result<()> {
+        #[cfg(debug_assertions)]
+        if let Some(dir) = std::env::var_os("CONVERSATIONS_TEST_PEER_BEFORE_WRITE") {
+            use std::time::Duration;
+            let hold = std::path::Path::new(&dir).join("hold");
+            if hold.exists() {
+                std::fs::write(std::path::Path::new(&dir).join("ready"), b"ready")?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while hold.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// `CONVERSATIONS_TEST_PEER_DROP_REPLY=<dir>`: while `<dir>/drop` exists,

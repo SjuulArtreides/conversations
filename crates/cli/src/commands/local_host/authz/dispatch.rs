@@ -32,6 +32,8 @@ pub enum Decision {
     /// Verified, authorized and already applied inside the admission transaction
     /// (a local authority change). Nothing further may run.
     Applied(&'static str),
+    /// This read's reply is delivered only while its pairing still holds.
+    PairedStartOutcome(Verified, &'static str),
     /// Not authorized. Nothing was journaled, nothing may run.
     Refused(String),
 }
@@ -68,6 +70,7 @@ pub fn decide(dir: &Path, frame: &SignedFrame, now: i64) -> Result<Decision> {
             Decision::Execute(verified)
         }
         Admission::Applied(detail) => Decision::Applied(detail),
+        Admission::PairedStartOutcome(outcome) => Decision::PairedStartOutcome(verified, outcome),
         Admission::Duplicate { state, result } => {
             let authority = verified
                 .admitted_under
