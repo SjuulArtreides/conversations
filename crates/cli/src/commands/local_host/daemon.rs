@@ -4259,7 +4259,7 @@ async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()>
 /// of a start that already took effect for the same child session UUID.
 async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
     use authz::envelope::Operation;
-    use conversations_core::{AgentKind, AgentLauncher};
+    use conversations_core::AgentLauncher;
     let Operation::PairedAgentStart {
         session,
         source,
@@ -4305,10 +4305,6 @@ async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Res
             candidate
         }
     };
-    let cwd_str = resolved_cwd
-        .to_str()
-        .context("target working directory is not UTF-8")?
-        .to_owned();
     let settings = super::settings::Settings::load(&host.dir).context(PrivateFailure(
         "the host settings could not be read; check the host settings",
     ))?;
@@ -4317,10 +4313,37 @@ async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Res
         _ if settings.launch.default_launcher.supports(agent) => settings.launch.default_launcher,
         _ => AgentLauncher::default(),
     };
-    // Durable reservation keyed by (source_host, source_session, idem) — survives
-    // a lost reply: a retry with the same key returns this same child and starts
-    // nothing twice. The signed child UUID, agent and resolved cwd must all
-    // match the stored row, else the start is refused without launching.
+    // The ADK launcher substitutes its configured home for whatever cwd the
+    // caller asked for. A signed explicit cwd would not be honoured, so refuse
+    // rather than silently launching elsewhere than requested and audited.
+    if launcher == AgentLauncher::Adk && cwd.is_some() {
+        return Err(anyhow::Error::new(PrivateFailure(
+            "the ADK launcher runs sessions in the host's own workspace; omit cwd to use the target's default",
+        )));
+    }
+    // Record the directory the launch actually uses, not the one the caller
+    // asked for: a settings-driven substitution must be visible in the audit.
+    let resolved_cwd: PathBuf = local_launcher_cwd(launcher, &resolved_cwd, &host.launch_env)?;
+    let cwd_str = resolved_cwd
+        .to_str()
+        .context("effective target working directory is not UTF-8")?
+        .to_owned();
+    // Refuse before reserving when the signed child UUID already names a
+    // local session or a live pending launch here: a reservation that
+    // outlived a collision would misattribute the existing session as
+    // paired-originated and make it endable through the paired route.
+    ensure!(
+        !host.sessions.lock().unwrap().contains_key(session)
+            && !host.pending.lock().unwrap().contains_key(session)
+            && !wrapper_alive(&host.dir, session).await,
+        PrivateFailure("session already exists on this host")
+    );
+    // Durable reservation keyed by (source_host, source_session, idem) and the
+    // child UUID. Survives a lost reply: a retry with the same key reads the
+    // stored outcome rather than launching again. The reservation starts as
+    // `pending` and is also checked for collisions with local sessions in the
+    // same transaction, so a launch that is later refused for collision never
+    // leaves a reservation behind.
     let reservation = {
         let dir = host.dir.clone();
         let (sh, src, id, child, agent_s, cwd_s) = (
@@ -4347,36 +4370,104 @@ async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Res
     // A retry whose signed bytes travel again under the same (kid, jti) is
     // already a journal duplicate handled by `decide`. A retry under a fresh
     // jti that reuses (source_host, source_session, idem) with the same child
-    // reaches here as `Err(prior)`: the launch is idempotent, so a second call
-    // with a matching reservation is a no-op and reports success.
-    if reservation.is_err() {
-        return Ok(());
+    // reaches here as `Err(prior)`. Report the real previous outcome rather
+    // than treating any prior row as success.
+    if let Err(prior) = reservation {
+        return match prior.state.as_str() {
+            "started" => Ok(()),
+            "failed" => {
+                let detail = prior.detail.unwrap_or_else(|| "no detail".into());
+                Err(
+                    anyhow::Error::new(PrivateFailure("the earlier paired start failed"))
+                        .context(detail),
+                )
+            }
+            // `pending` means the earlier attempt did not record an outcome
+            // (host crashed between reserve and confirm). Fall through to the
+            // launch path; its own collision check catches any live session.
+            _ => {
+                reserve_and_launch(
+                    host,
+                    op,
+                    agent,
+                    launcher,
+                    &resolved_cwd,
+                    session,
+                    source,
+                    brief.clone(),
+                    model.clone(),
+                    &settings,
+                )
+                .await
+            }
+        };
     }
+    reserve_and_launch(
+        host,
+        op,
+        agent,
+        launcher,
+        &resolved_cwd,
+        session,
+        source,
+        brief.clone(),
+        model.clone(),
+        &settings,
+    )
+    .await
+}
+
+/// Launch a reserved paired start and settle the reservation on the outcome.
+#[allow(clippy::too_many_arguments)]
+async fn reserve_and_launch(
+    host: &Host,
+    op: &authz::envelope::Verified,
+    agent: conversations_core::AgentKind,
+    launcher: conversations_core::AgentLauncher,
+    resolved_cwd: &Path,
+    child: &str,
+    source: &str,
+    brief: String,
+    model: Option<conversations_core::messaging::HandoffModel>,
+    settings: &super::settings::Settings,
+) -> Result<()> {
+    use conversations_core::AgentKind;
     let command = ControlCommand::Handoff {
-        session_id: session.clone(),
-        source_session_id: source.clone(),
-        brief: brief.clone(),
+        session_id: child.to_owned(),
+        source_session_id: source.to_owned(),
+        brief,
         model: model.clone(),
         agent,
         agent_args: settings.launch.agent_args(agent)?,
         launcher,
-        adk_statusline: launcher == AgentLauncher::Adk && settings.launch.adk_statusline,
+        adk_statusline: launcher == conversations_core::AgentLauncher::Adk
+            && settings.launch.adk_statusline,
     };
     let launch = launch_from_control_with_id(
         command,
-        &resolved_cwd,
+        resolved_cwd,
         Some(&host.server),
         None,
         &host.launch_env,
     )?;
-    ensure!(
-        !host.sessions.lock().unwrap().contains_key(&launch.id)
-            && !host.pending.lock().unwrap().contains_key(&launch.id)
-            && !wrapper_alive(&host.dir, &launch.id).await
-            && authz::lookup(&host.dir, &launch.id)?.is_none(),
-        "session {} already exists on this host",
-        launch.id
-    );
+    // The signed child UUID is what runs locally; refuse before touching the
+    // journal if a live session already names it. The reservation check
+    // above already covers `sessions` table lookups.
+    let collision = host.sessions.lock().unwrap().contains_key(&launch.id)
+        || host.pending.lock().unwrap().contains_key(&launch.id)
+        || wrapper_alive(&host.dir, &launch.id).await
+        || authz::lookup(&host.dir, &launch.id)?.is_some();
+    if collision {
+        let detail = format!("session {} already exists on this host", launch.id);
+        if let Err(error) = authz::store::Store::open(&host.dir)
+            .and_then(|mut s| s.paired_start_fail(&launch.id, &detail))
+        {
+            eprintln!("Cannot mark paired reservation failed: {error:#}");
+        }
+        return Err(anyhow::Error::new(PrivateFailure(
+            "session already exists on this host",
+        )));
+    }
     authz::dispatch::begin(&host.dir, op)?;
     let recorded = authz::record_paired_started(
         &host.dir,
@@ -4386,22 +4477,58 @@ async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Res
             cwd: launch.cwd.to_string_lossy().into_owned(),
             resume_id: (launch.agent == AgentKind::Claude).then(|| launch.id.clone()),
             launcher,
-            adk_statusline: launcher == AgentLauncher::Adk && settings.launch.adk_statusline,
+            adk_statusline: launcher == conversations_core::AgentLauncher::Adk
+                && settings.launch.adk_statusline,
         },
     )?;
     ensure!(recorded, "a local record for this session already exists");
+    // Persist the model so a reopen gets the same handoff, matching local
+    // handoff parity.
+    if let Some(model) = &model {
+        authz::store::Store::open(&host.dir)?.set_handoff_model(&launch.id, model)?;
+    }
     if host.cmux.is_some() {
         authz::store::Store::open(&host.dir)?.open_for_restore(&launch.id, &host.server)?;
     }
     let result = host.launch(&launch).await;
-    let definite_failure = result
-        .as_ref()
-        .err()
-        .is_some_and(|error| !authz::dispatch::is_uncertain(error));
-    if definite_failure {
-        if let Err(error) = authz::forget_paired_started(&host.dir, &launch.id) {
-            eprintln!("Cannot remove failed paired session record: {error:#}");
+    match &result {
+        Ok(()) => {
+            if let Err(error) = authz::store::Store::open(&host.dir)
+                .and_then(|mut s| s.paired_start_confirm(&launch.id, authz::store::now_secs()))
+            {
+                eprintln!("Cannot confirm paired reservation: {error:#}");
+            }
+            // Parity with local handoff for the OpenCode plugin path: wait
+            // for the plugin to accept the handoff, and on a definite failure
+            // drop the restore intent so a stale checkpoint cannot revive it.
+            if launch.agent == conversations_core::AgentKind::OpenCode && model.is_some() {
+                let (dir, id) = (host.dir.clone(), launch.id.clone());
+                tokio::spawn(async move {
+                    match await_opencode_handoff(&dir, &id, OPENCODE_HANDOFF_TIMEOUT).await {
+                        Ok(()) => {}
+                        Err(failure) => {
+                            eprintln!("Paired OpenCode handoff: {:#}", failure.error);
+                            if !failure.may_be_running {
+                                let _ = authz::store::Store::open(&dir)
+                                    .and_then(|mut s| s.close_for_restore(&id));
+                            }
+                        }
+                    }
+                });
+            }
         }
+        Err(error) if !authz::dispatch::is_uncertain(error) => {
+            if let Err(error) = authz::forget_paired_started(&host.dir, &launch.id) {
+                eprintln!("Cannot remove failed paired session record: {error:#}");
+            }
+            let detail = format!("{error:#}").chars().take(500).collect::<String>();
+            if let Err(error) = authz::store::Store::open(&host.dir)
+                .and_then(|mut s| s.paired_start_fail(&launch.id, &detail))
+            {
+                eprintln!("Cannot mark paired reservation failed: {error:#}");
+            }
+        }
+        Err(_) => {} // uncertain: leave the reservation `pending` for a retry
     }
     result
 }

@@ -609,7 +609,14 @@ pub fn begin_paired_start(
         store.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
         "machine pairing changed since discovery"
     );
-    if let Some(row) = store.paired_start_send_get(source, &machine.host_id, idem)? {
+    if let Some(row) = store.paired_start_send_get(source, idem)? {
+        // The source binds one (source_session, idempotency_key) to one target
+        // and one child. Using the same key against a different paired target
+        // is refused rather than signed into a second start.
+        ensure!(
+            row.host_id == machine.host_id,
+            "idempotency key already used for a paired start on another machine"
+        );
         let digest = paired_start_digest(
             source,
             &machine.host_id,
@@ -689,12 +696,11 @@ pub fn begin_paired_start(
 pub fn mark_paired_started(
     dir: &Path,
     source: &str,
-    host_id: &str,
     idem: &str,
     state: &str,
     detail: Option<&str>,
 ) -> Result<()> {
-    open(dir)?.paired_start_send_settle(source, host_id, idem, state, detail)
+    open(dir)?.paired_start_send_settle(source, idem, state, detail)
 }
 
 /// Resolve the paired send row for a child UUID, used by `sessions_end` to

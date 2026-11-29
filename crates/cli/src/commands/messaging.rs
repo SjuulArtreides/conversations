@@ -698,10 +698,9 @@ impl MessagingClient {
                         };
                         let dir = self.local_dir.clone();
                         let source = self.session.clone();
-                        let host = host_id.clone();
                         let idem_c = idem.clone();
                         tokio::task::spawn_blocking(move || {
-                            link::mark_paired_started(&dir, &source, &host, &idem_c, state, None)
+                            link::mark_paired_started(&dir, &source, &idem_c, state, None)
                         })
                         .await??;
                         Ok(json!({
@@ -727,14 +726,12 @@ impl MessagingClient {
                             .unwrap_or_else(|| other.to_owned());
                         let dir = self.local_dir.clone();
                         let source = self.session.clone();
-                        let host = host_id.clone();
                         let idem_c = idem.clone();
                         let reason_for_store = reason.clone();
                         tokio::task::spawn_blocking(move || {
                             link::mark_paired_started(
                                 &dir,
                                 &source,
-                                &host,
                                 &idem_c,
                                 "failed",
                                 Some(&reason_for_store),

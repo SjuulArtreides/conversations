@@ -285,8 +285,10 @@ async fn run(
         k: prepared.kid.clone(),
     })?;
     let paired_request = prepared.is_paired_message()
-        || super::authz::envelope::claimed_operation(&prepared.payload).as_deref()
-            == Some("agent.sessions.list");
+        || matches!(
+            super::authz::envelope::claimed_operation(&prepared.payload).as_deref(),
+            Some("agent.sessions.list" | "agent.paired.start" | "agent.paired.end")
+        );
     let source = if paired_request {
         let envelope: serde_json::Value = serde_json::from_slice(&prepared.payload)?;
         Some(

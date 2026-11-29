@@ -134,8 +134,18 @@ fn paired_agent_start_requires_a_currently_paired_source_machine() {
             "00000000000000000000000000000000".get(2..).unwrap()
         )
     };
-    // Unpaired signer: refused even though the key is nominally enrolled as
-    // nothing yet.
+    // A KNOWN but UNPAIRED credential on the same host: enrolled with the
+    // full-control owner caps so the ordinary admission path would admit it,
+    // but the paired-machines check still refuses. An unknown signer would be
+    // refused anyway by `credential_allows`, so without this enrollment the
+    // test would pass even with the pairing check removed.
+    enroll(
+        dir.path(),
+        "owner",
+        &machine_agent,
+        &["session.start", "session.write"],
+    )
+    .unwrap();
     assert!(matches!(
         start(&machine_identity.kid, &jti(1), child),
         Decision::Refused(_)
@@ -196,22 +206,11 @@ fn paired_agent_end_requires_the_source_that_started_the_child() {
             now,
         )
         .unwrap();
-    Store::open(dir.path())
-        .unwrap()
-        .paired_start_reserve(
-            &machine_identity.kid,
-            source,
-            "idem",
-            child,
-            "claude",
-            "/tmp",
-            now,
-        )
-        .unwrap()
-        .unwrap();
     // The authority recheck on an end requires the child session to exist in
-    // the sessions table (see `unknown_session`): a real launch would have
-    // inserted it via `record_paired_started`.
+    // the sessions table AND the paired reservation to have been CONFIRMED by
+    // a successful launch. Insert the local session first (so the reservation
+    // transaction does not refuse on the collision check), then reserve and
+    // confirm — mirroring what the real launch path does.
     Store::open(dir.path())
         .unwrap()
         .insert_session(
@@ -226,6 +225,21 @@ fn paired_agent_end_requires_the_source_that_started_the_child() {
             "signed_start",
         )
         .unwrap();
+    // The reservation collision check refuses any (source_session, idem) whose
+    // child already exists locally. Backdate the reservation by writing it
+    // directly so the test can exercise a confirmed paired start on an already
+    // registered session.
+    {
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO paired_session_starts(source_host, source_session, idem, child_session_id, agent, cwd, admitted_at, state, confirmed_at)
+                 VALUES(?1,?2,'idem',?3,'claude','/tmp',?4,'started',?4)",
+                rusqlite::params![&machine_identity.kid, source, child, now],
+            )
+            .unwrap();
+    }
     let end = |signer: &Signer, source_host: &str, source_sess: &str, jti: &str| {
         let args = serde_json::json!({
             "session": child,
@@ -271,6 +285,86 @@ fn paired_agent_end_requires_the_source_that_started_the_child() {
         .unwrap();
     assert!(matches!(
         end(&machine_agent, &machine_identity.kid, source, &jti(4)),
+        Decision::Refused(_)
+    ));
+}
+
+#[test]
+fn paired_agent_end_refuses_a_pending_or_failed_reservation() {
+    let dir = private_dir();
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child_pending = "5e1aeb93-5aba-419e-8856-a7c721406290";
+    let child_failed = "5e1aeb93-5aba-419e-8856-a7c721406291";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c2003";
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    // Two sessions exist locally — one with a pending paired reservation, one
+    // with a failed one. Neither reservation confirms a started paired start,
+    // so the paired-end authority must refuse both.
+    for (child, state) in [(child_pending, "pending"), (child_failed, "failed")] {
+        Store::open(dir.path())
+            .unwrap()
+            .insert_session(
+                &sessions::LocalSession {
+                    session_id: child.into(),
+                    agent: conversations_core::AgentKind::Claude,
+                    cwd: "/tmp".into(),
+                    resume_id: None,
+                    launcher: conversations_core::AgentLauncher::default(),
+                    adk_statusline: false,
+                },
+                "signed_start",
+            )
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO paired_session_starts(source_host, source_session, idem, child_session_id, agent, cwd, admitted_at, state)
+                 VALUES(?1,?2,?3,?4,'claude','/tmp',?5,?6)",
+                rusqlite::params![&machine_identity.kid, source, state, child, now, state],
+            )
+            .unwrap();
+    }
+    let end = |child: &str, jti: &str| {
+        let args = serde_json::json!({
+            "session": child,
+            "source": source,
+            "source_host": machine_identity.kid,
+        });
+        let payload = machine_agent.op_payload(
+            &host,
+            "agent.paired.end",
+            child,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(
+            dir.path(),
+            &machine_agent.sign_bytes(payload.as_bytes()),
+            now,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        end(child_pending, "77777777777777777777777777777777"),
+        Decision::Refused(_)
+    ));
+    assert!(matches!(
+        end(child_failed, "88888888888888888888888888888888"),
         Decision::Refused(_)
     ));
 }
