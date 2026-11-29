@@ -94,9 +94,17 @@ async fn offline_withdrawal_survives_sender_restart() {
     );
     a.stop().await;
     // Make the persisted signature due for refresh without waiting an hour.
-    a.authz_sql("UPDATE vouch_outbox SET queued_at=0 WHERE op='withdraw'");
+    a.authz_sql("UPDATE vouch_outbox SET queued_at=0, attempts=1 WHERE op='withdraw'");
     let seq = a.authz_count("SELECT seq FROM vouch_outbox WHERE op='withdraw'");
+    let notice = "Browser key withdrawals pending: 1";
+    let notices_before_restart = a.log().matches(notice).count();
     a.start().await;
+    wait_until(
+        "the restarted sender reports even previously attempted withdrawals",
+        10,
+        || a.log().matches(notice).count() > notices_before_restart,
+    )
+    .await;
     wait_until("queued withdrawal is refreshed after restart", 10, || {
         a.authz_count("SELECT COUNT(*) FROM vouch_outbox WHERE op='withdraw' AND queued_at>0") == 1
     })

@@ -91,7 +91,18 @@ pub(super) async fn run_loop(
     if let Err(error) = resync(&dir, None) {
         eprintln!("Browser vouch resync: {error:#}");
     }
+    let mut previous_pending = 0;
     loop {
+        // Report the durable backlog before starting delivery. A stalled
+        // earlier sequence must not hide a withdrawal behind it.
+        if let Ok(pending) =
+            Store::open(&dir).and_then(|store| store.pending_vouch_withdrawal_count())
+        {
+            if pending > 0 && pending != previous_pending {
+                eprintln!("Browser key withdrawals pending: {pending}");
+            }
+            previous_pending = pending;
+        }
         if let Err(error) = drain(&net, &dir).await {
             eprintln!("Browser vouch delivery: {error:#}");
         }

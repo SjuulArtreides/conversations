@@ -193,7 +193,8 @@ may establish a pairing between A and C, allowing A to vouch for the key there.
 
 To remove an approval everywhere, revoke the key on the host that originally
 approved it with `conversations credential revoke <credential-id>`. That host
-keeps retrying the withdrawal across restarts. An offline peer still accepts
+keeps retrying the withdrawal across restarts and reports pending withdrawals
+in its log. An offline peer still accepts
 the browser key until it receives the withdrawal. If another host approved
 the key independently, revoke it there as well to remove that access.
 

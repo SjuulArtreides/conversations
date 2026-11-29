@@ -723,6 +723,14 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn pending_vouch_withdrawal_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM vouch_outbox WHERE op='withdraw' AND delivered_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Apply only the acknowledgment of the exact queued sequence.
     pub fn acknowledge_vouch(&mut self, target: &str, kid: &str, seq: i64, now: i64) -> Result<()> {
         let tx = self
