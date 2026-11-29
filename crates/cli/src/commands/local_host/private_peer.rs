@@ -284,6 +284,31 @@ async fn run(
         s: B64.encode(&prepared.sig),
         k: prepared.kid.clone(),
     })?;
+    let paired_request = prepared.is_paired_message()
+        || super::authz::envelope::claimed_operation(&prepared.payload).as_deref()
+            == Some("agent.sessions.list");
+    let source = if paired_request {
+        let envelope: serde_json::Value = serde_json::from_slice(&prepared.payload)?;
+        Some(
+            envelope["args"]["source"]
+                .as_str()
+                .context("missing paired source session")?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let with_pair = |effect: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+        match &source {
+            Some(session) => super::authz::store::Store::open(dir)?.with_paired_source(
+                session,
+                &prepared.host_id,
+                &prepared.host_key,
+                effect,
+            ),
+            None => effect(),
+        }
+    };
     let start = Instant::now();
     let mut sent_at: Option<Instant> = None;
     let mut connected = false;
@@ -312,9 +337,12 @@ async fn run(
                                 connected && id == channel && label == CHANNEL_LABEL,
                                 "unexpected data channel"
                             );
-                            let mut open = rtc.channel(channel).context("channel vanished")?;
-                            open.write(false, &request)
-                                .context("could not send the operation")?;
+                            with_pair(&mut || {
+                                let mut open = rtc.channel(channel).context("channel vanished")?;
+                                open.write(false, &request)
+                                    .context("could not send the operation")?;
+                                Ok(())
+                            })?;
                             sent_at = Some(Instant::now());
                         }
                         Event::ChannelClose(_) => bail!("the recipient host closed the channel"),
@@ -326,6 +354,7 @@ async fn run(
                                     && data.data.len() <= MAX_REPLY_MESSAGE,
                                 "unexpected data on the private channel"
                             );
+                            with_pair(&mut || Ok(()))?;
                             done = Some(verify_reply(prepared, &challenge, &data.data)?);
                         }
                         _ => {}

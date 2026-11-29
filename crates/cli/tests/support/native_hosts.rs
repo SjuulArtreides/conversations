@@ -284,6 +284,7 @@ finally:
 "#;
 
 pub struct NativeHost {
+    pub binary: PathBuf,
     pub root: PathBuf,
     pub runtime: PathBuf,
     pub work: PathBuf,
@@ -309,6 +310,7 @@ impl NativeHost {
         std::fs::set_permissions(stubs.join("claude"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
         Self {
+            binary: PathBuf::from(BIN),
             root: root.to_owned(),
             runtime,
             work,
@@ -322,7 +324,7 @@ impl NativeHost {
 
     /// The isolated environment every process of this host runs in.
     pub fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = Command::new(&self.binary);
         // Nothing inherited: no provider, cloud, database or harness settings.
         let tmp = self.root.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();

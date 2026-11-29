@@ -3059,11 +3059,13 @@ async fn execute_signed_operation(
             .and_then(|r| r)
             .map(|detail| status_detail = Some(detail))
         }
-        authz::envelope::Operation::AgentStatus { session, message } => {
-            agent_status_signed(host, &op, session, message)
-                .await
-                .map(|state| status_detail = Some(state))
-        }
+        authz::envelope::Operation::AgentStatus {
+            session,
+            message,
+            source,
+        } => agent_status_signed(host, &op, session, message, source.as_deref())
+            .await
+            .map(|state| status_detail = Some(state)),
         authz::envelope::Operation::SessionStart { .. } => start_signed(host, &op).await,
         authz::envelope::Operation::SessionReopen { .. } => reopen_signed(host, &op).await,
         authz::envelope::Operation::LinearUnlink { .. } => {
@@ -3680,7 +3682,12 @@ async fn agent_status_signed(
     op: &authz::envelope::Verified,
     session: &str,
     message: &str,
+    source: Option<&str>,
 ) -> Result<String> {
+    if source.is_some() {
+        authz::store::Store::open(&host.dir)?.require_paired_tools(session)?;
+    }
+    let source = source.map(str::to_owned);
     authz::dispatch::begin(&host.dir, op)?;
     let (dir, kid, session, message) = (
         host.dir.clone(),
@@ -3689,7 +3696,7 @@ async fn agent_status_signed(
         message.to_owned(),
     );
     tokio::task::spawn_blocking(move || {
-        authz::store::Store::open(&dir)?.inbox_state(&kid, &session, &message)
+        authz::store::Store::open(&dir)?.inbox_state(&kid, &session, &message, source.as_deref())
     })
     .await?
 }
@@ -3705,6 +3712,12 @@ async fn agent_message_signed(
     text: &str,
     reply_to: Option<&str>,
 ) -> Result<()> {
+    if matches!(
+        op.op,
+        authz::envelope::Operation::AgentMessage { paired: true, .. }
+    ) {
+        authz::store::Store::open(&host.dir)?.require_paired_tools(op.op.session_id())?;
+    }
     authz::dispatch::begin(&host.dir, op)?;
     let (dir, op, source, source_host, text, reply_to) = (
         host.dir.clone(),

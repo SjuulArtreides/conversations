@@ -3,11 +3,9 @@
 //!
 //! Identity: this host owns one Ed25519 AGENT key (separate from the host
 //! identity key, kept in `authz.db`). The receiving host's owner approves its
-//! public key ONCE with `credential add --kind agent` and grants it
-//! `session.write:<recipient session>` per session. Where a message goes comes
-//! only from `agent_targets`, which the local user fills with `credential
-//! pair-peer` from the recipient's own descriptor; central discovery never writes
-//! it. The recipient host's reply is verified against that pinned key.
+//! public key for explicit session grants or enrolls it at machine pairing.
+//! Private machine routes come from signed peer directories. Explicit session
+//! routes use descriptors pinned by the local owner.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +19,7 @@ use ring::{digest, signature};
 use super::authz::{
     self,
     envelope::{agent_message_id, key_id, valid_session_id, DOMAIN_OP, MAX_REPLY_TEXT_BYTES},
-    store::{SendRow, Store},
+    store::{PairedMachine, SendRow, Store},
 };
 
 pub const HOST_DESCRIPTOR_PREFIX: &str = authz::attest::DESCRIPTOR_PREFIX;
@@ -83,6 +81,15 @@ pub struct Prepared {
     pub kid: String,
     pub payload: Vec<u8>,
     pub sig: Vec<u8>,
+}
+
+impl Prepared {
+    pub fn is_paired_message(&self) -> bool {
+        matches!(
+            authz::envelope::claimed_operation(&self.payload).as_deref(),
+            Some("agent.paired.message" | "agent.paired.status")
+        )
+    }
 }
 
 /// Deterministic operation id (`jti`) for one attempt of a logical send. The
@@ -249,12 +256,21 @@ fn shown(state: String) -> String {
 /// A FRESH signed status request for the message `row` carries.
 fn status_query(store: &mut Store, row: &SendRow, host_key: Vec<u8>, now: i64) -> Result<Prepared> {
     let jti = payload_field(&row.payload, "/jti").context("stored envelope has no operation id")?;
+    let paired = payload_field(&row.payload, "/op").as_deref() == Some("agent.paired.message");
+    let mut args = serde_json::json!({"session": row.target, "message": jti});
+    if paired {
+        args["source"] = serde_json::json!(row.source);
+    }
     let (kid, payload, sig) = sign_op(
         store,
         &row.host_id,
         &row.target,
-        "agent.status",
-        serde_json::json!({"session": row.target, "message": jti}),
+        if paired {
+            "agent.paired.status"
+        } else {
+            "agent.status"
+        },
+        args,
         &uuid::Uuid::new_v4().simple().to_string(),
         now,
     )?;
@@ -294,6 +310,7 @@ fn sign_attempt(
     text: &str,
     reply_to: Option<&str>,
     now: i64,
+    paired: bool,
 ) -> Result<Prepared> {
     let jti = operation_id(&row.source, &row.target, &row.idem, row.attempt);
     let source_host = store.host_id()?;
@@ -301,7 +318,11 @@ fn sign_attempt(
         store,
         &row.host_id,
         &row.target,
-        "agent.message",
+        if paired {
+            "agent.paired.message"
+        } else {
+            "agent.message"
+        },
         serde_json::json!({
             "session": row.target, "source": row.source, "source_host": source_host,
             "text": text, "reply_to": reply_to,
@@ -326,6 +347,7 @@ fn sign_attempt(
 /// network use, so a retry (later, after a restart, after a lost answer) reuses
 /// the same bytes; a different body, reply, source or target under the same
 /// idempotency key is refused.
+#[allow(clippy::too_many_arguments)]
 pub fn begin_send(
     dir: &Path,
     source: &str,
@@ -334,6 +356,7 @@ pub fn begin_send(
     reply_to: Option<&str>,
     idem: &str,
     now: i64,
+    machine: Option<&PairedMachine>,
 ) -> Result<Begin> {
     ensure!(valid_session_id(source), "invalid source session");
     ensure!(valid_session_id(target), "invalid recipient session");
@@ -346,13 +369,25 @@ pub fn begin_send(
         "message text must be 1-{MAX_REPLY_TEXT_BYTES} bytes"
     );
     let mut store = open(dir)?;
-    let (host_id, host_key, _) = store.target(target)?.with_context(|| {
-        format!(
-            "recipient {target} is not paired on this machine. Pair it with \
+    let (host_id, host_key, _) = if let Some(machine) = machine {
+        ensure!(
+            store.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
+            "machine pairing changed during discovery"
+        );
+        (
+            machine.host_id.clone(),
+            machine.host_key.clone(),
+            machine.label.clone(),
+        )
+    } else {
+        store.target(target)?.with_context(|| {
+            format!(
+                "recipient {target} is not paired on this machine. Pair it with \
              `credential pair-peer --host <descriptor> --session {target} --label <name>`; \
              discovery results are not trusted to choose a destination"
-        )
-    })?;
+            )
+        })?
+    };
     let digest = request_digest(source, target, text, reply_to);
     if let Some(row) = store.send_get(source, target, idem)? {
         ensure!(
@@ -360,7 +395,7 @@ pub fn begin_send(
             "idempotency key already used for a different message"
         );
         ensure!(
-            row.host_id == host_id,
+            row.host_id == host_id && (payload_field(&row.payload, "/op").as_deref() == Some("agent.paired.message")) == machine.is_some(),
             "the recipient pairing changed since this message was prepared; use a new idempotency key"
         );
         return Ok(match row.state.as_str() {
@@ -394,7 +429,15 @@ pub fn begin_send(
         detail: None,
         checked_at: None,
     };
-    let prepared = sign_attempt(&mut store, &mut row, &host_key, text, reply_to, now)?;
+    let prepared = sign_attempt(
+        &mut store,
+        &mut row,
+        &host_key,
+        text,
+        reply_to,
+        now,
+        machine.is_some(),
+    )?;
     Ok(Begin::Post(prepared))
 }
 
@@ -431,8 +474,18 @@ pub enum Lookup {
 pub fn lookup(dir: &Path, session: &str, id: &str, now: i64) -> Result<Option<Lookup>> {
     let mut store = open(dir)?;
     if let Some(row) = store.send_by_id(session, id)? {
-        let query = match store.target(&row.target)? {
-            Some((host_id, host_key, _)) if host_id == row.host_id => {
+        let route = if payload_field(&row.payload, "/op").as_deref() == Some("agent.paired.message")
+        {
+            store
+                .paired_machine(&row.host_id)?
+                .map(|m| (m.host_id, m.host_key, m.label))
+        } else {
+            store.target(&row.target)?
+        };
+        let query = match route {
+            Some((host_id, host_key, _))
+                if host_id == row.host_id && !store.machine_unpaired(&host_id)? =>
+            {
                 Some(status_query(&mut store, &row, host_key, now)?)
             }
             _ => None,

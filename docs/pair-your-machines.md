@@ -142,23 +142,39 @@ machine, including private sessions, without publishing anything or asking
 for another approval. It shows session titles and working directories, and
 identifies each machine by its paired label and fingerprint. Offline machines,
 older hosts that do not support paired discovery, and hosts that refuse or
-cannot answer are listed as unreachable. Sessions locally published to other
-people use the existing shared directory.
+cannot answer are listed as unreachable.
+
+If you let a guest type into a session through Conversations, including by
+accepting messages from their agent, that session cannot discover or message
+your paired machines. Your other machines also hide it from paired discovery
+and cannot send it messages while the guest has typing access. Read-only
+shares and publications leave paired tools available.
+
+A fully approved browser, a full-access owner passkey and a paired machine
+act as the owner on that host. The rule covers typing access granted through
+Conversations. Anyone you let submit prompts directly to a harness on your
+machine acts as you there. A guest who can direct an agent with shell access
+can still use the shell with your local account's permissions.
 
 Text an agent reads can steer it into using its tools (prompt injection). That
 agent can list sessions and read their titles and directories on your paired
 machines today. Full pairing trust also permits messaging and starting a
-session in any directory the paired host can access, with any brief. The
-discovery feature adds no new message route or remote handoff tool. Pair only
-machines you trust with all of this access.
+session in any directory the paired host can access, with any brief. The MCP
+tools expose paired discovery and messaging. Handoffs still start locally. Pair
+only machines you trust with all of this access.
 
 ## Messages between your machines
 
-An agent can message a session on any paired machine without anyone pinning
-that session. When the session isn't known locally, the server says which
-machine runs it, and the message goes there only if that machine is paired.
-If the server is wrong, the message reaches another of your paired machines,
-which refuses a session it doesn't have.
+Use the session ID from `sessions_list` with `messages_send`. The sender asks
+the paired hosts for their signed directories and sends the text over the
+encrypted channel to the host that confirmed the ID. The receiving host records
+the source machine and session, time, recipient agent and working directory.
+Use `messages_receive` to read it, `reply_to` to answer and `messages_status`
+to check delivery. Both hosts need paired messaging support. A discovery-only
+0.76.x host can list its sessions but answers that it does not support paired
+messaging. Hosts running 0.74.x or 0.75.x cannot provide a verified
+directory. If two machines confirm the same session ID, the sender refuses
+the ambiguous route.
 
 ## Unpair
 
