@@ -132,6 +132,7 @@ def run(mode):
                     DROP TABLE independent_pairings;
                     DROP TABLE grant_approvals;
                     DROP TABLE channel_generations;
+                    DROP TABLE pairing_activations;
                     DROP TABLE legacy_credentials;
                     DROP TABLE legacy_grant_epochs;
                     DROP TABLE agent_message_audit;

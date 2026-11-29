@@ -1317,24 +1317,13 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                     // a removal commits the grant and the message's state together,
                     // so a message still deliverable after this read was sent under
                     // this activation (a re-grant after a removal never revives it).
-                    let kid = store.inbox_sender(&id, &message_id)?;
-                    let epoch = match &kid {
-                        Some(kid) => store.current_epoch(
-                            &authz::cutover::Authority::sender(kid, &id, None, None),
-                            now,
-                        )?,
-                        None => None,
-                    };
-                    let row = store.inbox_message(&id, &message_id, now)?;
                     let deadline = now + PEER_INPUT_WAIT.as_secs() as i64;
-                    row.filter(|row| Some(&row.kid) == kid.as_ref() && epoch.is_some())
-                        .map(|row| {
-                            let authority = authz::cutover::Authority::sender(
-                                &row.kid,
-                                &id,
-                                epoch,
-                                Some(deadline),
-                            );
+                    let authority = store.inbox_authority(&id, &message_id, now, deadline)?;
+                    store
+                        .inbox_message(&id, &message_id, now)?
+                        .zip(authority)
+                        .filter(|(row, authority)| row.kid == authority.kid)
+                        .map(|(row, authority)| {
                             crate::commands::conversations_delivery::reply_text(
                                 &row.into_agent_message(),
                             )

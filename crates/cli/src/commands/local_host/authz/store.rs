@@ -1130,7 +1130,7 @@ pub(super) fn credential_allows(
 }
 
 /// Paired tools require every effective writer to hold host-wide owner access.
-fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
+pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
     const OWNER: [Cap; 4] = [
         Cap::HistoryRead,
         Cap::SessionWrite,
@@ -1220,6 +1220,8 @@ impl Store {
             cap TEXT NOT NULL, epoch INTEGER NOT NULL, approver TEXT);
             CREATE INDEX IF NOT EXISTS grant_approvals_by_epoch ON grant_approvals(cred_id,session_id,cap,epoch);
             CREATE TABLE IF NOT EXISTS legacy_credentials(cred_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS pairing_activations(
+            epoch INTEGER PRIMARY KEY AUTOINCREMENT, host_id TEXT UNIQUE NOT NULL);
             CREATE TABLE IF NOT EXISTS channel_generations(
             cred_id TEXT PRIMARY KEY, generation INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS legacy_grant_epochs(
@@ -1228,7 +1230,8 @@ impl Store {
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
         tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
         if version >= 18 {
-            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials")?;
+            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials;
+                INSERT INTO pairing_activations(host_id) SELECT host_id FROM paired_machines WHERE unpaired_at IS NULL")?;
             tx.execute_batch("ALTER TABLE session_interactions ADD COLUMN drain_pending INTEGER NOT NULL DEFAULT 0")?;
         }
         if version == 21 {
@@ -1251,7 +1254,8 @@ impl Store {
         }
         tx.execute_batch(SCHEMA)?;
         if version > 0 {
-            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials")?;
+            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials;
+                INSERT INTO pairing_activations(host_id) SELECT host_id FROM paired_machines WHERE unpaired_at IS NULL")?;
         }
         // Preserve outstanding and consumed enrollment and delegation challenges.
         if version > 0 && version < 16 {
@@ -2437,14 +2441,24 @@ impl Store {
         let delegations = tx.execute("UPDATE delegations SET revoked_at=?1 WHERE revoked_at IS NULL AND parent_cred IN revoked_tree", [now])?;
         let messages = tx.execute("UPDATE agent_inbox SET state='revoked',state_at=?1 WHERE state IN ('queued','received')
             AND (kid IN revoked_tree OR EXISTS (SELECT 1 FROM grants g WHERE g.cred_id=agent_inbox.kid
-              AND g.session_id=agent_inbox.session_id AND g.cap='session.write' AND g.approver IN revoked_tree AND g.revoked_at=?1))", [now])?;
+              AND g.session_id IN ('*',agent_inbox.session_id) AND g.cap='session.write'
+              AND (g.approver IN revoked_tree OR 'base:' || g.approver IN revoked_tree) AND g.revoked_at=?1
+              AND NOT EXISTS(SELECT 1 FROM grants active JOIN credentials c USING(cred_id) WHERE active.cred_id=agent_inbox.kid
+                AND active.cap='session.write' AND active.revoked_at IS NULL AND c.revoked_at IS NULL
+                AND (active.session_id=agent_inbox.session_id OR (active.session_id='*' AND c.kind='owner'))
+                AND instr(',' || c.ceiling || ',', ',session.write,')>0))
+              OR EXISTS (SELECT 1 FROM agent_message_audit a JOIN paired_machines p ON p.host_id=a.source_machine
+                WHERE a.message_id=agent_inbox.message_id AND a.paired=1 AND p.unpaired_at=?1
+                AND (p.agent_kid IN revoked_tree OR 'pairing:' || p.host_id IN revoked_tree)))", [now])?;
         // An admitted PTY write may still own the wrapper writer after commit.
         // Its durable attribution predates the hand-off. Keep the source gated
         // until the wrapper acknowledges that it acquired that same writer.
         tx.execute("UPDATE session_interactions AS i SET drain_pending=1
-            WHERE (dlg IS NULL AND kid IN revoked_tree) OR ('delegation:' || dlg) IN revoked_tree OR EXISTS (
+            WHERE (dlg IS NULL AND kid IN revoked_tree) OR ('delegation:' || dlg) IN revoked_tree
+            OR (i.cap='agent.paired.message' AND EXISTS(SELECT 1 FROM paired_machines p WHERE p.agent_kid=i.kid
+                AND p.unpaired_at=?1 AND (p.agent_kid IN revoked_tree OR 'pairing:' || p.host_id IN revoked_tree))) OR EXISTS (
                 SELECT 1 FROM grants g WHERE g.cred_id=COALESCE((SELECT parent_cred FROM delegations WHERE dlg_id=i.dlg),i.kid)
-                AND g.cap=i.cap AND g.session_id IN ('*',i.session_id) AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)", [])?;
+                AND g.cap=i.cap AND g.session_id IN ('*',i.session_id) AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)", [now])?;
         let mut stmt = tx.prepare("SELECT DISTINCT browser_kid FROM delegations WHERE parent_cred IN revoked_tree ORDER BY browser_kid")?;
         let browser_keys = stmt
             .query_map([], |r| r.get(0))?
@@ -3212,6 +3226,34 @@ impl Store {
         Ok(id)
     }
 
+    /// Capture the exact grant or machine pairing before looking up a message.
+    /// A later approval for the same key cannot authorize this queued hand-off.
+    pub fn inbox_authority(
+        &self,
+        session: &str,
+        message: &str,
+        now: i64,
+        deadline: i64,
+    ) -> Result<Option<super::cutover::Authority>> {
+        let row: Option<(String, bool, Option<i64>)> = self.conn.query_row(
+            "SELECT m.kid,COALESCE(a.paired,0),e.epoch FROM agent_inbox m
+             LEFT JOIN agent_message_audit a USING(message_id)
+             LEFT JOIN paired_machines p ON p.host_id=a.source_machine AND p.agent_kid=m.kid AND p.unpaired_at IS NULL
+             LEFT JOIN pairing_activations e ON e.host_id=p.host_id WHERE m.session_id=?1 AND m.message_id=?2",
+            params![session,message],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((kid, paired, activation)) = row else {
+            return Ok(None);
+        };
+        let mut authority = super::cutover::Authority::sender(&kid, session, None, Some(deadline));
+        if paired {
+            authority.cap = super::cutover::PAIRED_MESSAGE.into();
+            authority.epoch = activation;
+        } else {
+            authority.epoch = self.current_epoch(&authority, now)?;
+        }
+        Ok(authority.epoch.map(|_| authority))
+    }
+
     /// Messages for `session` that may still be delivered, oldest first. Any item
     /// whose sender no longer holds a current grant is marked `revoked` and
     /// withheld; items older than a day are marked `expired`.
@@ -3306,18 +3348,6 @@ impl Store {
             )?;
         }
         Ok(changed)
-    }
-
-    /// The signing key of a message `session` received.
-    pub fn inbox_sender(&self, session: &str, message_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT kid FROM agent_inbox WHERE message_id = ?1 AND session_id = ?2",
-                params![message_id, session],
-                |r| r.get(0),
-            )
-            .optional()?)
     }
 
     /// `(state, sender session)` of a message `session` received.
@@ -3763,6 +3793,10 @@ impl Store {
                paired_at = excluded.paired_at, unpaired_at = NULL",
             params![host_id, host_key, cred_id, label, now],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pairing_activations(host_id) VALUES(?1)",
+            [host_id],
+        )?;
         tx.commit()?;
         Ok(cred_id)
     }
@@ -4123,7 +4157,7 @@ impl Store {
         self
             .conn
             .execute_batch(
-                "ALTER TABLE session_interactions DROP COLUMN drain_pending; DROP TABLE independent_pairings; DROP TABLE grant_approvals; DROP TABLE channel_generations; DROP TABLE legacy_credentials; DROP TABLE legacy_grant_epochs;
+                "ALTER TABLE session_interactions DROP COLUMN drain_pending; DROP TABLE independent_pairings; DROP TABLE grant_approvals; DROP TABLE pairing_activations; DROP TABLE channel_generations; DROP TABLE legacy_credentials; DROP TABLE legacy_grant_epochs;
                  ALTER TABLE credentials DROP COLUMN approver;
             ALTER TABLE grants DROP COLUMN approver;",
             )
@@ -4488,4 +4522,53 @@ fn withdrawing_local_session_grant_and_unpairing_in_both_orders() {
         .unwrap()
         .is_err());
     }
+}
+
+#[test]
+fn queued_paired_message_cannot_use_a_surviving_session_grant() {
+    use std::os::unix::fs::PermissionsExt;
+    const SESSION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut store = Store::open(temp.path()).unwrap();
+    let kid = store
+        .enroll(
+            Kind::Agent,
+            Alg::Ed25519,
+            &[5; 32],
+            "Guest",
+            &[Grant::parse(&format!("session.write:{SESSION}")).unwrap()],
+        )
+        .unwrap();
+    store
+        .pair_machine(&[3; 32], &[5; 32], "Machine", 2)
+        .unwrap();
+    let host = key_id(&[3; 32]);
+    for (message, paired) in [("paired", true), ("independent", false)] {
+        store.conn.execute("INSERT INTO agent_inbox(message_id,session_id,source_session,kid,text,signed_exp,payload_sha256,admitted_at,state_at)
+            VALUES(?1,?2,'source',?3,'message',100,x'00',3,3)",params![message,SESSION,kid]).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO agent_message_audit VALUES(?1,?2,'source',3,?3,'codex','/',?4)",
+                params![message, host, SESSION, paired],
+            )
+            .unwrap();
+    }
+    let admitted = store
+        .inbox_authority(SESSION, "paired", 3, 99)
+        .unwrap()
+        .unwrap();
+    assert!(store.authority_denial(&admitted, 3).unwrap().is_none());
+    store.unpair_machine(&host, 4).unwrap().unwrap();
+    assert!(store.authority_denial(&admitted, 4).unwrap().is_some());
+    assert!(store
+        .inbox_message(SESSION, "independent", 4)
+        .unwrap()
+        .is_some());
+    store
+        .pair_machine(&[3; 32], &[5; 32], "Machine", 5)
+        .unwrap();
+    assert!(store.authority_denial(&admitted, 5).unwrap().is_some());
+    assert!(store.inbox_message(SESSION, "paired", 5).unwrap().is_none());
 }

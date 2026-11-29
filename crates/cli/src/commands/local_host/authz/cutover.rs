@@ -118,6 +118,10 @@ pub(super) fn current_epoch(
     Ok(check(conn, authority, None, now)?.ok())
 }
 
+/// A paired message must still belong to its original machine pairing at the
+/// terminal. Older wrappers reject this unknown authority at their final check.
+pub(super) const PAIRED_MESSAGE: &str = "agent.paired.message";
+
 fn check(
     conn: &Connection,
     authority: &Authority,
@@ -126,6 +130,32 @@ fn check(
 ) -> Result<std::result::Result<i64, &'static str>> {
     if authority.exp.is_some_and(|exp| now > exp) {
         return Ok(Err("authorization expired before the effect"));
+    }
+    if authority.cap == PAIRED_MESSAGE {
+        use rusqlite::OptionalExtension;
+        let activation = conn
+            .query_row(
+                "SELECT a.epoch FROM pairing_activations a JOIN paired_machines p USING(host_id)
+            WHERE p.agent_kid=?1 AND p.unpaired_at IS NULL AND (?2 IS NULL OR a.epoch=?2)",
+                rusqlite::params![authority.kid, epoch],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        let Some(activation) = activation else {
+            return Ok(Err("machine pairing ended"));
+        };
+        if !super::store::paired_tools_allowed(conn, &authority.session, now)? {
+            return Ok(Err("recipient session cannot use paired tools"));
+        }
+        return Ok(current_grant(
+            conn,
+            &authority.kid,
+            Cap::SessionWrite,
+            Some(&authority.session),
+            false,
+            None,
+        )?
+        .map(|_| activation));
     }
     let Some(cap) = Cap::parse(&authority.cap) else {
         return Ok(Err("unknown capability"));
