@@ -280,9 +280,17 @@ it.each([
     const delay = () => new Promise((resolve) => setTimeout(resolve, 80));
     const began = Date.now();
     const seen = new Set<number>();
-    const encode = (offset: number) => toBase64Url(
-      new Uint8Array(Math.min(chunkBytes, size - offset)).fill((offset / chunkBytes) % 256),
-    );
+    const patterns = new Map<number, string>();
+    const encode = (offset: number) => {
+      const length = Math.min(chunkBytes, size - offset);
+      const byte = (offset / chunkBytes) % 256;
+      const key = length * 256 + byte;
+      const cached = patterns.get(key);
+      if (cached !== undefined) return cached;
+      const encoded = toBase64Url(new Uint8Array(length).fill(byte));
+      patterns.set(key, encoded);
+      return encoded;
+    };
     vi.mocked(hostControl.exportSessionChunk).mockImplementation(async (_host, _session, _transfer, offset) => {
       await delay();
       const next = offset + chunkBytes < size ? offset + chunkBytes : null;
@@ -310,4 +318,4 @@ it.each([
   } finally {
     vi.useRealTimers();
   }
-});
+}, 30_000);

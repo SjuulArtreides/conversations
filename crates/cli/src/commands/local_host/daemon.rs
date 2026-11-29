@@ -990,6 +990,13 @@ impl Host {
             };
             Some(child)
         };
+        let start_diagnostic = || {
+            diagnostic
+                .as_ref()
+                .and_then(|file| std::fs::read_to_string(file.path()).ok())
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| super::migration::StartFailure::new(&reason))
+        };
         let registration = async {
             match child.as_mut() {
                 Some(child) => tokio::select! {
@@ -1000,11 +1007,8 @@ impl Host {
                         if paired.is_some() {
                             return Err(authz::dispatch::EffectUncertain("the terminal wrapper exited before registration was confirmed".into()).into());
                         }
-                        let reason = diagnostic.as_ref()
-                            .and_then(|file| std::fs::read_to_string(file.path()).ok())
-                            .filter(|reason| !reason.is_empty());
-                        Err(match reason {
-                            Some(reason) => super::migration::StartFailure::new(&reason).into(),
+                        Err(match start_diagnostic() {
+                            Some(reason) => reason.into(),
                             None => PrivateFailure("the agent exited before the terminal started; check the destination host log").into(),
                         })
                     }
@@ -1036,16 +1040,34 @@ impl Host {
                 .unwrap()
                 .get(&launch.id)
                 .map(|session| session.exited.clone());
-            let early = async {
+            let wait_for_exit = async move {
                 if let Some(mut exited) = exited {
                     exited.wait_for(|reaped| *reaped).await.is_ok()
                 } else {
                     false
                 }
             };
-            if let Ok(reaped) = tokio::time::timeout(Duration::from_millis(400), early).await {
+            tokio::pin!(wait_for_exit);
+            let observed =
+                tokio::time::timeout(Duration::from_millis(400), &mut wait_for_exit).await;
+            let reason = start_diagnostic();
+            // The child reports its exit before it finishes draining terminal
+            // output. Wait for registration cleanup when startup already failed.
+            let reaped = match observed {
+                Ok(reaped) => Some(reaped),
+                Err(_) if reason.is_some() => Some(
+                    tokio::time::timeout(Duration::from_secs(2), &mut wait_for_exit)
+                        .await
+                        .unwrap_or(false),
+                ),
+                Err(_) => None,
+            };
+            if let Some(reaped) = reaped {
                 let error = if reaped {
-                    PrivateFailure("the agent exited during migration startup").into()
+                    match reason {
+                        Some(reason) => reason.into(),
+                        None => PrivateFailure("the agent exited during migration startup").into(),
+                    }
                 } else {
                     uncertain("the migration terminal disconnected before startup was confirmed")
                 };

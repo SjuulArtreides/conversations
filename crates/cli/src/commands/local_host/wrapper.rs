@@ -907,6 +907,11 @@ async fn run_with(
             }
         }
     };
+    if headless {
+        super::migration::report_start_diagnostic(&super::migration::StartFailure::new(&format!(
+            "the agent exited during migration startup (exit status {code})"
+        )));
+    }
     running.store(false, Ordering::Relaxed);
     content_shutdown.trigger();
     // Give shells and agents a short chance to save history and flush state.

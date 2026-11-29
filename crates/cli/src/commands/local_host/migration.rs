@@ -56,12 +56,23 @@ impl StartFailure {
 }
 
 pub(super) fn report_start_failure(error: &anyhow::Error) {
-    if let (Some(path), Some(reason)) = (
-        std::env::var_os(START_DIAGNOSTIC),
-        error.downcast_ref::<StartFailure>(),
-    ) {
+    if let Some(reason) = error.downcast_ref::<StartFailure>() {
+        report_start_diagnostic(reason);
+    }
+}
+
+pub(super) fn report_start_diagnostic(reason: &StartFailure) {
+    if let Some(path) = std::env::var_os(START_DIAGNOSTIC) {
         // The launch created this owner-only scratch file before spawning us.
-        let _ = std::fs::write(path, reason.to_string());
+        // Once the launcher accepts startup it drops the file. A much later
+        // exit must not create another diagnostic or leave data behind.
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+        {
+            let _ = file.write_all(reason.0.as_bytes());
+        }
     }
 }
 
@@ -599,7 +610,13 @@ fn destination_folder(value: &str, home: Option<&Path>) -> Result<PathBuf> {
     Ok(expanded)
 }
 
-fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8]) -> Result<()> {
+fn install(
+    dir: &Path,
+    roots: &NativeRoots,
+    input: &MigrationImport,
+    bytes: &[u8],
+    before_install: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let m = &input.manifest;
     let cwd = destination_folder(&input.cwd, dirs::home_dir().as_deref())?.canonicalize()?;
     let mut parsed = validate_native(m.agent, &m.native_id, bytes)?;
@@ -656,6 +673,7 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
             vec!["import", path, "--directory", directory]
         };
         // Import is an effect: never retry it under another command spelling after failure.
+        before_install()?;
         opencode(dir, &args, Some(&cwd))?;
         // Do not launch an unrelated session if an importer assigned a different native identity.
         let found = crate::opencode_store::discover(&db)?
@@ -666,6 +684,7 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
             ))?;
         parsed = crate::opencode_store::parse_session(&found)?;
     } else {
+        before_install()?;
         install_jsonl(roots, m, &bytes, &cwd)?;
     }
     // A native resume honors the chosen project folder. ADK attaches to its own checkout.
@@ -739,7 +758,12 @@ fn import_at(
             && bytes.len() as u64 <= input.manifest.size - input.offset,
         PrivateFailure("invalid migration chunk")
     );
-    destination_folder(&input.cwd, dirs::home_dir().as_deref())?;
+    if let Err(error) = destination_folder(&input.cwd, dirs::home_dir().as_deref()) {
+        if input.offset == 0 {
+            log_import_failure(input, &error);
+        }
+        return Err(error);
+    }
     let metadata = serde_json::to_string(&(&input.destination, &input.cwd, &input.manifest))?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -835,20 +859,13 @@ fn import_at(
             data.extend(chunk?);
         }
     }
-    ensure!(
-        digest(&data) == input.manifest.sha256,
-        PrivateFailure("migration checksum mismatch")
-    );
-    before_install()?;
-    if let Err(error) = install(dir, roots, input, &data) {
-        let reason = error.downcast_ref::<PrivateFailure>().map_or(
-            "the destination could not install the native copy",
-            |detail| detail.0,
-        );
-        eprintln!(
-            "Migration transfer={} destination={} outcome=import_failed reason={reason:?}",
-            input.transfer, input.destination,
-        );
+    if digest(&data) != input.manifest.sha256 {
+        let error = anyhow::Error::new(PrivateFailure("migration checksum mismatch"));
+        log_import_failure(input, &error);
+        return Err(error);
+    }
+    if let Err(error) = install(dir, roots, input, &data, before_install) {
+        log_import_failure(input, &error);
         return Err(error);
     }
     tx.execute(
@@ -861,6 +878,17 @@ fn import_at(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+fn log_import_failure(input: &MigrationImport, error: &anyhow::Error) {
+    let reason = error.downcast_ref::<PrivateFailure>().map_or(
+        "the destination could not install the native copy",
+        |detail| detail.0,
+    );
+    eprintln!(
+        "Migration transfer={} destination={} outcome=import_failed reason={reason:?}",
+        input.transfer, input.destination,
+    );
 }
 
 #[cfg(test)]
@@ -1095,7 +1123,7 @@ mod tests {
         input.transfer = uuid::Uuid::new_v4().to_string();
         input.offset = 0;
         input.manifest.size = 10;
-        assert!(
+        assert_eq!(
             import_at(
                 target.path(),
                 &roots(target.path()),
@@ -1103,8 +1131,9 @@ mod tests {
                 &input,
                 || Ok(())
             )
-            .is_err(),
-            "checksum mismatch cannot commit"
+            .unwrap_err()
+            .to_string(),
+            "migration checksum mismatch",
         );
         assert!(Store::open(target.path())
             .unwrap()
