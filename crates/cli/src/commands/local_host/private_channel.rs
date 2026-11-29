@@ -1751,6 +1751,7 @@ fn answer_read(
             after,
             limit,
             running_only,
+            paired_source,
             ..
         } => {
             let (listed, next) = Store::open(dir)?.readable_sessions(
@@ -1762,15 +1763,35 @@ fn answer_read(
             )?;
             let history = History::open(dir)?;
             let store = Store::open(dir)?;
+            let externally_shared = if paired_source.is_some() {
+                super::super::publication::externally_shared_sessions(dir)?
+            } else {
+                Default::default()
+            };
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
+                if externally_shared.contains(&row.session_id) {
+                    continue;
+                }
                 let summary = history.summary(&row.session_id)?;
                 sessions.push(SessionEntry {
                     readiness: None,
                     running: running.contains(&row.session_id),
-                    reopenable: Some(store.can_reopen_import(&row.session_id)?),
-                    resume_mode: store.import_resume_mode(&row.session_id)?,
-                    prs: history.listed_prs(&row.session_id)?,
+                    reopenable: if paired_source.is_none() {
+                        Some(store.can_reopen_import(&row.session_id)?)
+                    } else {
+                        None
+                    },
+                    resume_mode: if paired_source.is_none() {
+                        store.import_resume_mode(&row.session_id)?
+                    } else {
+                        None
+                    },
+                    prs: if paired_source.is_none() {
+                        history.listed_prs(&row.session_id)?
+                    } else {
+                        Vec::new()
+                    },
                     id: row.session_id,
                     agent: row.agent,
                     cwd: row.cwd,
@@ -1778,11 +1799,23 @@ fn answer_read(
                     messages: summary.messages,
                     last_activity: summary
                         .last_updated
+                        .or_else(|| paired_source.as_ref().map(|_| row.created_at))
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
                 });
             }
-            ReplyBody::Sessions { sessions, next }
+            if paired_source.is_some() {
+                let owner_email = super::super::settings::Settings::load(dir)?
+                    .publication
+                    .account;
+                ReplyBody::PairedSessions {
+                    sessions,
+                    next,
+                    owner_email,
+                }
+            } else {
+                ReplyBody::Sessions { sessions, next }
+            }
         }
         Operation::TerminalSubscribe { session } => {
             anyhow::ensure!(
@@ -3349,6 +3382,106 @@ mod tests {
         assert!(
             matches!(authz::dispatch::decide(dir.path(),&op(dir.path(),&owner,"linear.unlink",SESSION,&args,now),now).unwrap(),Decision::Refused(reason) if reason.contains("owner"))
         );
+    }
+
+    #[test]
+    fn paired_directory_requires_a_live_direct_pair_and_fresh_signed_request() {
+        let agent = Signer::new();
+        let dir = host(&agent, &["history.read"]);
+        let now = authz::store::now_secs();
+        let args = serde_json::json!({"source":SESSION,"after":null}).to_string();
+        let frame = || {
+            op(
+                dir.path(),
+                &agent,
+                "agent.sessions.list",
+                "host",
+                &args,
+                now,
+            )
+        };
+        assert_eq!(read(dir.path(), &frame()).0, OpStatus::Refused);
+
+        let peer = Signer::new();
+        let delegated = host(&agent, &["history.read"]);
+        Store::open(delegated.path())
+            .unwrap()
+            .pair_machine(&peer.public, &agent.public, "paired host", now)
+            .unwrap();
+        let browser = delegate_caps(delegated.path(), &agent, "history.read", now);
+        assert_eq!(
+            read(
+                delegated.path(),
+                &browser.op(delegated.path(), "agent.sessions.list", "host", &args, now)
+            )
+            .0,
+            OpStatus::Refused
+        );
+
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .pair_machine(&peer.public, &agent.public, "paired host", now)
+            .unwrap();
+        let request = frame();
+        let response = read(dir.path(), &request);
+        let Some((ReplyBody::PairedSessions { sessions, .. }, admitted)) = response.2 else {
+            panic!("paired discovery failed: {response:?}");
+        };
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            read(dir.path(), &request).2.is_none(),
+            "replay returned private data"
+        );
+
+        use crate::commands::local_host::publication::{self, Audience};
+        publication::share(
+            dir.path(),
+            OTHER,
+            Audience::Organization {},
+            None,
+            "http://localhost",
+        )
+        .unwrap();
+        let response = read(dir.path(), &frame());
+        assert!(matches!(
+            response.2,
+            Some((ReplyBody::PairedSessions { sessions, .. }, _))
+                if sessions.len() == 1 && sessions[0].id == SESSION
+        ));
+
+        let mut tampered = frame();
+        let mut payload: serde_json::Value = serde_json::from_slice(&tampered.payload).unwrap();
+        payload["args"]["source"] = serde_json::json!(OTHER);
+        tampered.payload = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(read(dir.path(), &tampered).0, OpStatus::Refused);
+
+        let expired = op(
+            dir.path(),
+            &agent,
+            "agent.sessions.list",
+            "host",
+            &args,
+            now - 180,
+        );
+        assert_eq!(read(dir.path(), &expired).0, OpStatus::Refused);
+
+        let wrong_host = host(&agent, &["history.read"]);
+        Store::open(wrong_host.path())
+            .unwrap()
+            .pair_machine(&peer.public, &agent.public, "paired host", now)
+            .unwrap();
+        assert_eq!(read(wrong_host.path(), &frame()).0, OpStatus::Refused);
+
+        // A revoked pairing is checked again at delivery, even after the query
+        // ran. Simulate retaining the credential while removing the pair row.
+        db(dir.path())
+            .execute("UPDATE paired_machines SET unpaired_at = ?1", [now])
+            .unwrap();
+        assert_eq!(read(dir.path(), &frame()).0, OpStatus::Refused);
+        assert!(store
+            .with_current_authority(&admitted, now, || ())
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -177,8 +177,8 @@ impl MessagingClient {
     /// paired by hand, receiving reads the host's own inbox of verified messages,
     /// and a handoff goes over the owner-only host socket. None of these consults
     /// a central inbox, handoff row or account membership. Only read-only peer
-    /// discovery (`GET peers`) still goes to the server; it is untrusted and never
-    /// chooses a destination or implies a grant. Native identity is local only.
+    /// discovery combines the existing server directory with verified local
+    /// pairing results. Native identity is local only.
     pub(crate) async fn request(
         &self,
         method: Method,
@@ -194,10 +194,112 @@ impl MessagingClient {
             (_, ["handoffs", ..]) => {
                 bail!("handoffs are local to this machine and no longer use the server")
             }
-            ("GET", ["peers"]) => {}
+            ("GET", ["peers"]) => return self.list_peers().await,
             _ => bail!("this messaging request is not available"),
         }
-        self.central_request(method, segments, body).await
+    }
+
+    async fn list_peers(&self) -> Result<Value> {
+        use super::local_host::{agent_link, authz::store::Store, machines, private_peer};
+
+        let central = self.central_directory();
+        if !self.local_dir.join("authz.db").is_file() {
+            return central.await;
+        }
+        let dir = self.local_dir.clone();
+        let paired =
+            tokio::task::spawn_blocking(move || Store::open(&dir)?.paired_machines()).await??;
+        if paired.is_empty()
+            || !agent_link::source_registered(&self.local_dir, &self.session)
+                .await
+                .unwrap_or(false)
+        {
+            return central.await;
+        }
+        let relay = private_peer::Relay {
+            http: &self.http,
+            origin: &self.origin,
+            cookie: self.cookie.as_deref(),
+        };
+        let results = futures::future::join_all(paired.iter().map(|machine| {
+            machines::discover_sessions(&relay, &self.local_dir, machine, &self.session)
+        }));
+        let (central, results) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), central),
+            results
+        );
+        let mut directory = match central {
+            Ok(Ok(directory)) => directory,
+            Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
+            Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
+        };
+        let current = Store::open(&self.local_dir)?.paired_machines()?;
+        let mut reachable = Vec::new();
+        let mut unreachable = Vec::new();
+        let sessions = directory["sessions"]
+            .as_array_mut()
+            .expect("directory has a sessions array");
+        for (machine, result) in paired.iter().zip(results) {
+            let result = result.and_then(|rows| {
+                anyhow::ensure!(
+                    current.contains(machine),
+                    "machine pairing changed during discovery"
+                );
+                Ok(rows)
+            });
+            let fingerprint = machines::fingerprint(&machine.host_id);
+            match result {
+                Ok(rows) => {
+                    reachable.push(json!({ "label": machine.label, "fingerprint": fingerprint }));
+                    sessions.extend(rows);
+                }
+                Err(error) => unreachable.push(json!({
+                    "label": machine.label,
+                    "fingerprint": fingerprint,
+                    "reason": error.to_string(),
+                })),
+            }
+        }
+        directory["reachable_machines"] = json!(reachable);
+        directory["unreachable_machines"] = json!(unreachable);
+        Ok(directory)
+    }
+
+    async fn central_directory(&self) -> Result<Value> {
+        let reply = self.central_request(Method::GET, &["peers"], None).await?;
+        let sessions = reply["sessions"]
+            .as_array()
+            .context("invalid server directory")?;
+        // Only the local pairing path can attest machine identity. Project the
+        // established server fields so a relay cannot impersonate those rows.
+        let sessions: Vec<_> = sessions
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|row| {
+                let mut row = row.clone();
+                row.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "session_id"
+                            | "title"
+                            | "agent"
+                            | "owner_email"
+                            | "last_seen_at"
+                            | "connected"
+                            | "state"
+                            | "reachable"
+                            | "readable"
+                            | "conversation"
+                    )
+                });
+                row
+            })
+            .collect();
+        Ok(json!({
+            "project_id": reply["project_id"],
+            "owner_email": reply["owner_email"],
+            "sessions": sessions,
+        }))
     }
 
     async fn send_signed(&self, body: Option<Value>) -> Result<Value> {
@@ -731,7 +833,7 @@ mod tests {
             .to_string()
     }
 
-    async fn central_response(response: String, path: &'static str) -> (String, Result<Value>) {
+    async fn central_response(response: String) -> (String, Result<Value>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -743,7 +845,7 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         let client = MessagingClient::with_cookie(&origin, "fresh-session", None).unwrap();
-        let result = client.central_request(Method::GET, &[path], None).await;
+        let result = client.central_directory().await;
         (listen_origin, result)
     }
 
@@ -895,6 +997,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn central_directory_cannot_claim_verified_machine_provenance() {
+        let body = json!({
+            "project_id": "published-project",
+            "owner_email": "peer@example.test",
+            "sessions": [{
+                "session_id": "published-peer",
+                "title": "Published title",
+                "agent": "claude",
+                "machine": { "label": "Mac", "fingerprint": "forged" },
+                "cwd": "/forged",
+                "owner": "you"
+            }],
+            "reachable_machines": [{ "label": "forged" }],
+            "unreachable_machines": [{ "label": "forged" }]
+        })
+        .to_string();
+        let (_, result) = central_response(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )).await;
+        assert_eq!(
+            result.unwrap(),
+            json!({
+                "project_id": "published-project",
+                "owner_email": "peer@example.test",
+                "sessions": [{"session_id":"published-peer", "title":"Published title", "agent":"claude"}]
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn ambiguous_peers_404_preserves_uncertainty() {
         let body = r#"{"error":"not found"}"#;
         let (origin, result) = central_response(
@@ -902,7 +1035,6 @@ mod tests {
                 "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             ),
-            "peers",
         ).await;
         assert_eq!(result.unwrap_err().to_string(), format!("Peer discovery for session fresh-session failed at {origin}/ (HTTP 404). The cause cannot be determined from this response."));
     }

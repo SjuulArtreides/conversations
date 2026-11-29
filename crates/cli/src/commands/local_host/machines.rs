@@ -404,6 +404,81 @@ pub async fn send(
     super::private_peer::exchange(&relay, dir, &prepared, &transport).await
 }
 
+/// Page through the directory using only the local pairing for identity.
+pub(crate) async fn discover_sessions(
+    relay: &super::private_peer::Relay<'_>,
+    dir: &Path,
+    machine: &PairedMachine,
+    source: &str,
+) -> Result<Vec<serde_json::Value>> {
+    use conversations_core::private_channel::ReplyBody;
+    use serde_json::json;
+
+    let transport = super::settings::Settings::load(dir)?.transport;
+    let mut after: Option<String> = None;
+    let mut rows = Vec::new();
+    let fingerprint = fingerprint(&machine.host_id);
+    loop {
+        ensure!(
+            Store::open(dir)?.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
+            "machine pairing changed during discovery"
+        );
+        let prepared = super::agent_link::prepare_op(
+            dir,
+            &machine.host_key,
+            HOST_SCOPE,
+            "agent.sessions.list",
+            json!({ "source": source, "after": after }),
+            30,
+        )?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::private_peer::exchange_statement(relay, dir, &prepared, &transport),
+        )
+        .await
+        .context("paired machine did not answer within 10 seconds")??;
+        ensure!(
+            Store::open(dir)?.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
+            "machine pairing changed during discovery"
+        );
+        ensure!(
+            reply.status == "executed",
+            "paired machine refused discovery"
+        );
+        let Some(ReplyBody::PairedSessions {
+            sessions,
+            next,
+            owner_email,
+        }) = reply.body
+        else {
+            bail!("paired machine did not return a session directory");
+        };
+        rows.extend(sessions.into_iter().map(|session| {
+            json!({
+                "session_id": session.id,
+                "title": session.title,
+                "agent": session.agent,
+                "owner": "you",
+                "owner_email": owner_email,
+                "last_seen_at": session.last_activity,
+                "connected": session.running,
+                "cwd": session.cwd,
+                "machine": { "label": machine.label, "fingerprint": fingerprint },
+            })
+        }));
+        match next {
+            Some(cursor) => {
+                ensure!(
+                    after.as_ref() != Some(&cursor),
+                    "paired machine repeated a directory cursor"
+                );
+                after = Some(cursor);
+            }
+            None => return Ok(rows),
+        }
+    }
+}
+
 /// What unpairing did here and on the other machine.
 #[derive(Debug)]
 pub struct Unpaired {

@@ -165,18 +165,24 @@ the call is safe, but do not treat it as a successful task result.
 
 ## Approve two sessions for messaging
 
-Both the calling session and any peer returned by `sessions_list` must have
-records on the configured server. The directory includes eligible sessions
-you own across computers and peers authorized by communication shares.
-A newly started private session has no server record. The tool cannot list
-peers for it or search paired machines. Discovery grants no transcript or
-terminal access. The server cannot observe private host attachment.
+A managed session can use `sessions_list` to search all of the owner's
+[paired machines](pair-your-machines.md), including from a private session.
+Paired results include session IDs, titles, working directories, agent kinds,
+last activity and whether the terminal is connected. Each row names its host
+by the locally paired machine label and fingerprint. A reachable host
+appears in `reachable_machines` even when its directory is empty. A host
+that cannot answer appears in `unreachable_machines`. Other machines can still return
+results. Both hosts and the calling MCP process need a version that supports
+paired discovery.
 
-**Between your own machines**, see [Pair your own machines](pair-your-machines.md).
-Pairing authorizes delivery, but the sender still needs a route to the
-recipient. An explicit session pin supplies that route. For an unpinned
-recipient the sender looks up its publication host on the server.
-The steps below are for sessions on someone else's machine.
+If the calling session has a server record, the same response also includes
+the server's directory of eligible owned and communication-shared sessions.
+Sessions the target host has published to other people remain in the
+existing server directory, subject to its sharing rules. Only the paired
+results have a verified machine identity. A server error can appear in `central_error` alongside results from paired machines.
+
+Delivery to an unpinned private recipient still requires a private message
+route. The setup below is for sessions on someone else's machine.
 
 For a message from **A to B**:
 

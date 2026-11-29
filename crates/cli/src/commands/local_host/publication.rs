@@ -340,6 +340,33 @@ fn restart(
     Ok(())
 }
 
+/// Local publications whose audience may include another person. An audience
+/// being removed remains excluded until its deletion is confirmed.
+pub(super) fn externally_shared_sessions(dir: &Path) -> Result<std::collections::HashSet<String>> {
+    let conn = open(dir)?;
+    let mut query = conn.prepare(
+        "SELECT session_id, phase, audience, owner FROM publications WHERE phase != 'private'",
+    )?;
+    let mut rows = query.query([])?;
+    let mut shared = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let phase: String = row.get(1)?;
+        let audience: Option<String> = row.get(2)?;
+        let owner: Option<String> = row.get(3)?;
+        let owner_only = phase != "removing"
+            && matches!(
+                audience.as_deref().and_then(|raw| serde_json::from_str::<Audience>(raw).ok()),
+                Some(Audience::Restricted { emails, .. }) if emails.iter().all(|email| {
+                    owner.as_ref().is_some_and(|owner| owner.eq_ignore_ascii_case(email))
+                })
+            );
+        if !owner_only {
+            shared.insert(row.get(0)?);
+        }
+    }
+    Ok(shared)
+}
+
 pub fn status(dir: &Path, session: &str) -> Result<Status> {
     ensure!(valid_session_id(session), "not a session id: {session}");
     let conn = open(dir)?;

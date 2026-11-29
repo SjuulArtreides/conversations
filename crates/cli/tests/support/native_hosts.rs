@@ -392,10 +392,11 @@ impl NativeHost {
         std::fs::read_to_string(self.root.join("host.log")).unwrap_or_default()
     }
 
-    /// `<group> --runtime-dir <runtime> <rest>` for `args = [group, rest..]`.
-    fn cli(&self, args: &[&str]) -> String {
+    /// Run a CLI subcommand against this fixture's server and runtime.
+    pub fn cli(&self, args: &[&str]) -> String {
         let output = self
             .command()
+            .args(["--server", &self.central])
             .args(&args[..1])
             .arg("--runtime-dir")
             .arg(&self.runtime)
