@@ -1,4 +1,4 @@
-import { hostControl } from "./hostControl";
+import { HostControlError, hostControl } from "./hostControl";
 import { fromBase64Url } from "./hostAuth";
 import type { MigrationManifest } from "./privateChannel";
 
@@ -82,10 +82,17 @@ export async function migrateSession(input: {
         b64: chunk.b64,
       });
     } catch (error) {
+      if (error instanceof HostControlError && (error.code === "refused" || error.code === "failed"))
+        throw error;
       if (chunk.next === null)
         throw new MigrationCopyUncertainError(
           destination,
           error instanceof Error ? error.message : undefined,
+        );
+      if (error instanceof HostControlError && (error.code === "transport" || error.code === "offline"))
+        throw new Error(
+          "The destination stopped responding while copying. Wait for it to come online and try again.",
+          { cause: error },
         );
       throw error;
     }

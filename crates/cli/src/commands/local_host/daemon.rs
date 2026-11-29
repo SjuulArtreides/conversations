@@ -897,7 +897,7 @@ impl Host {
             }
         }
         let _pending = Pending(self, launch.id.clone());
-        if let Some(cmux) = &self.cmux {
+        let mut child = if let Some(cmux) = &self.cmux {
             if paired.is_none()
                 && !authz::store::Store::open(&self.dir)?
                     .is_open_for_restore(&launch.id, &self.server)?
@@ -933,6 +933,7 @@ impl Host {
                     },
                 );
             }
+            None
         } else {
             if launch.agent == conversations_core::AgentKind::Claude && launch.command == ["claude"]
             {
@@ -970,17 +971,31 @@ impl Host {
             }
             // A failed spawn created no process: a definite non-start.
             let mut spawn = || process.spawn().context("starting headless wrapper");
-            let mut child = match paired {
+            let child = match paired {
                 Some((op, _)) => {
                     authz::dispatch::begin(&self.dir, op)?;
                     authz::dispatch::with_paired_effect(&self.dir, op, spawn)??
                 }
                 None => spawn()?,
             };
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+            Some(child)
+        };
+        let registration = async {
+            match child.as_mut() {
+                Some(child) => tokio::select! {
+                    biased;
+                    registered = registration => Ok(registered),
+                    exit = child.wait() => {
+                        eprintln!("Terminal wrapper exited before registering: {:?}", exit?);
+                        if paired.is_some() {
+                            return Err(authz::dispatch::EffectUncertain("the terminal wrapper exited before registration was confirmed".into()).into());
+                        }
+                        Err(PrivateFailure("the agent exited before the terminal started; check the destination host log").into())
+                    }
+                },
+                None => Ok(registration.await),
+            }
+        };
         // A successful cmux RPC is not evidence that the wrapper started, and a
         // missing registration is not evidence that it did not: the process may
         // simply be slow. From here on a failure is an UNKNOWN outcome.
@@ -996,9 +1011,16 @@ impl Host {
         } else {
             self.tuning.registration_deadline
         };
-        match tokio::time::timeout(registration_deadline, registration).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(uncertain("the registration was withdrawn")),
+        let result = tokio::time::timeout(registration_deadline, registration).await;
+        if let Some(mut child) = child {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        match result {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(_))) => Err(uncertain("the registration was withdrawn")),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(uncertain(&format!(
                 "terminal did not register within {} seconds",
                 registration_deadline.as_secs_f32()

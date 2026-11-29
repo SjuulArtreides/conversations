@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # storage
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["blob", "bundled"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     # TLS for Postgres: RDS requires `sslmode=require`. Use ring and the OS

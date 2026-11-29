@@ -63,6 +63,7 @@ export function MigrateSessionDialog({
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [canRetryStart, setCanRetryStart] = useState(false);
   const navigate = useNavigate();
   const queries = useQueryClient();
   const href = (id: string) =>
@@ -72,20 +73,26 @@ export function MigrateSessionDialog({
     if (busy || waitingForFolder || !destinations.some((host) => host.id === target)) return;
     setBusy(true);
     setError(null);
-    setProgress("Connecting to hosts…");
+    const startLabel = "Starting the agent on the destination…";
+    setProgress(copiedId ? startLabel : "Copying session…");
     try {
-      const id = await migrateSession({
-        sourceHost: hostId,
-        sourceSession: session.id,
-        destinationHost: target,
-        cwd,
-        onProgress: (copied, total) =>
-          setProgress(
-            copied === total
-              ? "Resuming on destination…"
-              : `Copying… ${Math.floor((copied / total) * 100)}%`,
-          ),
-      });
+      let id = copiedId;
+      if (id) {
+        await hostControl.reopenSession(id, target);
+      } else {
+        const copyStarted = performance.now();
+        id = await migrateSession({
+          sourceHost: hostId,
+          sourceSession: session.id,
+          destinationHost: target,
+          cwd,
+          onProgress: (copied, total) => {
+            if (copied === total) setProgress(startLabel);
+            else if (performance.now() - copyStarted >= 500)
+              setProgress(`Copying session… ${Math.floor((copied / total) * 100)}%`);
+          },
+        });
+      }
       await queries.invalidateQueries({ queryKey: ["private", target] });
       onOpenChange(false);
       navigate(href(id));
@@ -95,6 +102,7 @@ export function MigrateSessionDialog({
         cause instanceof MigrationCopyUncertainError
       ) {
         setCopiedId(cause.destination);
+        setCanRetryStart(cause instanceof MigrationResumeError);
         await queries.invalidateQueries({ queryKey: ["private", target] });
       }
       setError(clampUtf8(cause instanceof Error ? cause.message : "Migration failed.", 640));
@@ -211,9 +219,12 @@ export function MigrateSessionDialog({
             </Button>
             <Button
               type="submit"
-              disabled={busy || !target || waitingForFolder || !cwd.trim() || !!copiedId}
+              disabled={
+                busy || !target || waitingForFolder || !cwd.trim() ||
+                (!!copiedId && !canRetryStart)
+              }
             >
-              {busy ? "Migrating…" : "Copy and resume"}
+              {busy ? "Migrating…" : canRetryStart ? "Retry start" : "Copy and resume"}
             </Button>
           </div>
         </form>

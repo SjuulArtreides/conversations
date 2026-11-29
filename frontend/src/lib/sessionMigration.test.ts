@@ -1,13 +1,14 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { toBase64Url } from "./hostAuth";
-import { hostControl } from "./hostControl";
+import { HostControlError, hostControl } from "./hostControl";
 import {
   migrateSession,
   MigrationResumeError,
   MigrationCopyUncertainError,
 } from "./sessionMigration";
 
-vi.mock("./hostControl", () => ({
+vi.mock("./hostControl", async (original) => ({
+  ...(await original<typeof import("./hostControl")>()),
   hostControl: {
     exportSessionChunk: vi.fn(),
     importSessionChunk: vi.fn(),
@@ -238,3 +239,27 @@ it.each([false, true])(
     }
   },
 );
+
+it("reports a definite final folder failure without claiming a copy exists", async () => {
+  chunks();
+  const failure = new HostControlError("The destination folder does not exist.", "failed");
+  vi.mocked(hostControl.importSessionChunk)
+    .mockReset()
+    .mockResolvedValueOnce(false)
+    .mockRejectedValueOnce(failure);
+  await expect(migrateSession(args)).rejects.toBe(failure);
+  expect(hostControl.reopenSession).not.toHaveBeenCalled();
+});
+
+it("reports an offline destination during a partial copy and allows a fresh attempt", async () => {
+  chunks();
+  vi.mocked(hostControl.importSessionChunk)
+    .mockReset()
+    .mockRejectedValueOnce(new HostControlError("Host unavailable.", "transport"));
+  await expect(migrateSession(args)).rejects.toThrow("destination stopped responding");
+  expect(hostControl.reopenSession).not.toHaveBeenCalled();
+  vi.mocked(hostControl.exportSessionChunk).mockReset();
+  chunks();
+  const id = await migrateSession(args);
+  expect(hostControl.reopenSession).toHaveBeenCalledWith(id, "workstation");
+});

@@ -52,6 +52,7 @@ const RELAY_TIMEOUT_MS = 30_000;
 const GATHER_TIMEOUT_MS = 5_000;
 export const CONNECT_TIMEOUT_MS = 15_000;
 const REPLY_TIMEOUT_MS = 30_000;
+const MIGRATION_CHUNK_REPLY_TIMEOUT_MS = 8_000;
 /** Raw bytes per transfer chunk (`MAX_CHUNK_BYTES` on the host). */
 export const MAX_CHUNK_BYTES = 16 * 1024;
 /** Unsent bytes this page lets the channel hold before it waits. */
@@ -801,7 +802,10 @@ export function channel(
     })();
   });
 
-  const sendSigned = async (frame: SignedFrame): Promise<ChannelResult> => {
+  const sendSigned = async (
+    frame: SignedFrame,
+    replyTimeoutMs = REPLY_TIMEOUT_MS,
+  ): Promise<ChannelResult> => {
     if (dc.readyState !== "open") {
       throw new PrivateChannelError(
         "The private connection is closed.",
@@ -842,7 +846,7 @@ export function channel(
               "unavailable",
             ),
           );
-        }, REPLY_TIMEOUT_MS);
+        }, replyTimeoutMs);
         pending.set(id, {
           request,
           resolve: (result) => {
@@ -1178,6 +1182,13 @@ export function channel(
           lifetime: timing?.lifetime,
         }),
       ),
+      op === "migration.import" &&
+        typeof args?.offset === "number" &&
+        typeof args.b64 === "string" &&
+        args.offset + Math.floor((args.b64.length * 3) / 4) <
+          ((args.manifest as MigrationManifest | undefined)?.size ?? 0)
+        ? MIGRATION_CHUNK_REPLY_TIMEOUT_MS
+        : REPLY_TIMEOUT_MS,
     );
 
   return {

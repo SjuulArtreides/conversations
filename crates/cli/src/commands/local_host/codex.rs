@@ -209,6 +209,25 @@ pub(super) fn prepare(
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    if let Some(index) = options.resume_index {
+        let native = args
+            .get(index + 1)
+            .context("Codex resume needs a native thread ID")?;
+        let mut ws = initialize(&endpoint)?;
+        let result = rpc(
+            &mut ws,
+            2,
+            "thread/resume",
+            json!({"threadId":native,"excludeTurns":true,"cwd":launch.cwd}),
+        )?;
+        ensure!(
+            result["thread"]["id"].as_str() == Some(native),
+            "Codex did not resume the requested native thread"
+        );
+        // Keep the thread subscribed across the handoff to the TUI.
+        guard.socket = Some(ws.get_ref().try_clone()?);
+        guard.reader = Some(keep_subscribed(ws));
+    }
     args.splice(
         0..0,
         ["--remote".into(), format!("unix://{}", endpoint.display())],
@@ -495,15 +514,8 @@ pub(super) fn private_endpoint(session: &str) -> Result<PathBuf> {
         .join(format!("{session}.sock")))
 }
 
-fn connect(
-    socket: &Path,
-    native: &str,
-    session: &str,
-    autoload: bool,
-    origin: &str,
-    cwd: &Path,
-) -> Result<Binding> {
-    let stream = UnixStream::connect(socket).context("connecting to Codex's shared daemon")?;
+fn initialize(socket: &Path) -> Result<WebSocket<UnixStream>> {
+    let stream = UnixStream::connect(socket).context("connecting to the Codex app-server")?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let (mut ws, _) = tungstenite::client("ws://localhost/", stream)?;
@@ -514,6 +526,18 @@ fn connect(
         json!({"clientInfo":{"name":"conversations-host","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
     )?;
     ws.send(Message::Text(json!({"method":"initialized"}).to_string()))?;
+    Ok(ws)
+}
+
+fn connect(
+    socket: &Path,
+    native: &str,
+    session: &str,
+    autoload: bool,
+    origin: &str,
+    cwd: &Path,
+) -> Result<Binding> {
+    let mut ws = initialize(socket)?;
     let thread = rpc(
         &mut ws,
         2,
@@ -573,7 +597,17 @@ fn connect(
     // Keep the prepared thread subscribed until the wrapped TUI exits. Closing
     // immediately lets the daemon unload it before the TUI can reconnect.
     let socket = ws.get_ref().try_clone()?;
-    let reader = std::thread::spawn(move || loop {
+    Ok(Binding {
+        socket: Some(socket),
+        child: None,
+        _endpoint_lock: None,
+        endpoint: None,
+        reader: Some(keep_subscribed(ws)),
+    })
+}
+
+fn keep_subscribed(mut ws: WebSocket<UnixStream>) -> JoinHandle<()> {
+    std::thread::spawn(move || loop {
         let message = match ws.read() {
             Ok(message) => message,
             Err(tungstenite::Error::Io(error))
@@ -593,13 +627,6 @@ fn connect(
                 }
             }
         }
-    });
-    Ok(Binding {
-        socket: Some(socket),
-        child: None,
-        _endpoint_lock: None,
-        endpoint: None,
-        reader: Some(reader),
     })
 }
 

@@ -328,12 +328,17 @@ fn export_at(
         offset < manifest.size,
         PrivateFailure("invalid snapshot offset")
     );
-    let bytes: Vec<u8> = tx.query_row(
-        "SELECT substr(data,?3,?4) FROM exports WHERE kid=?1 AND id=?2",
-        params![kid, transfer, offset + 1, MIGRATION_CHUNK_BYTES],
+    let rowid: i64 = tx.query_row(
+        "SELECT rowid FROM exports WHERE kid=?1 AND id=?2",
+        params![kid, transfer],
         |r| r.get(0),
     )?;
-    let end = offset + bytes.len() as u64;
+    // SQLite substr() materializes the entire BLOB for each chunk. Read only
+    // the requested range from the transfer's already authorized snapshot.
+    let end = manifest.size.min(offset + MIGRATION_CHUNK_BYTES as u64);
+    let mut bytes = vec![0; (end - offset) as usize];
+    tx.blob_open(rusqlite::DatabaseName::Main, "exports", "data", rowid, true)?
+        .read_at_exact(&mut bytes, offset as usize)?;
     if end == manifest.size {
         tx.execute(
             "UPDATE exports SET complete=1 WHERE kid=?1 AND id=?2",
