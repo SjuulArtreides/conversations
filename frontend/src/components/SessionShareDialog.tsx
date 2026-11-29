@@ -336,16 +336,14 @@ export function SessionShareDialog({
         !c.revoked &&
         c.label.trim().toLowerCase() === email,
     );
-    if (
-      keys.some((c) =>
+    const typingKeys = keys.filter((c) =>
         c.grants.some(
           (g) =>
             g.cap === "session.write" &&
             (g.session === sessionId || g.session === "*"),
         ),
-      )
-    )
-      return { kind: "can-type" as const };
+    );
+    if (typingKeys.length) return { kind: "can-type" as const, keys: typingKeys };
     // A label is a name, not an identity: grant from here only when it names
     // exactly one key, and show which.
     if (keys.length === 1)
@@ -454,7 +452,11 @@ export function SessionShareDialog({
                   </span>
                   {typing.kind === "can-type" ? (
                     <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300">
-                      Can type
+                      {typing.keys.map((key) => (
+                        <span key={key.kid} className="block break-all">
+                          This key only · {key.kid}
+                        </span>
+                      ))}
                     </span>
                   ) : typing.kind === "offered" ? (
                     <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-700 dark:text-amber-300">
@@ -732,7 +734,7 @@ export function SessionShareDialog({
 
         <details className="text-sm">
           <summary className="cursor-pointer text-xs text-muted-foreground">
-            Advanced: grant an approved key by id
+            Advanced: manage session grants and approved keys
           </summary>
           <div className="mt-2">
             <HostSharing session={sessionId} hostId={hostId} />
