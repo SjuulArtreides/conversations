@@ -728,7 +728,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "conversations-cli"
-version = "0.77.0"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -771,12 +771,17 @@ dependencies = [
 
 [[package]]
 name = "conversations-core"
-version = "0.77.0"
+version = "0.78.0"
 dependencies = [
  "chrono",
  "dirs",
+ "hex",
+ "p256 0.13.2",
  "serde",
+ "serde_bytes",
+ "serde_cbor_2",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "vt100",
  "walkdir",
@@ -784,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "conversations-server"
-version = "0.77.0"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "async-trait",

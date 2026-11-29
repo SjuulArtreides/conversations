@@ -12,3 +12,8 @@ thiserror = { workspace = true }
 walkdir = { workspace = true }
 dirs = { workspace = true }
 vt100 = "0.16"
+hex = "0.4"
+p256 = { version = "0.13", features = ["ecdsa"] }
+serde_bytes = "0.11"
+serde_cbor_2 = "0.13"
+sha2 = "0.10"
