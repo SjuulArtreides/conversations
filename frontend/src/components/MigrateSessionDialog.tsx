@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isLocalHost, localRequest, LOCAL_HOST_ID } from "@/lib/localHost";
+import { clampUtf8, hostControl } from "@/lib/hostControl";
 import { api } from "@/lib/api";
 import type { UserSettings } from "@/lib/types";
 import { isPinned, usePairedHosts } from "@/lib/hostPairing";
@@ -48,7 +49,16 @@ export function MigrateSessionDialog({
       : []),
   ];
   const [target, setTarget] = useState("");
-  const [cwd, setCwd] = useState(session.cwd);
+  const startup = useQuery({
+    queryKey: ["private", target, "startup-folder"],
+    queryFn: () => hostControl.startupFolder(target),
+    enabled: !!target,
+    retry: false,
+    gcTime: 0,
+  });
+  const [typedFolder, setCwd] = useState<string | null>(null);
+  const cwd = repository || (typedFolder ?? startup.data ?? session.cwd);
+  const waitingForFolder = startup.isFetching && typedFolder === null && !repository;
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,7 +69,7 @@ export function MigrateSessionDialog({
     `/private/${encodeURIComponent(id)}?host=${encodeURIComponent(target)}`;
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (busy || !destinations.some((host) => host.id === target)) return;
+    if (busy || waitingForFolder || !destinations.some((host) => host.id === target)) return;
     setBusy(true);
     setError(null);
     setProgress("Connecting to hosts…");
@@ -87,7 +97,7 @@ export function MigrateSessionDialog({
         setCopiedId(cause.destination);
         await queries.invalidateQueries({ queryKey: ["private", target] });
       }
-      setError(cause instanceof Error ? cause.message : "Migration failed.");
+      setError(clampUtf8(cause instanceof Error ? cause.message : "Migration failed.", 640));
     } finally {
       setBusy(false);
       setProgress(null);
@@ -140,7 +150,6 @@ export function MigrateSessionDialog({
               disabled={busy || !!copiedId}
               onChange={(event) => {
                 setRepository(event.target.value);
-                if (event.target.value) setCwd(event.target.value);
               }}
               className="mt-1 block w-full rounded border border-border bg-background p-2"
             >
@@ -177,7 +186,7 @@ export function MigrateSessionDialog({
           )}
           <p className="text-sm text-muted-foreground">
             Saved folders come from Settings → Repositories. Use an existing
-            project folder on the destination. That host checks your access and
+            project folder on the destination. A leading ~ means your home folder on that host. That host checks your access and
             uses its own agent settings.
           </p>
           {progress && <p role="status">{progress}</p>}
@@ -202,7 +211,7 @@ export function MigrateSessionDialog({
             </Button>
             <Button
               type="submit"
-              disabled={busy || !target || !cwd.trim() || !!copiedId}
+              disabled={busy || !target || waitingForFolder || !cwd.trim() || !!copiedId}
             >
               {busy ? "Migrating…" : "Copy and resume"}
             </Button>

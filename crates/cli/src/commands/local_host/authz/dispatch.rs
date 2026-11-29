@@ -179,7 +179,8 @@ pub fn finish(dir: &Path, op: &Verified, outcome: &Result<()>) -> Result<()> {
                 Operation::PublicationShare { .. } => "sharing",
                 Operation::PublicationUnshare { .. } => "unsharing",
                 Operation::PublicationStatus { .. } => "status",
-                Operation::SettingsGet
+                Operation::StartupFolder
+                | Operation::SettingsGet
                 | Operation::HistoryGet { .. }
                 | Operation::PrCacheList { .. }
                 | Operation::HistoryFragment { .. }

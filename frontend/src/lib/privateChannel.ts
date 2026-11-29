@@ -158,6 +158,7 @@ export type ReplyBody =
     }
   | { kind: "search"; hits: SearchHit[] }
   | { kind: "sessions"; sessions: SessionEntry[]; next: string | null }
+  | { kind: "startup_folder"; folder: string }
   | { kind: "settings"; launch: HostLaunchSettings }
   | { kind: "projects"; projects: Project[] }
   | { kind: "access"; credentials: AccessCredential[] }
@@ -1654,6 +1655,11 @@ export function checkBody(body: unknown): ReplyBody | null {
         throw bad();
     }
     return b as ReplyBody;
+  }
+  if (b.kind === "startup_folder") {
+    exactKeys(b, ["kind", "folder"]);
+    if (typeof b.folder !== "string" || !b.folder || b.folder.length > 4096) throw bad();
+    return { kind: "startup_folder", folder: b.folder };
   }
   if (b.kind === "settings") {
     exactKeys(b, ["kind", "launch"]);

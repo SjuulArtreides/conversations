@@ -5,6 +5,7 @@ use super::{
         sessions::LocalSession,
         store::{now_secs, open_private, Store},
     },
+    daemon::PrivateFailure,
     history::{History, Source},
     settings::Settings,
 };
@@ -76,7 +77,7 @@ impl NativeRoots {
             AgentKind::Codex => self.codex.as_deref(),
             _ => None,
         }
-        .context("native JSONL storage unavailable")
+        .context(PrivateFailure("native JSONL storage unavailable"))
     }
 }
 
@@ -85,7 +86,7 @@ fn bounded_read(path: &Path) -> Result<Vec<u8>> {
     let size = file.metadata()?.len();
     ensure!(
         size <= MAX_SNAPSHOT_BYTES as u64,
-        "session exceeds the 64 MiB migration limit"
+        PrivateFailure("session exceeds the 64 MiB migration limit")
     );
     let mut bytes = Vec::new();
     file.take(size).read_to_end(&mut bytes)?;
@@ -102,13 +103,15 @@ fn snapshot_jsonl(roots: &NativeRoots, agent: AgentKind, native: &str) -> Result
         let end = bytes
             .iter()
             .rposition(|b| *b == b'\n')
-            .context("native transcript has no complete records")?
+            .context(PrivateFailure("native transcript has no complete records"))?
             + 1;
         bytes.truncate(end);
         validate_native(agent, native, &bytes)?;
         return Ok(bytes);
     }
-    anyhow::bail!("native transcript is unavailable on the source host")
+    anyhow::bail!(PrivateFailure(
+        "native transcript is unavailable on the source host"
+    ))
 }
 
 fn validate_native(
@@ -120,20 +123,23 @@ fn validate_native(
         let value: serde_json::Value = serde_json::from_slice(data)?;
         ensure!(
             value["info"]["id"].as_str() == Some(native),
-            "native session identity mismatch"
+            PrivateFailure("native session identity mismatch")
         );
         return Ok(conversations_core::parse_opencode_export(&value)?);
     }
     ensure!(
         matches!(agent, AgentKind::Claude | AgentKind::Codex),
-        "shell sessions cannot be migrated"
+        PrivateFailure("shell sessions cannot be migrated")
     );
     let text = std::str::from_utf8(data)?;
-    ensure!(text.ends_with('\n'), "incomplete native transcript");
+    ensure!(
+        text.ends_with('\n'),
+        PrivateFailure("incomplete native transcript")
+    );
     let mut bound = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let value: serde_json::Value =
-            serde_json::from_str(line).context("invalid native transcript record")?;
+        let value: serde_json::Value = serde_json::from_str(line)
+            .context(PrivateFailure("invalid native transcript record"))?;
         let id = if agent == AgentKind::Codex {
             (value["type"] == "session_meta")
                 .then(|| value["payload"]["id"].as_str())
@@ -142,13 +148,22 @@ fn validate_native(
             value["sessionId"].as_str()
         };
         if let Some(id) = id {
-            ensure!(id == native, "native session identity mismatch");
+            ensure!(
+                id == native,
+                PrivateFailure("native session identity mismatch")
+            );
             bound = true;
         }
     }
-    ensure!(bound, "native transcript has no session identity");
+    ensure!(
+        bound,
+        PrivateFailure("native transcript has no session identity")
+    );
     let parsed = conversations_core::parse_session_str(Some(native), text)?;
-    ensure!(parsed.agent == agent, "native agent mismatch");
+    ensure!(
+        parsed.agent == agent,
+        PrivateFailure("native agent mismatch")
+    );
     Ok(parsed)
 }
 
@@ -166,7 +181,7 @@ fn opencode(dir: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>> {
                 super::opencode_bridge::executable(&home.join(".opencode/bin/opencode"), &env)
             })
         })
-        .context("OpenCode is not installed on this host")?;
+        .context(PrivateFailure("OpenCode is not installed on this host"))?;
     let mut command = Command::new(binary);
     command.envs(env);
     command
@@ -179,11 +194,14 @@ fn opencode(dir: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>> {
     }
     let mut child = command
         .spawn()
-        .context("OpenCode is not installed on this host")?;
+        .context(PrivateFailure("OpenCode is not installed on this host"))?;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "OpenCode session export/import failed");
+            ensure!(
+                status.success(),
+                PrivateFailure("OpenCode session export/import failed")
+            );
             return bounded_read(output.path());
         }
         if Instant::now() >= deadline
@@ -191,7 +209,9 @@ fn opencode(dir: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>> {
         {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("OpenCode session operation exceeded its time or size limit");
+            anyhow::bail!(PrivateFailure(
+                "OpenCode session operation exceeded its time or size limit"
+            ));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -214,10 +234,9 @@ fn opencode_db(dir: &Path) -> Result<PathBuf> {
 }
 
 fn export_native(dir: &Path, roots: &NativeRoots, session: &LocalSession) -> Result<Vec<u8>> {
-    let native = session
-        .resume_id
-        .as_deref()
-        .context("agent has not reported its native session identity")?;
+    let native = session.resume_id.as_deref().context(PrivateFailure(
+        "agent has not reported its native session identity",
+    ))?;
     if session.agent == AgentKind::OpenCode {
         // V2 uses `session export`; V1 uses `export`.
         let bytes = opencode(dir, &["session", "export", native, "--standalone"], None)
@@ -261,12 +280,15 @@ fn export_at(
         ensure!(bound == session, "transfer belongs to another session");
         serde_json::from_str(&json)?
     } else {
-        ensure!(offset == 0, "snapshot expired; restart migration");
+        ensure!(
+            offset == 0,
+            PrivateFailure("snapshot expired; restart migration")
+        );
         tx.execute("DELETE FROM exports WHERE complete=1", [])?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM exports", [], |r| r.get(0))?;
         ensure!(
             count < MAX_TRANSFERS,
-            "too many migration snapshots; retry after they expire"
+            PrivateFailure("too many migration snapshots; retry after they expire")
         );
         let local = Store::open(dir)?
             .session(session)?
@@ -278,12 +300,17 @@ fn export_at(
             .unwrap_or_else(|| "Migrated session".into());
         let manifest = MigrationManifest {
             agent: local.agent,
-            native_id: local.resume_id.context("missing native identity")?,
+            native_id: local
+                .resume_id
+                .context(PrivateFailure("missing native identity"))?,
             title: title.chars().take(240).collect(),
             size: bytes.len() as u64,
             sha256: digest(&bytes),
         };
-        ensure!(valid_manifest(&manifest), "unsupported native snapshot");
+        ensure!(
+            valid_manifest(&manifest),
+            PrivateFailure("unsupported native snapshot")
+        );
         tx.execute(
             "INSERT INTO exports(kid,id,session,manifest,data,created) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -297,7 +324,10 @@ fn export_at(
         )?;
         manifest
     };
-    ensure!(offset < manifest.size, "invalid snapshot offset");
+    ensure!(
+        offset < manifest.size,
+        PrivateFailure("invalid snapshot offset")
+    );
     let bytes: Vec<u8> = tx.query_row(
         "SELECT substr(data,?3,?4) FROM exports WHERE kid=?1 AND id=?2",
         params![kid, transfer, offset + 1, MIGRATION_CHUNK_BYTES],
@@ -401,14 +431,41 @@ fn install_jsonl(
     Ok(())
 }
 
+pub(super) fn startup_folder(cwd: &Path) -> Result<ReplyBody> {
+    let relative = dirs::home_dir().and_then(|home| cwd.strip_prefix(home).ok());
+    let folder = relative
+        .map(|path| Path::new("~").join(path))
+        .unwrap_or_else(|| cwd.to_owned());
+    Ok(ReplyBody::StartupFolder {
+        folder: folder
+            .to_str()
+            .context("startup folder is not UTF-8")?
+            .to_owned(),
+    })
+}
+
+fn destination_folder(value: &str, home: Option<&Path>) -> Result<PathBuf> {
+    let path = Path::new(value);
+    let expanded = if let Ok(relative) = path.strip_prefix("~") {
+        home.context(PrivateFailure("the destination home folder is unavailable"))?
+            .join(relative)
+    } else {
+        path.to_owned()
+    };
+    ensure!(
+        expanded.is_absolute(),
+        PrivateFailure("choose an absolute destination folder or one starting with ~/")
+    );
+    ensure!(
+        expanded.is_dir(),
+        PrivateFailure("the destination folder does not exist or is not a directory")
+    );
+    Ok(expanded)
+}
+
 fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8]) -> Result<()> {
     let m = &input.manifest;
-    let cwd = Path::new(&input.cwd);
-    ensure!(
-        cwd.is_absolute() && cwd.is_dir(),
-        "choose an existing absolute destination folder"
-    );
-    let cwd = cwd.canonicalize()?;
+    let cwd = destination_folder(&input.cwd, dirs::home_dir().as_deref())?.canonicalize()?;
     let mut parsed = validate_native(m.agent, &m.native_id, bytes)?;
     let mut store = Store::open(dir)?;
     if let Some(existing) = store.session_for_native(m.agent, &m.native_id)? {
@@ -468,7 +525,9 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
         let found = crate::opencode_store::discover(&db)?
             .into_iter()
             .find(|r| r.session_id == m.native_id)
-            .context("OpenCode did not preserve the imported native identity")?;
+            .context(PrivateFailure(
+                "OpenCode did not preserve the imported native identity",
+            ))?;
         parsed = crate::opencode_store::parse_session(&found)?;
     } else {
         install_jsonl(roots, m, &bytes, &cwd)?;
@@ -513,11 +572,11 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
         valid_transfer(&input.transfer)
             && authz::envelope::valid_session_id(&input.destination)
             && valid_manifest(&input.manifest),
-        "invalid migration manifest"
+        PrivateFailure("invalid migration manifest")
     );
     ensure!(
         input.b64.len() <= MIGRATION_CHUNK_BYTES.div_ceil(3) * 4,
-        "migration chunk too large"
+        PrivateFailure("migration chunk too large")
     );
     let bytes = B64.decode(&input.b64)?;
     ensure!(
@@ -525,12 +584,9 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
             && bytes.len() <= MIGRATION_CHUNK_BYTES
             && input.offset <= input.manifest.size
             && bytes.len() as u64 <= input.manifest.size - input.offset,
-        "invalid migration chunk"
+        PrivateFailure("invalid migration chunk")
     );
-    ensure!(
-        Path::new(&input.cwd).is_absolute() && Path::new(&input.cwd).is_dir(),
-        "choose an existing absolute destination folder"
-    );
+    destination_folder(&input.cwd, dirs::home_dir().as_deref())?;
     let metadata = serde_json::to_string(&(&input.destination, &input.cwd, &input.manifest))?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -542,19 +598,25 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
         )
         .optional()?;
     let next = if let Some((bound, next, done)) = existing {
-        ensure!(bound == metadata, "transfer metadata changed");
+        ensure!(
+            bound == metadata,
+            PrivateFailure("transfer metadata changed")
+        );
         if done {
             return Ok(true);
         }
         next
     } else {
-        ensure!(input.offset == 0, "transfer expired; restart migration");
+        ensure!(
+            input.offset == 0,
+            PrivateFailure("transfer expired; restart migration")
+        );
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM imports WHERE done=0", [], |r| {
             r.get(0)
         })?;
         ensure!(
             count < MAX_TRANSFERS,
-            "too many incoming migrations; retry after they expire"
+            PrivateFailure("too many incoming migrations; retry after they expire")
         );
         ensure!(
             Store::open(dir)?.session(&input.destination)?.is_none(),
@@ -576,12 +638,12 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
             .optional()?;
         ensure!(
             original.as_deref() == Some(bytes.as_slice()),
-            "conflicting migration retry"
+            PrivateFailure("conflicting migration retry")
         );
     } else {
         ensure!(
             input.offset == next,
-            "migration chunks arrived out of order"
+            PrivateFailure("migration chunks arrived out of order")
         );
         tx.execute(
             "INSERT INTO chunks(kid,id,offset,data) VALUES(?1,?2,?3,?4)",
@@ -611,7 +673,7 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
     }
     ensure!(
         digest(&data) == input.manifest.sha256,
-        "migration checksum mismatch"
+        PrivateFailure("migration checksum mismatch")
     );
     install(dir, roots, input, &data)?;
     tx.execute(
@@ -629,6 +691,21 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_folders_expand_only_the_local_home_component() {
+        let home = tempfile::tempdir().unwrap();
+        let existing = home.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let resolve = |value| destination_folder(value, Some(home.path()));
+        assert_eq!(resolve("~").unwrap(), home.path());
+        assert_eq!(resolve("~/existing").unwrap(), existing);
+        assert!(resolve("~/missing")
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
+        assert!(resolve("~other/x").is_err());
+    }
 
     fn private() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

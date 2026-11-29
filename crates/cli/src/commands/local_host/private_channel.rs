@@ -1379,7 +1379,7 @@ async fn answer(
                 None,
             )
         } else if claimed.as_deref().is_some_and(private_only) {
-            read(host, frame.clone()).await
+            read(host, frame.clone(), &mut failure_authority).await
         } else if matches!(
             claimed.as_deref(),
             Some("session.paste_image" | "session.send_files")
@@ -1554,7 +1554,12 @@ type ReadOutcome = (OpStatus, Option<String>, Option<(ReplyBody, Verified)>);
 /// A private read: verified, authorized and journaled like any operation, then
 /// answered from local state only. The admitted operation travels with the body
 /// to the final check.
-async fn read(host: &Host, frame: SignedFrame) -> ReadOutcome {
+async fn read(
+    host: &Host,
+    frame: SignedFrame,
+    failure_authority: &mut Option<Verified>,
+) -> ReadOutcome {
+    let cwd = host.cwd.clone();
     let dir = host.dir.clone();
     let (running, readiness, screens) = {
         let sessions = host.sessions.lock().unwrap();
@@ -1573,7 +1578,15 @@ async fn read(host: &Host, frame: SignedFrame) -> ReadOutcome {
         )
     };
     let outcome = tokio::task::spawn_blocking(move || {
-        let mut result = read_now(&dir, &frame, &running, authz::store::now_secs())?;
+        let mut authority = None;
+        let mut result = read_now_at(
+            &dir,
+            &frame,
+            &running,
+            authz::store::now_secs(),
+            &cwd,
+            &mut authority,
+        )?;
         if let Some((ReplyBody::Sessions { sessions, .. }, op)) = &mut result.2 {
             attach_readiness(sessions, op, &readiness);
             let history = History::open(&dir)?;
@@ -1591,11 +1604,14 @@ async fn read(host: &Host, frame: SignedFrame) -> ReadOutcome {
                 }
             }
         }
-        Ok::<_, anyhow::Error>(result)
+        Ok::<_, anyhow::Error>((result, authority))
     })
     .await;
     match outcome {
-        Ok(Ok(result)) => result,
+        Ok(Ok((result, authority))) => {
+            *failure_authority = authority;
+            result
+        }
         _ => (
             OpStatus::Failed,
             Some("the host could not check the operation".into()),
@@ -1630,11 +1646,23 @@ fn attach_readiness(
 /// for a replayed one: an earlier journal row is never enough to answer. This
 /// is not the delivery boundary: [`release`] checks again at hand-off, against
 /// the authority this read was admitted under.
+#[cfg(test)]
 fn read_now(
     dir: &std::path::Path,
     frame: &SignedFrame,
     running: &[String],
     now: i64,
+) -> anyhow::Result<ReadOutcome> {
+    read_now_at(dir, frame, running, now, dir, &mut None)
+}
+
+fn read_now_at(
+    dir: &std::path::Path,
+    frame: &SignedFrame,
+    running: &[String],
+    now: i64,
+    cwd: &std::path::Path,
+    failure_authority: &mut Option<Verified>,
 ) -> anyhow::Result<ReadOutcome> {
     let op = match authz::dispatch::decide(dir, frame, now)? {
         Decision::Execute(op) => op,
@@ -1653,7 +1681,7 @@ fn read_now(
         }
     };
     authz::dispatch::begin(dir, &op)?;
-    let body = answer_read(dir, &op, running, now);
+    let body = answer_read(dir, &op, running, now, cwd);
     let finished = body
         .as_ref()
         .map(|_| ())
@@ -1671,6 +1699,15 @@ fn read_now(
     }
     Ok(match body {
         Ok(body) => (OpStatus::Executed, None, Some((body, op))),
+        Err(error) if matches!(op.op, Operation::MigrationExport { .. }) => {
+            eprintln!("Migration export failed: {error:#}");
+            let detail = error
+                .downcast_ref::<super::PrivateFailure>()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "the source host could not read the migration snapshot".into());
+            *failure_authority = Some(op);
+            (OpStatus::Failed, Some(detail), None)
+        }
         Err(error) if error.to_string() == "PR cache changed; restart from offset 0" => {
             (OpStatus::Refused, Some(error.to_string()), None)
         }
@@ -1691,6 +1728,7 @@ fn answer_read(
     op: &Verified,
     running: &[String],
     now: i64,
+    cwd: &std::path::Path,
 ) -> anyhow::Result<ReplyBody> {
     Ok(match &op.op {
         Operation::MigrationExport {
@@ -1891,6 +1929,7 @@ fn answer_read(
         Operation::SessionProjectGet { session } => ReplyBody::ProjectMembership {
             project_id: super::super::projects::Projects::open(dir)?.membership(session)?,
         },
+        Operation::StartupFolder => super::super::migration::startup_folder(cwd)?,
         Operation::SettingsGet => ReplyBody::Settings {
             launch: serde_json::to_value(&Settings::load(dir)?.launch)?,
         },
@@ -4027,6 +4066,62 @@ mod tests {
             None,
             "a session.write-only key lists nothing"
         );
+    }
+
+    #[test]
+    fn migration_export_failure_is_held_under_the_source_read_grant() {
+        let reader = Signer::new();
+        let dir = host(&reader, &[&format!("history.read:{SESSION}")]);
+        let now = authz::store::now_secs();
+        let args = serde_json::json!({"session": SESSION, "transfer": uuid::Uuid::new_v4().to_string(), "offset": 0}).to_string();
+        let request = op(dir.path(), &reader, "migration.export", SESSION, &args, now);
+        let mut authority = None;
+        let (status, detail, body) =
+            read_now_at(dir.path(), &request, &[], now, dir.path(), &mut authority).unwrap();
+        assert_eq!(status, OpStatus::Failed);
+        assert_eq!(
+            detail.as_deref(),
+            Some("agent has not reported its native session identity")
+        );
+        assert!(body.is_none());
+        let mut store = Store::open(dir.path()).unwrap();
+        let admitted = authority.unwrap();
+        assert!(store.still_admitted(&admitted, now).unwrap());
+        db(dir.path())
+            .execute(
+                "UPDATE grants SET revoked_at=?1 WHERE cap='history.read'",
+                [now],
+            )
+            .unwrap();
+        assert!(!store.still_admitted(&admitted, now).unwrap());
+    }
+
+    #[test]
+    fn startup_folder_is_private_and_requires_session_creation_authority() {
+        assert!(authz::envelope::private_only("startup_folder.get"));
+        let now = authz::store::now_secs();
+        let owner = Signer::new();
+        let dir = host(&owner, &["session.start"]);
+        let request = op(dir.path(), &owner, "startup_folder.get", "host", "{}", now);
+        let cwd = dirs::home_dir().unwrap().join("arrakis");
+        let (status, _, body) =
+            read_now_at(dir.path(), &request, &[], now, &cwd, &mut None).unwrap();
+        assert_eq!(status, OpStatus::Executed);
+        let Some((ReplyBody::StartupFolder { folder }, admitted)) = body else {
+            panic!("missing startup folder")
+        };
+        assert_eq!(folder, "~/arrakis");
+        assert!(Store::open(dir.path())
+            .unwrap()
+            .still_admitted(&admitted, now)
+            .unwrap());
+        let reader = Signer::new();
+        let dir = host(&reader, &["host.settings_read"]);
+        let request = op(dir.path(), &reader, "startup_folder.get", "host", "{}", now);
+        assert!(matches!(
+            read(dir.path(), &request),
+            (OpStatus::Refused, _, None)
+        ));
     }
 
     #[test]

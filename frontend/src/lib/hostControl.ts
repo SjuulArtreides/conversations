@@ -1073,6 +1073,16 @@ export async function pairMachine(
 }
 
 export const hostControl = {
+  async startupFolder(hostId: string) {
+    const result = await withPrivateChannel(
+      hostId,
+      (channel) => channel.operation("startup_folder.get", HOST_SCOPE, {}),
+      true,
+    );
+    return result.status === "executed" && result.body?.kind === "startup_folder"
+      ? result.body.folder
+      : null;
+  },
   async exportSessionChunk(
     hostId: string,
     session: string,

@@ -151,6 +151,9 @@ pub(super) async fn search(
     })
     .await
 }
+pub(super) async fn startup_folder(State(state): State<Arc<WebState>>) -> Response {
+    blocking(move || super::super::migration::startup_folder(&state.cwd)).await
+}
 pub(super) async fn settings(State(state): State<Arc<WebState>>) -> Response {
     blocking(move || {
         Ok(ReplyBody::Settings {
@@ -306,17 +309,32 @@ pub(super) async fn migration_export(
     RoutePath(id): RoutePath<String>,
     Query(q): Query<MigrationQuery>,
 ) -> Response {
-    blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         super::super::migration::export(&state.dir, "local-owner", &id, &q.transfer, q.offset)
     })
     .await
+    {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(cause)) => migration_error(&cause, "Could not export the session."),
+        Err(_) => error(StatusCode::BAD_REQUEST, "Could not export the session."),
+    }
 }
+
+fn migration_error(cause: &anyhow::Error, fallback: &str) -> Response {
+    let detail = cause
+        .downcast_ref::<super::super::daemon::PrivateFailure>()
+        .map(|failure| failure.0)
+        .unwrap_or(fallback);
+    error(StatusCode::BAD_REQUEST, detail)
+}
+
 pub(super) async fn migration_import(
     State(state): State<Arc<WebState>>,
     Json(input): Json<conversations_core::migration::MigrationImport>,
 ) -> Response {
     match tokio::task::spawn_blocking(move || super::super::migration::import(&state.dir, "local-owner", &input)).await {
         Ok(Ok(done)) => Json(json!({"status":"executed","detail":if done {"copied"} else {"receiving"},"body":null})).into_response(),
+        Ok(Err(cause)) => migration_error(&cause, "Could not import the session. Check the destination folder, native session conflicts, and host logs."),
         _ => error(StatusCode::BAD_REQUEST,"Could not import the session. Check the destination folder, native session conflicts, and host logs."),
     }
 }

@@ -235,6 +235,7 @@ export type OperationName =
   | "pr.unlink"
   | "pr.sync"
   | "pr.comment"
+  | "startup_folder.get"
   | "settings.get"
   | "settings.update"
   | "grant.add"

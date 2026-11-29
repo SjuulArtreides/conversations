@@ -366,6 +366,7 @@ pub enum Operation {
     },
     /// Host-scoped (no session): read this host's launch settings.
     SettingsGet,
+    StartupFolder,
     /// Host-scoped: replace this host's launch settings. Only the launch block is
     /// representable; origins, relying party, credentials and grants are not.
     SettingsUpdate {
@@ -488,6 +489,7 @@ impl Operation {
             | Self::AccessList
             | Self::ProjectsList
             | Self::ProjectCreate { .. }
+            | Self::StartupFolder
             | Self::SettingsGet
             | Self::SettingsUpdate { .. }
             | Self::SessionsList { .. }
@@ -523,7 +525,9 @@ impl Operation {
 
     pub fn capability(&self) -> Cap {
         match self {
-            Self::SessionStart { .. } | Self::MigrationImport { .. } => Cap::SessionStart,
+            Self::StartupFolder | Self::SessionStart { .. } | Self::MigrationImport { .. } => {
+                Cap::SessionStart
+            }
             Self::SessionReopen { .. } => Cap::SessionReopen,
             Self::GrantAdd { .. }
             | Self::GrantRemove { .. }
@@ -982,6 +986,7 @@ pub fn private_only(op: &str) -> bool {
     matches!(
         op,
         "migration.export"
+            | "startup_folder.get"
             | "communications.list"
             | "attention.recipients"
             | "notifications.list"
@@ -1946,6 +1951,11 @@ pub fn verify_as(
                 query: a.query,
                 limit: a.limit,
             }))
+        }
+        "startup_folder.get" => {
+            let envelope: Envelope<NoArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            Ok(verified(envelope, frame, |_| Operation::StartupFolder))
         }
         "settings.get" => {
             let envelope: Envelope<NoArgs> = expect.envelope()?;

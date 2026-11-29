@@ -445,8 +445,9 @@ pub async fn run(
     // The loopback management UI starts with the host and stops with it. A
     // port already serving something else is never taken over: the host keeps
     // working without the UI and says why.
+    let cwd = std::env::current_dir()?;
     let web_server = if web_settings.enabled {
-        match super::web::WebServer::bind(dir, &global.server, web_settings.port).await {
+        match super::web::WebServer::bind(dir, &global.server, web_settings.port, &cwd).await {
             Ok(server) => {
                 eprintln!("Local web UI: http://localhost:{}/", server.port());
                 Some(server)
@@ -465,7 +466,7 @@ pub async fn run(
     std::fs::set_permissions(&guard.socket, std::fs::Permissions::from_mode(0o600))?;
     let host = Arc::new(Host {
         dir: dir.to_path_buf(),
-        cwd: std::env::current_dir()?,
+        cwd,
         server: global.server.clone(),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -3222,6 +3223,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::TerminalSubscribe { .. }
         | authz::envelope::Operation::HistorySearch { .. }
         | authz::envelope::Operation::SessionsList { .. }
+        | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList
         | authz::envelope::Operation::AccessList

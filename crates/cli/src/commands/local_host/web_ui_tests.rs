@@ -95,7 +95,7 @@ fn shared_spa_headless_owner_journey() {
         });
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port=listener.local_addr().unwrap().port();
-        let state=WebState::new(runtime.path(),"http://127.0.0.1:1",port).unwrap();
+        let state=WebState::new(runtime.path(),"http://127.0.0.1:1",port,runtime.path()).unwrap();
         let bootstrap=state.rotate_bootstrap_url().unwrap();
         let token=bootstrap.rsplit("#token=").next().unwrap().to_owned();
         let config=json!({"base":format!("http://127.0.0.1:{port}"),"token":token,"profile":runtime.path().join("chrome"),"output":Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/proof/local-ui")});
