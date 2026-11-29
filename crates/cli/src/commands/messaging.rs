@@ -490,6 +490,26 @@ impl MessagingClient {
                 return Err(error).context("Conversations returned a non-JSON response")
             }
         };
+        // An older server has no row for a session that hasn't been published,
+        // so `GET peers` returns a bare 404. That used to make the agent's
+        // first `sessions_list` look like a transient server fault and caused
+        // Codex to give up. Treat it as an empty peer list with an explanation:
+        // the fixed server returns the same shape directly.
+        if status.as_u16() == 404 && segments == ["peers"] {
+            return Ok(json!({
+                "project_id": Value::Null,
+                "sessions": [],
+                "note": format!(
+                    "The Conversations server at {origin} does not know session {session}. \
+                     Fresh sessions are not published to the server by default, so \
+                     server-side peer discovery is empty until the session is uploaded \
+                     (`conversations upload` or `history share`). Direct messaging to a \
+                     paired recipient still works via `credential pair-peer` and local grants.",
+                    origin = self.origin,
+                    session = self.session,
+                ),
+            }));
+        }
         if !status.is_success() {
             bail!(
                 "Conversations HTTP {}: {}",
@@ -723,6 +743,22 @@ mod tests {
             .to_string()
     }
 
+    async fn central_response(response: String, path: &'static str) -> (String, Result<Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let listen_origin = origin.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = MessagingClient::with_cookie(&origin, "fresh-session", None).unwrap();
+        let result = client.central_request(Method::GET, &[path], None).await;
+        (listen_origin, result)
+    }
+
     fn plain_text_422(body: &str) -> String {
         format!("HTTP/1.1 422 Unprocessable Entity\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
     }
@@ -867,6 +903,37 @@ mod tests {
         assert!(
             !error.contains("update the Conversations server"),
             "{error}"
+        );
+    }
+
+    // The user's observed failure: the first `sessions_list` on a freshly
+    // started session saw `Conversations HTTP 404: not found` and the agent
+    // concluded the operation was unsupported. A 404 from an older server for
+    // `GET peers` must instead surface as an empty peer list with a note that
+    // explains why: the session hasn't been published, so central discovery
+    // has nothing to find.
+    #[tokio::test]
+    async fn peers_404_from_an_older_server_becomes_empty_list_with_a_note() {
+        let body = r#"{"error":"not found"}"#;
+        let (origin, result) = central_response(
+            format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+            "peers",
+        ).await;
+        let body = result.expect("GET peers 404 must not bubble as an error");
+        assert_eq!(body["sessions"].as_array().unwrap().len(), 0, "{body}");
+        assert!(body["project_id"].is_null(), "{body}");
+        let note = body["note"].as_str().unwrap_or("");
+        assert!(note.contains(&origin), "note names the server: {note}");
+        assert!(
+            note.contains("fresh-session"),
+            "note names the session: {note}"
+        );
+        assert!(
+            note.contains("conversations upload") || note.contains("history share"),
+            "note says how to recover: {note}"
         );
     }
 }

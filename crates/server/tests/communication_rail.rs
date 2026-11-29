@@ -410,6 +410,49 @@ async fn communication_rail_sqlite() {
     exercise(repo).await;
 }
 
+/// A fresh host-side session is not published to the server until the owner
+/// uploads or shares it. `sessions_list` must then surface an empty peer list,
+/// not a 404 the agent reads as a transient server fault.
+#[tokio::test]
+async fn peers_of_an_unpublished_session_is_an_empty_list_not_404() {
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepo::connect("sqlite::memory:").await.unwrap());
+    let config = Config {
+        auth_enabled: true,
+        password_auth_enabled: true,
+        cookie_secure: false,
+        ..Config::default()
+    };
+    let state = AppState::new(repo.clone(), Arc::new(config));
+    let app = build_router_with_auth(state).await.unwrap();
+    let alice = login(&app, "alice@example.com").await;
+
+    let fresh = "11111111-2222-3333-4444-555555555555";
+    let (status, body) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/{fresh}/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sessions"].as_array().unwrap().len(), 0, "{body}");
+    assert!(body["note"].is_string(), "{body}");
+
+    // A session that IS published but belongs to someone else must still be
+    // rejected: unpublished and foreign are different cases.
+    upload(&repo, "bob-session", "bob@example.com").await;
+    let (status, denied) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/bob-session/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 403, "{denied}");
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable empty Postgres database in MESSAGING_TEST_DATABASE_URL"]
 async fn communication_rail_postgres() {
