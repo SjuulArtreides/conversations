@@ -233,7 +233,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 19;
+pub(super) const SCHEMA_VERSION: i64 = 20;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -253,6 +253,13 @@ CREATE TABLE IF NOT EXISTS refused_browser_keys(
   kid TEXT PRIMARY KEY, label TEXT NOT NULL, refused_at INTEGER NOT NULL);
 "#;
 
+const PAIRED_MESSAGING_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS agent_message_audit(
+  message_id TEXT PRIMARY KEY REFERENCES agent_inbox(message_id),
+  source_machine TEXT NOT NULL, source_session TEXT NOT NULL, admitted_at INTEGER NOT NULL,
+  target_session TEXT NOT NULL, agent TEXT NOT NULL, cwd TEXT NOT NULL, paired INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS paired_session_routes(
+  source TEXT NOT NULL, target TEXT NOT NULL, host_id TEXT NOT NULL,
+  PRIMARY KEY(source, target, host_id));"#;
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS host_identity(
   id INTEGER PRIMARY KEY CHECK(id = 1), pkcs8 BLOB NOT NULL, public_key BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -636,6 +643,7 @@ pub struct HandoffRow {
 }
 
 pub struct Store {
+    dir: std::path::PathBuf,
     pub(super) conn: Connection,
 }
 
@@ -836,6 +844,27 @@ fn authority_denial(
     op: &Verified,
     via_delegation: bool,
 ) -> Result<Option<&'static str>> {
+    let paired_host = match &op.op {
+        Operation::AgentMessage {
+            paired: true,
+            source_host,
+            ..
+        } => Some(Some(source_host)),
+        Operation::AgentStatus {
+            source: Some(_), ..
+        } => Some(None),
+        _ => None,
+    };
+    if let Some(host) = paired_host {
+        let paired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid=?1 AND unpaired_at IS NULL AND (?2 IS NULL OR host_id=?2))",
+            params![cred_id, host], |row| row.get(0))?;
+        if via_delegation || !paired {
+            return Ok(Some(
+                "only a currently paired machine may message a private session",
+            ));
+        }
+    }
     if matches!(op.op, Operation::SessionRename { .. }) || op.op.owner_metadata() {
         match credential_allows(tx, cred_id, op.op.capability(), via_delegation)? {
             Ok(Kind::Owner) => {}
@@ -1087,7 +1116,10 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut conn = open_private(dir, "authz.db")?;
         Self::initialize(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            dir: dir.to_owned(),
+            conn,
+        })
     }
 
     /// Migration and identity creation share one writer transaction. Re-read
@@ -1112,8 +1144,9 @@ impl Store {
             return Ok(());
         }
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
-        if version == 18 {
-            // Only the additive browser refusal table was missing from older v18 stores.
+        tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
+        if version >= 18 {
+            // The changes since v18 only add tables.
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
@@ -1679,6 +1712,20 @@ impl Store {
             )
             .optional()?;
         if let Some((state, result, sha)) = existing {
+            // A lost reply can be retried with the original envelope. Recheck
+            // pairing even though the journal will never repeat its effect.
+            if matches!(
+                op.op,
+                Operation::AgentMessage { paired: true, .. }
+                    | Operation::AgentStatus {
+                        source: Some(_),
+                        ..
+                    }
+            ) {
+                if let Err(reason) = current(&tx, op, now)? {
+                    return Ok(Admission::Denied(reason));
+                }
+            }
             tx.commit()?;
             return Ok(if sha == op.payload_sha256 {
                 Admission::Duplicate { state, result }
@@ -2804,14 +2851,19 @@ impl Store {
         now: i64,
     ) -> Result<String> {
         let id = super::envelope::agent_message_id(&op.kid, &op.jti);
-        let inserted = self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Err(reason) = current(&tx, op, now)? {
+            anyhow::bail!("{reason}");
+        }
+        let inserted = tx.execute(
             "INSERT INTO agent_inbox(message_id, session_id, source_session, kid, text, reply_to, signed_exp, payload_sha256, admitted_at, state_at, jti, source_host)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
             params![id, op.op.session_id(), source, op.kid, text, reply_to, op.exp, op.payload_sha256, now, op.jti, source_host],
         )?;
         if inserted == 0 {
-            let same: bool = self
-                .conn
+            let same: bool = tx
                 .query_row(
                     "SELECT message_id = ?1 AND kid = ?2 AND jti = ?3 AND session_id = ?4 AND payload_sha256 = ?5
                      FROM agent_inbox WHERE message_id = ?1 OR (kid = ?2 AND jti = ?3)",
@@ -2822,6 +2874,13 @@ impl Store {
                 .unwrap_or(false);
             ensure!(same, "message id already holds another message");
         }
+        if inserted == 1 {
+            let paired = matches!(op.op, Operation::AgentMessage { paired: true, .. });
+            let count = tx.execute("INSERT INTO agent_message_audit SELECT ?1, ?2, ?3, ?4, session_id, agent, cwd, ?6 FROM sessions WHERE session_id=?5",
+                params![id, source_host, source, now, op.op.session_id(), paired])?;
+            ensure!(count == 1, "recipient has no local registration");
+        }
+        tx.commit()?;
         Ok(id)
     }
 
@@ -2867,11 +2926,26 @@ impl Store {
             })?;
             iter.collect::<std::result::Result<_, _>>()?
         };
+        let mut shared_sessions = None;
         let mut out = Vec::new();
         for row in rows {
+            let paired: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_message_audit WHERE message_id=?1 AND paired=1)",
+                [&row.message_id],
+                |r| r.get(0),
+            )?;
+            if paired && shared_sessions.is_none() {
+                shared_sessions = Some(super::super::publication::externally_shared_sessions(
+                    &self.dir,
+                )?);
+            }
+            let shared = paired
+                && shared_sessions
+                    .as_ref()
+                    .is_some_and(|sessions| sessions.contains(session));
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
-            } else if !self.sender_still_authorized(&row.kid, &row.session_id)? {
+            } else if shared || !self.sender_still_authorized(&row.kid, &row.session_id)? {
                 Some("revoked")
             } else {
                 None
@@ -3098,14 +3172,17 @@ impl Store {
     }
 
     pub fn send_put(&mut self, row: &SendRow) -> Result<()> {
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO agent_sends(source_session, target_session, idem, request_sha256, attempt, message_id, payload, sig, kid, host_id, exp, state, detail, checked_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-             ON CONFLICT(source_session, target_session, idem) DO UPDATE SET
-               attempt=?5, message_id=?6, payload=?7, sig=?8, kid=?9, host_id=?10, exp=?11, state=?12, detail=?13, checked_at=?14",
+             ON CONFLICT(source_session, target_session, idem) DO NOTHING",
             params![row.source, row.target, row.idem, row.request_sha256, row.attempt, row.message_id,
                     row.payload, row.sig, row.kid, row.host_id, row.exp, row.state, row.detail, row.checked_at],
         )?;
+        ensure!(
+            inserted == 1,
+            "another send reserved this idempotency key; retry with the same key"
+        );
         Ok(())
     }
 
@@ -3155,12 +3232,18 @@ impl Store {
 
     /// State of the message `kid` sent to `session` as operation `jti`, as this
     /// host recorded it. Only that signer's own operations are visible to it.
-    pub fn inbox_state(&self, kid: &str, session: &str, jti: &str) -> Result<String> {
+    pub fn inbox_state(
+        &self,
+        kid: &str,
+        session: &str,
+        jti: &str,
+        source: Option<&str>,
+    ) -> Result<String> {
         Ok(self
             .conn
             .query_row(
-                "SELECT state FROM agent_inbox WHERE kid = ?1 AND jti = ?2 AND session_id = ?3",
-                params![kid, jti, session],
+                "SELECT state FROM agent_inbox WHERE kid = ?1 AND jti = ?2 AND session_id = ?3 AND (?4 IS NULL OR source_session = ?4)",
+                params![kid, jti, session, source],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
@@ -3334,6 +3417,45 @@ impl Store {
             .paired_machines()?
             .into_iter()
             .find(|m| m.host_id == host_id))
+    }
+
+    /// Remember the machines that answered for these IDs. A relay hiding a
+    /// previously seen host cannot redirect a later send to another host that
+    /// also has a copy of the same session.
+    pub fn remember_session_routes<'a>(
+        &mut self,
+        source: &str,
+        host: &str,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO paired_session_routes(source,target,host_id) VALUES(?1,?2,?3)")?;
+            for target in targets {
+                insert.execute(params![source, target, host])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn conflicting_session_route(
+        &self,
+        source: &str,
+        target: &str,
+        host: &str,
+    ) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_session_routes WHERE source=?1 AND target=?2 AND host_id<>?3)",
+            params![source, target, host], |row| row.get(0))?)
+    }
+
+    /// Older clients persisted routes suggested by the server as session pins.
+    /// Such a pin must never outlive the machine pairing that produced it.
+    pub fn machine_unpaired(&self, host_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM paired_machines WHERE host_id=?1 AND unpaired_at IS NOT NULL)", [host_id], |row| row.get(0))?)
     }
 
     /// Unpair `host_id`: revoke its credential (as `credential revoke` does)

@@ -284,6 +284,18 @@ async fn run(
         s: B64.encode(&prepared.sig),
         k: prepared.kid.clone(),
     })?;
+    let paired_request = prepared.is_paired_message();
+    let check_pair = || -> Result<()> {
+        if paired_request {
+            ensure!(
+                super::authz::store::Store::open(dir)?
+                    .paired_machine(&prepared.host_id)?
+                    .is_some_and(|machine| machine.host_key == prepared.host_key),
+                "machine pairing changed during the exchange"
+            );
+        }
+        Ok(())
+    };
     let start = Instant::now();
     let mut sent_at: Option<Instant> = None;
     let mut connected = false;
@@ -312,6 +324,7 @@ async fn run(
                                 connected && id == channel && label == CHANNEL_LABEL,
                                 "unexpected data channel"
                             );
+                            check_pair()?;
                             let mut open = rtc.channel(channel).context("channel vanished")?;
                             open.write(false, &request)
                                 .context("could not send the operation")?;
@@ -326,6 +339,7 @@ async fn run(
                                     && data.data.len() <= MAX_REPLY_MESSAGE,
                                 "unexpected data on the private channel"
                             );
+                            check_pair()?;
                             done = Some(verify_reply(prepared, &challenge, &data.data)?);
                         }
                         _ => {}

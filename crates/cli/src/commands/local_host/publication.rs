@@ -351,7 +351,7 @@ fn restart(
 
 /// Local publications whose audience may include another person. An audience
 /// being removed remains excluded until its deletion is confirmed.
-pub(super) fn externally_shared_sessions(dir: &Path) -> Result<std::collections::HashSet<String>> {
+pub(crate) fn externally_shared_sessions(dir: &Path) -> Result<std::collections::HashSet<String>> {
     let conn = open(dir)?;
     let mut query = conn.prepare(
         "SELECT session_id, phase, audience, owner FROM publications WHERE phase != 'private'",

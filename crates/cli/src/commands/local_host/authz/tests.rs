@@ -16,6 +16,61 @@ const SESSION: &str = "3f1d2c9e-6f2a-4a53-9a0c-0c6d6f1d9b11";
 const JTI: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
+fn paired_message_operations_require_the_current_source_machine() {
+    let dir = private_dir();
+    let agent = Signer::new();
+    let machine = Signer::new();
+    let host = enroll(
+        dir.path(),
+        "owner",
+        &agent,
+        &[&format!("session.write:{SESSION}")],
+    )
+    .unwrap();
+    let now = store::now_secs();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .insert_session(
+            &sessions::LocalSession {
+                session_id: SESSION.into(),
+                agent: conversations_core::AgentKind::Claude,
+                cwd: "/work".into(),
+                resume_id: None,
+                launcher: Default::default(),
+                adk_statusline: false,
+            },
+            "signed_start",
+        )
+        .unwrap();
+    let message = |source_host: &str| {
+        let args = serde_json::json!({"session":SESSION,"source":SESSION,"source_host":source_host,"text":"hello","reply_to":null});
+        let jti = uuid::Uuid::new_v4().simple().to_string();
+        let payload = agent.op_payload(
+            &host,
+            "agent.paired.message",
+            SESSION,
+            &args.to_string(),
+            &jti,
+            now,
+            now + 60,
+        );
+        decide(dir.path(), &agent.sign_bytes(payload.as_bytes()), now).unwrap()
+    };
+    assert!(matches!(message(&machine.kid), Decision::Refused(_)));
+    store
+        .pair_machine(&machine.public, &agent.public, "machine", now)
+        .unwrap();
+    assert!(matches!(message(&host), Decision::Refused(_)));
+    let Decision::Execute(admitted) = message(&machine.kid) else {
+        panic!("paired message was refused");
+    };
+    store.unpair_machine(&machine.kid, now).unwrap();
+    assert!(store
+        .inbox_admit(&admitted, SESSION, &machine.kid, "hello", None, now)
+        .is_err());
+}
+
+#[test]
 fn migration_requires_source_read_and_destination_creation_authority_on_every_chunk() {
     use conversations_core::migration::{MigrationImport, MigrationManifest};
     let dir = private_dir();
@@ -653,10 +708,13 @@ fn a_v6_inbox_upgrades_in_place_and_keeps_its_ids_while_new_signers_get_their_ow
         Some(("received".into(), source.into()))
     );
     assert_eq!(
-        store.inbox_state(&alice.kid, SESSION, JTI).unwrap(),
+        store.inbox_state(&alice.kid, SESSION, JTI, None).unwrap(),
         "received"
     );
-    assert_eq!(store.inbox_state(&bob.kid, SESSION, JTI).unwrap(), "absent");
+    assert_eq!(
+        store.inbox_state(&bob.kid, SESSION, JTI, None).unwrap(),
+        "absent"
+    );
     let sent = store.send_get(SESSION, source, "k").unwrap().unwrap();
     assert_eq!(
         (
@@ -707,9 +765,12 @@ fn a_v6_inbox_upgrades_in_place_and_keeps_its_ids_while_new_signers_get_their_ow
         .inbox_admit(&op, source, &bob.kid, "from bob", None, now)
         .unwrap();
     assert_ne!(id, JTI);
-    assert_eq!(store.inbox_state(&bob.kid, SESSION, JTI).unwrap(), "queued");
     assert_eq!(
-        store.inbox_state(&alice.kid, SESSION, JTI).unwrap(),
+        store.inbox_state(&bob.kid, SESSION, JTI, None).unwrap(),
+        "queued"
+    );
+    assert_eq!(
+        store.inbox_state(&alice.kid, SESSION, JTI, None).unwrap(),
         "received"
     );
     let texts: Vec<String> = store

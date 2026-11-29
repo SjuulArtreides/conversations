@@ -181,8 +181,9 @@ Sessions the target host has published to other people remain in the
 existing server directory, subject to its sharing rules. Only the paired
 results have a verified machine identity. A server error can appear in `central_error` alongside results from paired machines.
 
-Delivery to an unpinned private recipient still requires a private message
-route. The setup below is for sessions on someone else's machine.
+For a private recipient on a paired machine, pass its session ID to
+`messages_send`. The sender verifies its route from signed machine directories.
+The same pairing covers replies, receipt and status. The setup below is for sessions on someone else's machine.
 
 For a message from **A to B**:
 

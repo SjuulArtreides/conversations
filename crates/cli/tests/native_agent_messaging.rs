@@ -166,6 +166,62 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     }
     assert_eq!(central.recorded.relay_requests(&c_id, "peer_challenge"), 0);
 
+    let mut recipient = b.mcp(T, false, &[]).await;
+    let sent = mcp.send_message(T, SECRET, "paired", None).await.unwrap();
+    let id = sent["id"].as_str().unwrap();
+    assert_eq!(sent["status"], "queued");
+    let retry = mcp.send_message(T, SECRET, "paired", None).await.unwrap();
+    assert_eq!(retry["id"], id);
+    assert_eq!(b.authz_count("SELECT COUNT(*) FROM agent_message_audit"), 1);
+    assert_eq!(
+        recipient.receive(&[]).await.unwrap()["messages"][0]["text"],
+        SECRET
+    );
+    recipient
+        .send_message(S, REPLY, "paired-reply", Some(id))
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp.receive(&[]).await.unwrap()["messages"][0]["text"],
+        REPLY
+    );
+    let status = mcp.status(id).await.unwrap();
+    assert_eq!(status["status"], "acknowledged");
+    assert_eq!(status["stale"], false);
+    let audit: (String, String, i64, String, String) = rusqlite::Connection::open(b.runtime.join("authz.db")).unwrap()
+        .query_row("SELECT source_machine,source_session,admitted_at,agent,cwd FROM agent_message_audit WHERE message_id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+    assert_eq!(audit.0, a_id);
+    assert_eq!(audit.1, S);
+    assert!(audit.2 > 0);
+    assert_eq!(audit.3, "claude");
+    assert_eq!(audit.4, b.work.to_str().unwrap());
+    for private in [SECRET, REPLY, T] {
+        assert!(central.recorded.containing(private).is_empty());
+    }
+    assert!(mcp.send_message(U, SECRET, "unpaired", None).await.is_err());
+    // A local publication change between admission and receipt withholds the
+    // queued text. The shared source also loses its private outbound route.
+    mcp.send_message(T, SECRET, "before-share", None)
+        .await
+        .unwrap();
+    let history = rusqlite::Connection::open(b.runtime.join("history.db")).unwrap();
+    history.execute("INSERT INTO publications(session_id,phase,rev,server,updated_at) VALUES(?1,'error',1,'fixture',1)", [T]).unwrap();
+    assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
+    assert!(recipient
+        .send_message(S, REPLY, "shared-source", None)
+        .await
+        .unwrap_err()
+        .contains("shared session"));
+    assert!(mcp
+        .send_message(T, SECRET, "shared-target", None)
+        .await
+        .is_err());
+    history
+        .execute("DELETE FROM publications WHERE session_id=?1", [T])
+        .unwrap();
+
+    recipient.close().await;
+
     let old_challenge = old_challenge.lock().unwrap().take().unwrap();
     *central.hostile.answer.lock().unwrap() = Some(Box::new(move |value| {
         if value["type"] == "peer_challenge" {
@@ -173,6 +229,8 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
         }
     }));
     let replayed = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert!(mcp.send_message(T, SECRET, "replayed", None).await.is_err());
+    assert_eq!(b.authz_count("SELECT COUNT(*) FROM agent_message_audit"), 2);
     *central.hostile.answer.lock().unwrap() = None;
     assert_eq!(replayed["sessions"], json!([]), "{replayed}");
     assert_eq!(
@@ -187,6 +245,8 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
         }
     }));
     let tampered = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert!(mcp.send_message(T, SECRET, "tampered", None).await.is_err());
+    assert_eq!(b.authz_count("SELECT COUNT(*) FROM agent_message_audit"), 2);
     *central.hostile.answer.lock().unwrap() = None;
     assert_eq!(tampered["sessions"], json!([]), "{tampered}");
     assert_eq!(
@@ -200,6 +260,11 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
 
     *central.hostile.reroute_peer.lock().unwrap() = Some((b_id.clone(), c_id.clone()));
     let redirected = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert!(mcp
+        .send_message(T, SECRET, "redirected", None)
+        .await
+        .is_err());
+    assert_eq!(b.authz_count("SELECT COUNT(*) FROM agent_message_audit"), 2);
     *central.hostile.reroute_peer.lock().unwrap() = None;
     assert_eq!(redirected["sessions"], json!([]), "{redirected}");
     assert_eq!(
@@ -215,6 +280,25 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     // Pairing spreads to existing peers, so add C only after the unpaired checks.
     a.cli(&["machine", "pair", &c_id]);
     c.cli(&["machine", "pair", &a_id]);
+    // Both hosts have a copy of T. Hiding B must not make the sender route
+    // a message intended for the previously discovered B to C.
+    c.authz_sql(&format!(
+        "INSERT INTO sessions(session_id, agent, cwd, launcher, origin, created_at, updated_at)
+         SELECT '{T}', agent, cwd, launcher, origin, created_at, updated_at FROM sessions WHERE session_id='{U}'"
+    ));
+    assert!(mcp
+        .send_message(T, SECRET, "duplicate", None)
+        .await
+        .unwrap_err()
+        .contains("multiple paired machines"));
+    b.stop().await;
+    assert!(mcp
+        .send_message(T, SECRET, "hidden-original", None)
+        .await
+        .unwrap_err()
+        .contains("previously confirmed"));
+    assert_eq!(c.authz_count("SELECT COUNT(*) FROM agent_inbox"), 0);
+    c.authz_sql(&format!("DELETE FROM sessions WHERE session_id='{T}'"));
     // Include archived rows and more than one wire page on C.
     let archived: Vec<_> = (0..8).map(|_| uuid::Uuid::new_v4().to_string()).collect();
     for id in &archived {
@@ -224,7 +308,6 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
              FROM sessions WHERE session_id = '{U}'"
         ));
     }
-    b.stop().await;
     let offline = mcp.tool("sessions_list", json!({})).await.unwrap();
     let rows = offline["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 9, "{offline}");
@@ -249,6 +332,8 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     *central.hostile.reroute_peer.lock().unwrap() = Some((a_id.clone(), c_id));
     b.cli(&["machine", "unpair", &a_id]);
     *central.hostile.reroute_peer.lock().unwrap() = None;
+    assert!(mcp.send_message(T, SECRET, "revoked", None).await.is_err());
+    assert_eq!(mcp.status(id).await.unwrap()["stale"], true);
     let revoked = mcp.tool("sessions_list", json!({})).await.unwrap();
     let rows = revoked["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 9, "{revoked}");
@@ -257,6 +342,53 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
         revoked["unreachable_machines"][0]["fingerprint"],
         machine["fingerprint"]
     );
+}
+
+/// Run with release binaries, each in a separate disposable runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires 0.74.x and discovery-only host binaries"]
+async fn mixed_paired_messaging_versions() {
+    for (version, variable) in [
+        ("0.74", "CONVERSATIONS_TEST_074_BIN"),
+        ("0.75", "CONVERSATIONS_TEST_DISCOVERY_BIN"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let central = start_central(&temp.path().join("central")).await;
+        let transport = json!({"candidate_ips": ["127.0.0.1"]});
+        let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+        let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+        b.binary = std::fs::canonicalize(std::env::var_os(variable).expect(variable)).unwrap();
+        a.start().await;
+        b.start().await;
+        a.start_session(S).await;
+        b.start_session(T).await;
+        a.cli(&["machine", "pair", &b.id()]);
+        b.cli(&["machine", "pair", &a.id()]);
+        let mut new = a.mcp(S, false, &[]).await;
+        let mut old = b.mcp(T, false, &[]).await;
+        let forward = new
+            .send_message(T, SECRET, "forward", None)
+            .await
+            .unwrap_err();
+        let reverse = old
+            .send_message(S, REPLY, "reverse", None)
+            .await
+            .unwrap_err();
+        if version == "0.75" {
+            assert!(
+                forward.contains("does not support paired-machine messaging"),
+                "{forward}"
+            );
+        } else {
+            assert!(
+                forward.contains("verified paired-machine directory"),
+                "{forward}"
+            );
+        }
+        assert!(reverse.contains("not paired"), "{reverse}");
+        assert_eq!(b.authz_count("SELECT COUNT(*) FROM agent_inbox"), 0);
+        assert_eq!(a.authz_count("SELECT COUNT(*) FROM agent_inbox"), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

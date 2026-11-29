@@ -233,6 +233,7 @@ pub enum Operation {
     /// `source_host` is the id of the sender's own host, which a reply to this
     /// message must be addressed to before it can acknowledge it.
     AgentMessage {
+        paired: bool,
         session: String,
         source: String,
         source_host: String,
@@ -275,6 +276,7 @@ pub enum Operation {
     /// (its `jti`) is in the recipient host's inbox, and in which state.
     /// Read-only; answered in the host-signed result.
     AgentStatus {
+        source: Option<String>,
         session: String,
         message: String,
     },
@@ -854,6 +856,8 @@ struct AgentMessageArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentStatusArgs {
+    #[serde(default)]
+    source: Option<String>,
     session: String,
     message: String,
 }
@@ -1039,6 +1043,8 @@ pub fn channel_only(op: &str) -> bool {
             | "publication.unshare"
             | "publication.status"
             | "agent.message"
+            | "agent.paired.message"
+            | "agent.paired.status"
             | "agent.status"
             | "passkey.enroll_start"
             | "passkey.pending"
@@ -1633,18 +1639,26 @@ pub fn verify_as(
                 text: a.text,
             }))
         }
-        "agent.status" => {
+        "agent.status" | "agent.paired.status" => {
             let envelope: Envelope<AgentStatusArgs> = expect.envelope()?;
             check_session(&envelope.sess, &envelope.args.session)?;
-            if !valid_jti(&envelope.args.message) {
+            if !valid_jti(&envelope.args.message)
+                || (peek.op == "agent.paired.status") != envelope.args.source.is_some()
+                || envelope
+                    .args
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| !valid_session_id(source))
+            {
                 return Err(Reject::BadIdentifier("message id"));
             }
             Ok(verified(envelope, frame, |a| Operation::AgentStatus {
+                source: a.source,
                 session: a.session,
                 message: a.message,
             }))
         }
-        "agent.message" => {
+        "agent.message" | "agent.paired.message" => {
             let envelope: Envelope<AgentMessageArgs> = expect.envelope()?;
             check_session(&envelope.sess, &envelope.args.session)?;
             let a = &envelope.args;
@@ -1658,6 +1672,7 @@ pub fn verify_as(
                 return Err(Reject::Malformed("text".into()));
             }
             Ok(verified(envelope, frame, |a| Operation::AgentMessage {
+                paired: peek.op == "agent.paired.message",
                 session: a.session,
                 source: a.source,
                 source_host: a.source_host,

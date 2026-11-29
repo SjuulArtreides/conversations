@@ -148,17 +148,21 @@ people use the existing shared directory.
 Text an agent reads can steer it into using its tools (prompt injection). That
 agent can list sessions and read their titles and directories on your paired
 machines today. Full pairing trust also permits messaging and starting a
-session in any directory the paired host can access, with any brief. The
-discovery feature adds no new message route or remote handoff tool. Pair only
-machines you trust with all of this access.
+session in any directory the paired host can access, with any brief. The MCP
+tools expose paired discovery and messaging. Handoffs still start locally. Pair
+only machines you trust with all of this access.
 
 ## Messages between your machines
 
-An agent can message a session on any paired machine without anyone pinning
-that session. When the session isn't known locally, the server says which
-machine runs it, and the message goes there only if that machine is paired.
-If the server is wrong, the message reaches another of your paired machines,
-which refuses a session it doesn't have.
+Use the session ID from `sessions_list` with `messages_send`. The sender asks
+the paired hosts for their signed directories and sends the text over the
+encrypted channel to the host that confirmed the ID. The receiving host records
+the source machine and session, time, recipient agent and working directory.
+Use `messages_receive` to read it, `reply_to` to answer and `messages_status`
+to check delivery. Both hosts need paired messaging support. A discovery-only
+host can list its sessions but answers that it does not support paired
+messaging. A 0.74.x host cannot provide a verified directory. If two machines
+confirm the same session ID, the sender refuses the ambiguous route.
 
 ## Unpair
 

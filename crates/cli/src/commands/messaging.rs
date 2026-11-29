@@ -210,6 +210,8 @@ impl MessagingClient {
         let paired =
             tokio::task::spawn_blocking(move || Store::open(&dir)?.paired_machines()).await??;
         if paired.is_empty()
+            || super::local_host::publication::externally_shared_sessions(&self.local_dir)?
+                .contains(&self.session)
             || !agent_link::source_registered(&self.local_dir, &self.session)
                 .await
                 .unwrap_or(false)
@@ -250,6 +252,11 @@ impl MessagingClient {
             let fingerprint = machines::fingerprint(&machine.host_id);
             match result {
                 Ok(rows) => {
+                    Store::open(&self.local_dir)?.remember_session_routes(
+                        &self.session,
+                        &machine.host_id,
+                        rows.iter().filter_map(|row| row["session_id"].as_str()),
+                    )?;
                     reachable.push(json!({ "label": machine.label, "fingerprint": fingerprint }));
                     sessions.extend(rows);
                 }
@@ -314,7 +321,7 @@ impl MessagingClient {
             link::source_registered(&self.local_dir, &self.session).await?,
             "this session is not registered with the local host; messages are signed only for managed sessions"
         );
-        self.route_to_paired_machine(&target).await;
+        let machine = self.route_to_paired_machine(&target).await?;
         let now = super::local_host::authz::store::now_secs;
         let begin = link::begin_send(
             &self.local_dir,
@@ -324,6 +331,7 @@ impl MessagingClient {
             reply_to.as_deref(),
             &idem,
             now(),
+            machine.as_ref(),
         )?;
         match begin {
             link::Begin::Done(row) => Ok(json!({
@@ -349,6 +357,11 @@ impl MessagingClient {
                             "recipient_session_id": target, "note": state_note(&state),
                         }))
                     }
+                    "refused"
+                        if detail.as_deref() == Some("unknown operation") && machine.is_some() =>
+                    {
+                        bail!("the paired target does not support paired-machine messaging; update its Conversations host")
+                    }
                     other => bail!(
                         "the recipient host answered `{other}`{}",
                         detail.map(|d| format!(": {d}")).unwrap_or_default()
@@ -358,57 +371,68 @@ impl MessagingClient {
         }
     }
 
-    /// A recipient not pinned here is routed to the paired machine the server
-    /// says runs it. The claim chooses only among machines the owner paired, so
-    /// a false one reaches another of the owner's machines, which refuses a
-    /// session it does not have. Best effort: without a route the send reports
-    /// the recipient as not paired.
-    async fn route_to_paired_machine(&self, target: &str) {
-        use super::local_host::authz::{self, store::Store};
-        let dir = self.local_dir.clone();
-        let target_owned = target.to_owned();
-        let pinned = tokio::task::spawn_blocking(move || -> Result<bool> {
-            authz::ensure_dir(&dir)?;
-            let store = Store::open(&dir)?;
-            Ok(store.target(&target_owned)?.is_some() || store.paired_machines()?.is_empty())
-        })
-        .await;
-        if !matches!(pinned, Ok(Ok(false))) {
-            return;
-        }
-        let Ok(mut url) = self.origin.join("api/sessions/") else {
-            return;
-        };
-        url.path_segments_mut()
-            .map(|mut s| {
-                s.pop_if_empty().push(target);
-            })
-            .ok();
-        let mut request = self.http.get(url);
-        if let Some(cookie) = &self.cookie {
-            request = request.header(reqwest::header::COOKIE, cookie);
-        }
-        let Ok(response) = request.send().await else {
-            return;
-        };
-        let Ok(session) = response.json::<Value>().await else {
-            return;
-        };
-        let Some(host_id) = session["publication"]["host_id"]
-            .as_str()
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let (dir, target) = (self.local_dir.clone(), target.to_owned());
-        let _ = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut store = Store::open(&dir)?;
-            if let Some(machine) = store.paired_machine(&host_id)? {
-                store.target_add(&target, &machine.host_id, &machine.host_key, &machine.label)?;
+    /// Resolve private recipients exclusively from host-authenticated directories.
+    async fn route_to_paired_machine(
+        &self,
+        target: &str,
+    ) -> Result<Option<super::local_host::authz::store::PairedMachine>> {
+        use super::local_host::{authz::store::Store, machines, private_peer, publication};
+        let store = Store::open(&self.local_dir)?;
+        let paired = store.paired_machines()?;
+        let pin = store.target(target)?;
+        if let Some((host, _, _)) = &pin {
+            anyhow::ensure!(
+                !store.machine_unpaired(host)?,
+                "the recipient machine has been unpaired"
+            );
+            if !paired.iter().any(|machine| &machine.host_id == host) {
+                return Ok(None);
             }
-            Ok(())
-        })
+        }
+        if paired.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !publication::externally_shared_sessions(&self.local_dir)?.contains(&self.session),
+            "a shared session cannot use paired-machine messaging"
+        );
+        let relay = private_peer::Relay {
+            http: &self.http,
+            origin: &self.origin,
+            cookie: self.cookie.as_deref(),
+        };
+        let answers = futures::future::join_all(paired.iter().map(|machine| {
+            machines::discover_sessions(&relay, &self.local_dir, machine, &self.session)
+        }))
         .await;
+        let mut matches = paired
+            .into_iter()
+            .zip(answers)
+            .filter_map(|(machine, answer)| {
+                answer
+                    .ok()?
+                    .iter()
+                    .any(|row| row["session_id"] == target)
+                    .then_some(machine)
+            });
+        let machine = matches
+            .next()
+            .context("recipient was not found in a verified paired-machine directory")?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "multiple paired machines claim this recipient"
+        );
+        anyhow::ensure!(
+            pin.is_none_or(|(host, _, _)| host == machine.host_id),
+            "verified recipient conflicts with the existing session pin"
+        );
+        let mut store = Store::open(&self.local_dir)?;
+        store.remember_session_routes(&self.session, &machine.host_id, std::iter::once(target))?;
+        anyhow::ensure!(
+            !store.conflicting_session_route(&self.session, target, &machine.host_id)?,
+            "another machine previously confirmed this recipient for this source session"
+        );
+        Ok(Some(machine))
     }
 
     /// Send one prepared (already signed, already stored) request to its pinned
@@ -419,6 +443,11 @@ impl MessagingClient {
         prepared: &super::local_host::agent_link::Prepared,
     ) -> Result<(String, Option<String>)> {
         use super::local_host::{private_peer, settings::Settings};
+        if prepared.is_paired_message() {
+            anyhow::ensure!(super::local_host::agent_link::source_registered(&self.local_dir, &self.session).await?
+                && !super::local_host::publication::externally_shared_sessions(&self.local_dir)?.contains(&self.session),
+                "paired messaging requires a registered source session that is not externally shared");
+        }
         let transport = Settings::load(&self.local_dir)?.transport;
         let relay = private_peer::Relay {
             http: &self.http,

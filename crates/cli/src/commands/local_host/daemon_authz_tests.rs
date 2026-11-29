@@ -5895,7 +5895,7 @@ exit 0
         now: i64,
     ) -> crate::commands::local_host::agent_link::Prepared {
         use crate::commands::local_host::agent_link::{begin_send, Begin};
-        match begin_send(dir, B, A, text, None, idem, now).unwrap() {
+        match begin_send(dir, B, A, text, None, idem, now, None).unwrap() {
             Begin::Post(prepared) => prepared,
             _ => panic!("expected a fresh envelope"),
         }
@@ -6085,7 +6085,7 @@ exit 0
                 .unwrap();
             let state = Store::open(receiver.dir())
                 .unwrap()
-                .inbox_state(&row("k2").kid, A, &stored_jti(sender.dir(), "k2"))
+                .inbox_state(&row("k2").kid, A, &stored_jti(sender.dir(), "k2"), None)
                 .unwrap();
             assert_eq!(state, "received");
 
