@@ -697,6 +697,54 @@ pub fn mark_paired_started(
     open(dir)?.paired_start_send_settle(source, host_id, idem, state, detail)
 }
 
+/// Resolve the paired send row for a child UUID, used by `sessions_end` to
+/// route the end request to the machine the start went to.
+pub fn paired_start_by_child(dir: &Path, child: &str) -> Result<Option<PairedStartSendRow>> {
+    open(dir)?.paired_start_send_by_child(child)
+}
+
+/// A FRESH signed `agent.paired.end` for a child this source previously
+/// started on `machine`. The envelope travels on the private channel; the
+/// target's `authority_denial` re-checks the pairing, the recorded start and
+/// the guest-typing rule.
+pub fn prepare_paired_end(
+    dir: &Path,
+    machine: &PairedMachine,
+    source: &str,
+    child: &str,
+    now: i64,
+) -> Result<Prepared> {
+    let mut store = open(dir)?;
+    ensure!(
+        store.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
+        "machine pairing changed since discovery"
+    );
+    let args = serde_json::json!({
+        "session": child,
+        "source": source,
+        "source_host": store.host_id()?,
+    });
+    let jti = uuid::Uuid::new_v4().simple().to_string();
+    let (kid, payload, sig) = sign_op_for(
+        &mut store,
+        &machine.host_id,
+        child,
+        "agent.paired.end",
+        args,
+        &jti,
+        now,
+        60,
+    )?;
+    Ok(Prepared {
+        message_id: jti,
+        host_id: machine.host_id.clone(),
+        host_key: machine.host_key.clone(),
+        kid,
+        payload,
+        sig,
+    })
+}
+
 /// What a status request for message `id` of `session` should consult.
 pub enum Lookup {
     /// A message `session` received: this host's own inbox record.

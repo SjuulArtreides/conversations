@@ -191,6 +191,7 @@ pub fn finish(dir: &Path, op: &Verified, outcome: &Result<()>) -> Result<()> {
                 Operation::MachinePair { .. } => "paired",
                 Operation::MachineUnpair => "unpaired",
                 Operation::PairedAgentStart { .. } => "started",
+                Operation::PairedAgentEnd { .. } => "ended",
                 _ => "started",
             }),
         ),

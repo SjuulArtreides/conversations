@@ -427,6 +427,15 @@ pub enum Operation {
         idem: String,
         model: Option<conversations_core::messaging::HandoffModel>,
     },
+    /// End the session this paired machine's source session previously started
+    /// here. Authority is the matching `paired_session_starts` row, re-checked
+    /// just before the effect. A guest-writable target session is never endable
+    /// through this route. Private channel only.
+    PairedAgentEnd {
+        session: String,
+        source: String,
+        source_host: String,
+    },
     /// Host-scoped: pair another of the owner's machines here with full
     /// control. `host_key` is the machine's identity key, vouched for by the
     /// signer, and `card` the statement it signed naming its agent key. Only a
@@ -474,6 +483,7 @@ impl Operation {
             Self::MigrationExport { session, .. }
             | Self::SessionStart { session, .. }
             | Self::PairedAgentStart { session, .. }
+            | Self::PairedAgentEnd { session, .. }
             | Self::SessionReopen { session }
             | Self::SessionRename { session, .. }
             | Self::CommunicationsList { session, .. }
@@ -572,6 +582,7 @@ impl Operation {
             | Self::SessionResize { .. }
             | Self::SessionRepaint { .. }
             | Self::SessionEnd { .. }
+            | Self::PairedAgentEnd { .. }
             | Self::SessionPasteImage { .. }
             | Self::SessionSendFiles { .. }
             | Self::AgentStatus { .. } => Cap::SessionWrite,
@@ -883,6 +894,14 @@ struct AgentMessageArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PairedEndArgs {
+    session: String,
+    source: String,
+    source_host: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PairedStartArgs {
     session: String,
     source: String,
@@ -1106,6 +1125,7 @@ pub fn channel_only(op: &str) -> bool {
             | "agent.message"
             | "agent.paired.message"
             | "agent.paired.start"
+            | "agent.paired.end"
             | "agent.paired.status"
             | "agent.status"
             | "passkey.enroll_start"
@@ -1779,6 +1799,22 @@ pub fn verify_as(
                 cwd: a.cwd,
                 idem: a.idem,
                 model: a.model,
+            }))
+        }
+        "agent.paired.end" => {
+            let envelope: Envelope<PairedEndArgs> = expect.envelope()?;
+            check_session(&envelope.sess, &envelope.args.session)?;
+            let a = &envelope.args;
+            if !valid_session_id(&a.source) || !valid_key_id(&a.source_host) {
+                return Err(Reject::BadIdentifier("source or source host"));
+            }
+            if a.source == a.session {
+                return Err(Reject::Malformed("source equals target".into()));
+            }
+            Ok(verified(envelope, frame, |a| Operation::PairedAgentEnd {
+                session: a.session,
+                source: a.source,
+                source_host: a.source_host,
             }))
         }
         "agent.message" | "agent.paired.message" => {
@@ -2641,6 +2677,7 @@ mod tests {
             ("agent.status", s, format!(r#""session":"{s}","message":"{JTI}""#), Cap::SessionWrite, false),
             ("agent.message", s, format!(r#""session":"{s}","source":"{other}","source_host":"{kid}","text":"hi","reply_to":null"#), Cap::SessionWrite, false),
             ("agent.paired.start", s, format!(r#""session":"{s}","source":"{other}","source_host":"{kid}","agent":"claude","brief":"work on the poem","idem":"start-1""#), Cap::SessionStart, false),
+            ("agent.paired.end", s, format!(r#""session":"{s}","source":"{other}","source_host":"{kid}""#), Cap::SessionWrite, false),
             ("session.resize", s, format!(r#""session":"{s}","ch":"{ch}","seq":1,"cols":80,"rows":24"#), Cap::SessionWrite, true),
             ("session.repaint", s, format!(r#""session":"{s}""#), Cap::SessionWrite, true),
             ("session.paste_image", s, format!(r#""session":"{s}","transfer":"{ch}","mime":"image/png","size":10,"sha256":"{sha}""#), Cap::SessionWrite, false),

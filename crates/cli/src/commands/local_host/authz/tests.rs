@@ -178,6 +178,104 @@ fn paired_agent_start_requires_a_currently_paired_source_machine() {
 }
 
 #[test]
+fn paired_agent_end_requires_the_source_that_started_the_child() {
+    let dir = private_dir();
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406283";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1003";
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    Store::open(dir.path())
+        .unwrap()
+        .paired_start_reserve(
+            &machine_identity.kid,
+            source,
+            "idem",
+            child,
+            "claude",
+            "/tmp",
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    // The authority recheck on an end requires the child session to exist in
+    // the sessions table (see `unknown_session`): a real launch would have
+    // inserted it via `record_paired_started`.
+    Store::open(dir.path())
+        .unwrap()
+        .insert_session(
+            &sessions::LocalSession {
+                session_id: child.into(),
+                agent: conversations_core::AgentKind::Claude,
+                cwd: "/tmp".into(),
+                resume_id: None,
+                launcher: conversations_core::AgentLauncher::default(),
+                adk_statusline: false,
+            },
+            "signed_start",
+        )
+        .unwrap();
+    let end = |signer: &Signer, source_host: &str, source_sess: &str, jti: &str| {
+        let args = serde_json::json!({
+            "session": child,
+            "source": source_sess,
+            "source_host": source_host,
+        });
+        let payload = signer.op_payload(
+            &host,
+            "agent.paired.end",
+            child,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(dir.path(), &signer.sign_bytes(payload.as_bytes()), now).unwrap()
+    };
+    let jti = |n: u8| {
+        format!(
+            "{n:02x}{}",
+            "00000000000000000000000000000000".get(2..).unwrap()
+        )
+    };
+    // Unpaired owner credential has no paired-end authority.
+    assert!(matches!(
+        end(&owner, &machine_identity.kid, source, &jti(1)),
+        Decision::Refused(_)
+    ));
+    // The paired machine claiming the wrong source session is refused.
+    let other_source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1004";
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, other_source, &jti(2)),
+        Decision::Refused(_)
+    ));
+    // The real originator is admitted.
+    let Decision::Execute(_) = end(&machine_agent, &machine_identity.kid, source, &jti(3)) else {
+        panic!("paired end was refused for the real originator");
+    };
+    // After unpair the same originator is refused again.
+    Store::open(dir.path())
+        .unwrap()
+        .unpair_machine(&machine_identity.kid, now)
+        .unwrap();
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, source, &jti(4)),
+        Decision::Refused(_)
+    ));
+}
+
+#[test]
 fn migration_requires_source_read_and_destination_creation_authority_on_every_chunk() {
     use conversations_core::migration::{MigrationImport, MigrationManifest};
     let dir = private_dir();

@@ -1005,7 +1005,41 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     // Clean the fake guest grant up: the rest of the test wants the normal rule.
     a.authz_sql("DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';");
 
-    // 7. Unpair on B: a paired start is refused from A, even if A's local
+    // 7. sessions_end on a paired-started child routes to the target over the
+    // private channel. The target records a journal entry for the signed
+    // end; a session this source never started is refused.
+    let ended = mcp
+        .tool("sessions_end", json!({ "session_id": child }))
+        .await
+        .unwrap();
+    assert_eq!(ended["status"], "ending", "{ended}");
+    assert_eq!(ended["machine"], machine_label);
+    let end_journaled: i64 = rusqlite::Connection::open_with_flags(
+        b.runtime.join("authz.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT COUNT(*) FROM op_journal WHERE cap='session.write' AND state IN ('dispatching','done')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert!(end_journaled >= 1, "the paired end was not journaled on B");
+    // A random UUID that this source never started is refused: it is not in
+    // paired_start_sends, so the end goes to the local socket path and fails
+    // because the local host has no such registered session.
+    let stranger = uuid::Uuid::new_v4().hyphenated().to_string();
+    let stranger_err = mcp
+        .tool("sessions_end", json!({ "session_id": stranger }))
+        .await
+        .unwrap_err();
+    assert!(
+        !stranger_err.is_empty(),
+        "ending an unknown session must fail"
+    );
+
+    // 8. Unpair on B: a paired start is refused from A, even if A's local
     // pairing is still there (because the notification from B never arrived).
     b.cli(&["machine", "unpair", "--yes", &a_id]);
     let after_unpair = mcp

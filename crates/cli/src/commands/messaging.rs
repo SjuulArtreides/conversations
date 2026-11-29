@@ -749,16 +749,30 @@ impl MessagingClient {
     }
 
     async fn local_end(&self, body: Option<Value>) -> Result<Value> {
+        use super::local_host::agent_link as link;
         use super::local_host::protocol::{ClientMessage, ServerMessage};
         let body = body.context("missing end body")?;
         let session_id = body["session_id"]
             .as_str()
-            .context("session_id is required")?;
+            .context("session_id is required")?
+            .to_owned();
+        // If this child was started on a paired machine, route the end through
+        // the private channel instead of the local socket. The target
+        // re-checks the pairing and the recorded start.
+        let dir = self.local_dir.clone();
+        let session_for_lookup = session_id.clone();
+        let paired = tokio::task::spawn_blocking(move || {
+            link::paired_start_by_child(&dir, &session_for_lookup)
+        })
+        .await??;
+        if let Some(row) = paired {
+            return self.remote_end(session_id, row).await;
+        }
         match super::local_host::request(
             &self.local_dir,
             ClientMessage::EndHandoff {
                 source: self.session.clone(),
-                session_id: session_id.into(),
+                session_id: session_id.clone(),
             },
         )
         .await?
@@ -769,6 +783,77 @@ impl MessagingClient {
             } => Ok(json!({"session_id":session_id,"status":status,"host_notified":host_notified})),
             ServerMessage::Error { message } => bail!("{message}"),
             _ => bail!("unexpected local end response"),
+        }
+    }
+
+    /// End a child that this session started on a paired machine. The
+    /// source-side `paired_tools_allowed` check runs here before signing.
+    async fn remote_end(
+        &self,
+        session_id: String,
+        row: super::local_host::authz::store::PairedStartSendRow,
+    ) -> Result<Value> {
+        use super::local_host::{
+            agent_link as link,
+            authz::store::{now_secs, Store},
+            private_peer,
+            settings::Settings,
+        };
+        {
+            let dir = self.local_dir.clone();
+            let source = self.session.clone();
+            tokio::task::spawn_blocking(move || Store::open(&dir)?.require_paired_tools(&source))
+                .await??;
+        }
+        let machine = {
+            let dir = self.local_dir.clone();
+            let host_id = row.host_id.clone();
+            tokio::task::spawn_blocking(move || {
+                Store::open(&dir)?
+                    .paired_machine(&host_id)?
+                    .context("the paired machine is no longer paired")
+            })
+            .await??
+        };
+        let prepared = {
+            let dir = self.local_dir.clone();
+            let source = self.session.clone();
+            let child = session_id.clone();
+            let machine = machine.clone();
+            tokio::task::spawn_blocking(move || {
+                link::prepare_paired_end(&dir, &machine, &source, &child, now_secs())
+            })
+            .await??
+        };
+        let transport = Settings::load(&self.local_dir)?.transport;
+        let relay = private_peer::Relay {
+            http: &self.http,
+            origin: &self.origin,
+            cookie: self.cookie.as_deref(),
+        };
+        let (status, detail) =
+            private_peer::exchange(&relay, &self.local_dir, &prepared, &transport)
+                .await
+                .context(
+                    "no signed answer: the paired end may or may not have taken effect; retry",
+                )?;
+        match status.as_str() {
+            "executed" | "replayed" => Ok(json!({
+                "session_id": session_id,
+                "status": "ending",
+                "host_notified": true,
+                "machine": machine.label,
+            })),
+            "refused" if detail.as_deref() == Some("unknown operation") => bail!(
+                "the paired target does not support paired-machine session end; update its Conversations host"
+            ),
+            other => {
+                let reason = detail
+                    .as_deref()
+                    .map(|d| format!("{other}: {d}"))
+                    .unwrap_or_else(|| other.to_owned());
+                bail!("the paired target refused the end ({reason})")
+            }
         }
     }
 

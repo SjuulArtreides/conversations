@@ -211,7 +211,7 @@ impl MessagingMcp {
     }
 
     #[tool(
-        description = "Start a new coding session as a handoff. By default the child runs on THIS machine through the local host socket. Set `machine` (label or fingerprint from sessions_list) to start the child on one of your paired machines instead; the target host validates the working directory and uses its own settings. Supply an explicit brief and reuse the idempotency key for retries. The source stays open. Cannot start sessions on machines you have not paired, and remote agents cannot request it. Optional model and variant select the child model. OpenCode startup is confirmed by its local plugin; poll starting with the same key, and never create a replacement after an uncertain result. Ending a paired-machine child is not available in this version."
+        description = "Start a new coding session as a handoff. By default the child runs on THIS machine through the local host socket. Set `machine` (label or fingerprint from sessions_list) to start the child on one of your paired machines instead; the target host validates the working directory and uses its own settings. Supply an explicit brief and reuse the idempotency key for retries. The source stays open. Cannot start sessions on machines you have not paired, and remote agents cannot request it. Optional model and variant select the child model. OpenCode startup is confirmed by its local plugin; poll starting with the same key, and never create a replacement after an uncertain result. Use sessions_end on the returned session_id to stop the child; paired-machine children are ended on that machine through the same private channel."
     )]
     async fn sessions_handoff(
         &self,
@@ -262,7 +262,7 @@ impl MessagingMcp {
     }
 
     #[tool(
-        description = "End a coding session that this session started with sessions_handoff. Only your own handoff children qualify; other sessions, including ones sharing your project, are refused. Asks your active host to stop the agent the same way as the web End session button, interrupting any work in progress. The transcript is kept. Fails without changing anything when no host is connected. A child running on another, superseded host is not stopped. Calling it again is safe; follow next_action.",
+        description = "End a coding session that this session started with sessions_handoff. Only your own handoff children qualify; other sessions, including ones sharing your project, are refused. Children started on a paired machine (handoff with `machine`) are ended on that paired machine over the private channel; children on this machine are ended through the local host socket. Asks the host to stop the agent the same way as the web End session button, interrupting any work in progress. The transcript is kept. Fails without changing anything when no host is reachable. Calling it again is safe; follow next_action.",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     async fn sessions_end(

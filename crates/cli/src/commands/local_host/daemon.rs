@@ -3071,6 +3071,11 @@ async fn execute_signed_operation(
             .map(|state| status_detail = Some(state)),
         authz::envelope::Operation::SessionStart { .. } => start_signed(host, &op).await,
         authz::envelope::Operation::PairedAgentStart { .. } => paired_start_signed(host, &op).await,
+        authz::envelope::Operation::PairedAgentEnd { session, .. } => {
+            end_signed(host, &op, session).await.map(|()| {
+                status_detail = Some(super::protocol::TERMINAL_EXITED.into());
+            })
+        }
         authz::envelope::Operation::SessionReopen { .. } => reopen_signed(host, &op).await,
         authz::envelope::Operation::LinearUnlink { .. } => {
             let (dir, op) = (host.dir.clone(), op.clone());

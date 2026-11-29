@@ -965,6 +965,38 @@ fn authority_denial(
             ));
         }
     }
+    if let Operation::PairedAgentEnd {
+        session,
+        source,
+        source_host,
+    } = &op.op
+    {
+        // The signer must be the currently paired machine whose `source_host` it
+        // claims AND must have originally started this session from `source`.
+        // A guest-writable target session is never endable through this route.
+        let paired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid=?1 AND unpaired_at IS NULL AND host_id=?2)",
+            params![cred_id, source_host], |row| row.get(0))?;
+        if via_delegation || !paired {
+            return Ok(Some(
+                "only a currently paired machine may end a session it started here",
+            ));
+        }
+        let originated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_session_starts
+             WHERE child_session_id=?1 AND source_host=?2 AND source_session=?3)",
+            params![session, source_host, source],
+            |row| row.get(0),
+        )?;
+        if !originated {
+            return Ok(Some(
+                "this paired machine did not start the session it names",
+            ));
+        }
+        if !paired_tools_allowed(tx, session, now)? {
+            return Ok(Some("recipient session allows guest typing"));
+        }
+    }
     if matches!(op.op, Operation::SessionRename { .. }) || op.op.owner_metadata() {
         match credential_allows(tx, cred_id, op.op.capability(), via_delegation)? {
             Ok(Kind::Owner) => {}
@@ -4308,6 +4340,35 @@ impl Store {
                         agent: r.get(4)?,
                         cwd: r.get(5)?,
                         admitted_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Fetch this host's row for a paired start it requested by the signed
+    /// child session UUID; used to route `sessions_end` for a child that was
+    /// started on a paired machine.
+    pub fn paired_start_send_by_child(&self, child: &str) -> Result<Option<PairedStartSendRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_session,host_id,idem,request_sha256,child_session_id,payload,sig,kid,exp,state,detail
+                 FROM paired_start_sends WHERE child_session_id=?1",
+                params![child],
+                |r| {
+                    Ok(PairedStartSendRow {
+                        source_session: r.get(0)?,
+                        host_id: r.get(1)?,
+                        idem: r.get(2)?,
+                        request_sha256: r.get(3)?,
+                        child: r.get(4)?,
+                        payload: r.get(5)?,
+                        sig: r.get(6)?,
+                        kid: r.get(7)?,
+                        exp: r.get(8)?,
+                        state: r.get(9)?,
+                        detail: r.get(10)?,
                     })
                 },
             )
