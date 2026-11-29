@@ -140,9 +140,12 @@ it("reports an uncertain final receipt without retrying or resuming", async () =
   expect(hostControl.endSession).not.toHaveBeenCalled();
 });
 
-it("overlaps source reads with ordered writes for a multi-megabyte legacy transfer", async () => {
+it.each(["source", "destination"])("copies a multi-megabyte transcript when the %s uses the legacy window", async (olderHost) => {
   vi.useFakeTimers();
   try {
+    vi.mocked(hostControl.migrationWindow)
+      .mockResolvedValueOnce(olderHost === "source" ? 1 : 48)
+      .mockResolvedValueOnce(olderHost === "destination" ? 1 : 48);
     const size = 4_872_462;
     const chunkSize = 6 * 1024;
     const count = Math.ceil(size / chunkSize);
