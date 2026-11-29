@@ -171,9 +171,10 @@ encrypted channel to the host that confirmed the ID. The receiving host records
 the source machine and session, time, recipient agent and working directory.
 Use `messages_receive` to read it, `reply_to` to answer and `messages_status`
 to check delivery. Both hosts need paired messaging support. A discovery-only
-host can list its sessions but answers that it does not support paired
-messaging. A 0.74.x host cannot provide a verified directory. If two machines
-confirm the same session ID, the sender refuses the ambiguous route.
+0.76.x host can list its sessions but answers that it does not support paired
+messaging. Hosts running 0.74.x or 0.75.x cannot provide a verified
+directory. If two machines confirm the same session ID, the sender refuses
+the ambiguous route.
 
 ## Unpair
 

@@ -419,7 +419,7 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
 async fn mixed_paired_messaging_versions() {
     for (version, variable) in [
         ("0.74", "CONVERSATIONS_TEST_074_BIN"),
-        ("0.75", "CONVERSATIONS_TEST_DISCOVERY_BIN"),
+        ("0.76", "CONVERSATIONS_TEST_DISCOVERY_BIN"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let central = start_central(&temp.path().join("central")).await;
@@ -427,6 +427,13 @@ async fn mixed_paired_messaging_versions() {
         let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
         let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport);
         b.binary = std::fs::canonicalize(std::env::var_os(variable).expect(variable)).unwrap();
+        let build = b.command().arg("--version").output().unwrap();
+        assert!(build.status.success());
+        assert!(
+            String::from_utf8_lossy(&build.stdout)
+                .starts_with(&format!("conversations {version}.")),
+            "{variable} must contain the {version}.x release"
+        );
         a.start().await;
         b.start().await;
         a.start_session(S).await;
@@ -443,7 +450,7 @@ async fn mixed_paired_messaging_versions() {
             .send_message(S, REPLY, "reverse", None)
             .await
             .unwrap_err();
-        if version == "0.75" {
+        if version == "0.76" {
             assert!(
                 forward.contains("does not support paired-machine messaging"),
                 "{forward}"
