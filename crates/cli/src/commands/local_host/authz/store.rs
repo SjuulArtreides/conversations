@@ -899,8 +899,8 @@ pub(super) fn current(
         return Ok(Err(reason));
     }
     // A failed start may already have removed its provisional session record.
-    // Start and reopen are admitted on host-wide authority alone.
-    if !op.op.capability().creates_sessions()
+    // Reopen still requires the existing session at revalidation.
+    if op.op.capability() != Cap::SessionStart
         && !op.op.capability().host_scoped()
         && !op.is_listing()
         && !op.op.global_owner_metadata()
