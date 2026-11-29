@@ -596,7 +596,8 @@ impl Cmux {
         launch: &Launch,
         diagnostic: Option<&Path>,
     ) -> Result<()> {
-        self.launch_with_authority(runtime_dir, launch, diagnostic, None).await
+        self.launch_with_authority(runtime_dir, launch, diagnostic, None)
+            .await
     }
 
     pub(super) async fn launch_with_authority(

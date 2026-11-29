@@ -167,10 +167,15 @@ impl Store {
             if !store.insert_imported_session_row(session, "native")? {
                 return Ok(false);
             }
-            store.conn.execute(
-                "INSERT INTO pending_migrations(session_id) VALUES(?1)",
-                [&session.session_id],
-            )?;
+            // Publish the marker before committing the imported session. Readers
+            // only consult it for a committed native import.
+            let marker = store
+                .migration_marker(&session.session_id)
+                .context("invalid migration session ID")?;
+            let file = tempfile::NamedTempFile::new_in(&store.dir)?;
+            file.as_file().sync_all()?;
+            file.persist(marker)?;
+            std::fs::File::open(&store.dir)?.sync_all()?;
             Ok(true)
         })
     }
@@ -186,17 +191,26 @@ impl Store {
         Ok(true)
     }
 
+    fn migration_marker(&self, id: &str) -> Option<std::path::PathBuf> {
+        valid_session_id(id).then(|| self.dir.join(format!("migration-pending-{id}")))
+    }
+
     pub(in super::super) fn pending_migration(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_migrations WHERE session_id=?1)",
-            [id],
-            |row| row.get(0),
-        )?)
+        let Some(marker) = self.migration_marker(id) else {
+            return Ok(false);
+        };
+        Ok(marker.try_exists()? && self.import_resume_mode(id)?.as_deref() == Some("native"))
     }
 
     pub(in super::super) fn confirm_migration(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM pending_migrations WHERE session_id=?1", [id])?;
+        let marker = self
+            .migration_marker(id)
+            .context("invalid migration session ID")?;
+        match std::fs::remove_file(marker) {
+            Ok(()) => std::fs::File::open(&self.dir)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 

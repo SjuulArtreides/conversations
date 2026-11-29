@@ -875,8 +875,8 @@ impl Host {
             "terminal is already running"
         );
         let mut managed_launch = launch.clone();
-        let migration_pending =
-            authz::store::Store::open(&self.dir)?.pending_migration(&launch.id)?;
+        let migration_pending = paired.is_none()
+            && authz::store::Store::open(&self.dir)?.pending_migration(&launch.id)?;
         pin_native_executable(&mut managed_launch, &self.launch_env)?;
         let (registered, registration) = oneshot::channel();
         {
@@ -924,7 +924,14 @@ impl Host {
                     cmux.launch_with_authority(&self.dir, &managed_launch, None, Some(paired))
                         .await
                 }
-                None => cmux.launch(&self.dir, &managed_launch, diagnostic.as_ref().map(tempfile::NamedTempFile::path)).await,
+                None => {
+                    cmux.launch(
+                        &self.dir,
+                        &managed_launch,
+                        diagnostic.as_ref().map(tempfile::NamedTempFile::path),
+                    )
+                    .await
+                }
             };
             if let Err(error) = result {
                 // An RPC that failed may still have created the workspace.
@@ -1050,8 +1057,7 @@ impl Host {
         } else {
             self.tuning.registration_deadline
         };
-        let mut result =
-            tokio::time::timeout(registration_deadline, registration).await;
+        let mut result = tokio::time::timeout(registration_deadline, registration).await;
         if migration_pending && matches!(result, Ok(Ok(Ok(())))) {
             let exited = self
                 .sessions
