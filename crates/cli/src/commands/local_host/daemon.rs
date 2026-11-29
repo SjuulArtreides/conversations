@@ -453,9 +453,6 @@ pub async fn run(
     } else {
         None
     };
-    // Port captured before `web_server` is moved into its serve task below,
-    // so the browser approval hint can point the owner at the running UI.
-    let web_port = web_server.as_ref().map(|server| server.port());
     let listener = tokio::net::UnixListener::bind(&guard.socket)?;
     std::fs::set_permissions(&guard.socket, std::fs::Permissions::from_mode(0o600))?;
     let host = Arc::new(Host {
@@ -581,24 +578,23 @@ pub async fn run(
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     // Registered now, so Ctrl-C relayed by an onboarding prompt stops the host.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    // First interactive start without an approved browser: offer approval on
-    // a detached thread. The guard restores the terminal when the host stops.
-    let _terminal = super::onboarding::offer(dir, &host.server, host.cmux.is_some());
-    // Guided pairing of the owner's own machines. Runs after the socket is
-    // already serving (above) so the host becomes reachable even when the
-    // listing is slow or the owner takes a while to answer. Fires in cmux /
-    // CONVERSATIONS_HOST_CONTROL too: the daemon owns stdin in those modes
-    // (it reads the unix socket, not stdin) and the shell handed to
-    // `host ... shell -- …` only runs once the daemon returns, so the prompt
-    // and that shell never read the same stdin. The two interactive prompts
-    // serialize on a shared process mutex.
-    let _machine_prompt = super::machine_pairing::offer(dir, &host.server);
-    // Browser approval prompt runs after the machine one: both acquire the
-    // same process terminal mutex (see `machine_pairing::terminal_lock`), and
-    // the machine thread is spawned first, so it enters the lock first and
-    // the browser thread blocks until it is done. Serialised with the shell
-    // handed to `host ... shell -- …` through the same termios-restore guard.
-    let _browser_prompt = super::browser_pairing::offer(dir, &host.server, web_port);
+    let terminal_guard = super::onboarding::foreground()
+        .then(super::onboarding::capture_terminal)
+        .flatten();
+    let can_prompt = terminal_guard.is_some();
+    let prompt_dir = dir.to_owned();
+    let server = host.server.clone();
+    let cmux = host.cmux.is_some();
+    if let Err(error) = std::thread::Builder::new()
+        .name("startup-prompts".into())
+        .spawn(move || {
+            super::onboarding::offer(&prompt_dir, &server, cmux, can_prompt);
+            super::machine_pairing::offer(&prompt_dir, &server, can_prompt);
+            super::browser_pairing::offer(&prompt_dir, &server, can_prompt);
+        })
+    {
+        eprintln!("Could not start terminal prompts: {error}. The host keeps running.");
+    }
     loop {
         tokio::select! {
             _ = interrupt.recv() => break,

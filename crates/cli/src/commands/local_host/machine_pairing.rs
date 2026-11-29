@@ -25,7 +25,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -38,14 +38,6 @@ use super::machines::{self, fingerprint, Card, Listed, Net};
 
 /// Opt-out for scripted terminals that must never see a prompt.
 const OPT_OUT: &str = "CONVERSATIONS_NO_STARTUP_PAIRING";
-
-/// Serializes dialoguer-style prompts across startup-prompt threads so the
-/// browser onboarding prompt and the machine pairing prompt do not fight over
-/// the terminal. Both threads acquire it before writing or reading.
-pub(super) fn terminal_lock() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    &LOCK
-}
 
 /// Whether this host start may prompt. A foreground host on a real terminal,
 /// never a wrapped or scripted one. Unlike the browser-onboarding guard this
@@ -132,7 +124,7 @@ pub(super) fn write_self_banner<W: Write>(
         writer,
         "\nThis machine: {}  {}  (this machine)",
         fingerprint(own_host_id),
-        own_label
+        super::untrusted::label(own_label)
     )
 }
 
@@ -141,9 +133,9 @@ pub(super) fn write_self_banner<W: Write>(
 pub(super) fn write_hint<W: Write>(writer: &mut W, candidate: &Candidate) -> std::io::Result<()> {
     writeln!(
         writer,
-        "  {}  {}  (not paired)\n    pair with: conversations machine pair {}",
+        "  {}  Unverified account label: {}  (not paired)\n    pair with: conversations machine pair {}",
         fingerprint(&candidate.host_id),
-        candidate.label,
+        candidate.card.display_label,
         fingerprint(&candidate.host_id)
     )
 }
@@ -152,10 +144,9 @@ pub(super) fn write_hint<W: Write>(writer: &mut W, candidate: &Candidate) -> std
 /// `prompt_candidate` so tests can assert the wording without a real reader.
 pub(super) fn candidate_question(candidate: &Candidate) -> String {
     format!(
-        "\nAnother machine of yours is online:\n  {}  {}\n  Compare this fingerprint with the one `{}`'s host printed at its own startup (or `conversations machine list` there).\n[p] pair here  [n] not now  [r] refuse\n> ",
+        "\nAccount directory machine suggestion. Ownership is unverified.\nClaimed label: {}\nCompare with the other host's startup fingerprint:\n{}\n[p] pair here  [n] not now  [r] refuse\n> ",
+        candidate.card.display_label,
         fingerprint(&candidate.host_id),
-        candidate.label,
-        candidate.label,
     )
 }
 
@@ -163,7 +154,7 @@ pub(super) fn candidate_question(candidate: &Candidate) -> String {
 pub(super) fn refuse_permanent_question(candidate: &Candidate) -> String {
     format!(
         "Refuse {} permanently? (y = never offer this exact key again, N = ask again at next startup)\n> ",
-        candidate.label
+        candidate.card.display_label
     )
 }
 
@@ -247,21 +238,21 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
                 writeln!(
                     writer,
                     "Paired {}: it now has full control of this machine. Credential: {credential}",
-                    candidate.label
+                    candidate.card.display_label
                 )?;
             }
             Answer::NotNow => {
                 writeln!(
                     writer,
                     "Not paired. {} will be offered again at the next startup.",
-                    candidate.label
+                    candidate.card.display_label
                 )?;
             }
             Answer::Refuse => {
                 writeln!(
                     writer,
                     "Refused for this startup only. {} will be offered again at the next startup.",
-                    candidate.label
+                    candidate.card.display_label
                 )?;
             }
             Answer::RefusePermanently => {
@@ -269,7 +260,7 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
                 writeln!(
                     writer,
                     "Refused permanently. {} will not be offered again until you run `conversations machine pair {}`.",
-                    candidate.label,
+                    candidate.card.display_label,
                     fingerprint(&candidate.host_id),
                 )?;
             }
@@ -346,11 +337,7 @@ pub(super) struct Snapshot {
 }
 
 /// The startup error that is printed, not fatal: the host keeps running.
-pub(super) fn describe_listing_error(error: &anyhow::Error) -> String {
-    format!(
-        "Cannot list your machines right now: {error:#}. The host keeps running; try `conversations machine list` later."
-    )
-}
+const LISTING_ERROR: &str = "Cannot list your machines right now. The host keeps running. Try `conversations machine list` later.";
 
 async fn snapshot(net: &Net<'_>, dir: &Path) -> Result<Snapshot> {
     let listed = tokio::time::timeout(
@@ -397,39 +384,20 @@ async fn snapshot(net: &Net<'_>, dir: &Path) -> Result<Snapshot> {
     })
 }
 
-/// Offer the startup pairing prompt on a detached thread when this start is
-/// interactive. Returns at once so the daemon keeps serving while the owner
-/// answers; keep the returned guard until the host stops so the terminal state
-/// is restored on shutdown even if a prompt was still open.
-pub(super) fn offer(dir: &Path, server: &str) -> Option<super::onboarding::TerminalRestore> {
+/// Run the machine stage on the shared startup worker.
+pub(super) fn offer(dir: &Path, server: &str, can_prompt: bool) {
     let env = |name: &str| std::env::var(name).ok();
     let stdin_tty =
         std::io::IsTerminal::is_terminal(&std::io::stdin()) && super::onboarding::foreground();
     let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    if !interactive(stdin_tty, stderr_tty, env) {
-        // No prompt. Still print the hint block so the owner sees what is
-        // waiting; a listing failure is logged and swallowed.
-        let (dir, server) = (dir.to_path_buf(), server.to_owned());
-        std::thread::Builder::new()
-            .name("machine-pairing-hint".into())
-            .spawn(move || run_headless(&dir, &server))
-            .ok()?;
-        return None;
+    if env(OPT_OUT).is_some_and(|v| !v.is_empty()) {
+        return;
     }
-    let restore = super::onboarding::capture_terminal()?;
-    let (dir, server) = (dir.to_path_buf(), server.to_owned());
-    std::thread::Builder::new()
-        .name("machine-pairing".into())
-        .spawn(move || {
-            let _guard = terminal_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = run_interactive(&dir, &server) {
-                eprintln!(
-                    "Machine pairing prompt stopped: {error:#}. The host keeps running; pair later with `conversations machine pair <fingerprint>`."
-                );
-            }
-        })
-        .ok()?;
-    Some(restore)
+    if !can_prompt || !interactive(stdin_tty, stderr_tty, env) {
+        run_headless(dir, server);
+    } else if run_interactive(dir, server).is_err() {
+        eprintln!("Startup prompt stopped. The host keeps running.");
+    }
 }
 
 fn run_headless(dir: &Path, server: &str) {
@@ -452,12 +420,12 @@ fn run_headless(dir: &Path, server: &str) {
     };
     let snapshot = match runtime.block_on(snapshot(&net, dir)) {
         Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("{}", describe_listing_error(&error));
+        Err(_) => {
+            eprintln!("{LISTING_ERROR}");
             return;
         }
     };
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = std::io::stderr();
     let _ = write_headless_block(
         &mut stderr,
         &snapshot.own_host_id,
@@ -479,14 +447,14 @@ fn run_interactive(dir: &Path, server: &str) -> Result<()> {
     };
     let snapshot = match runtime.block_on(snapshot(&net, dir)) {
         Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("{}", describe_listing_error(&error));
+        Err(_) => {
+            eprintln!("{LISTING_ERROR}");
             return Ok(());
         }
     };
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = std::io::stderr();
     write_self_banner(&mut stderr, &snapshot.own_host_id, &snapshot.own_label)?;
     if snapshot.candidates.is_empty() {
         writeln!(stderr, "No other machines are waiting to be paired.")?;
@@ -550,6 +518,7 @@ mod tests {
             host_key: key.clone(),
             agent_key: key,
             label: label.into(),
+            display_label: super::super::untrusted::label(label),
             signed: Signed {
                 p: String::new(),
                 s: String::new(),
@@ -662,7 +631,7 @@ mod tests {
         assert_eq!(sink.paired, vec!["aaaa-1111-2222-3333-4444"]);
         assert!(sink.refused.is_empty());
         let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("Paired Laptop"), "output: {text}");
+        assert!(text.contains("Paired \"Laptop\""), "output: {text}");
     }
 
     #[test]
@@ -811,8 +780,7 @@ mod tests {
     /// the server does not answer in time.
     #[test]
     fn captured_listing_failure_output() {
-        let error = anyhow::Error::msg("listing your machines timed out: deadline has elapsed");
-        let line = describe_listing_error(&error);
+        let line = LISTING_ERROR;
         assert!(line.contains("Cannot list your machines"), "{line}");
         assert!(line.contains("The host keeps running"), "{line}");
         assert!(line.contains("conversations machine list"), "{line}");

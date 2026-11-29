@@ -36,12 +36,12 @@ machine's host printed at its own startup (or `conversations machine list`
 there):
 
 ```
-This machine: abcd-abcd-abcd-abcd-abcd  Mac  (this machine)
+This machine: abcd-abcd-abcd-abcd-abcd  "Mac"  (this machine)
 
-Another machine of yours is online:
-  eeee-ffff-1111-2222-3333  Coder
-  Compare this fingerprint with the one `Coder`'s host printed at its own
-  startup (or `conversations machine list` there).
+Account directory machine suggestion. Ownership is unverified.
+Claimed label: "Coder"
+Compare with the other host's startup fingerprint:
+eeee-ffff-1111-2222-3333
 [p] pair here  [n] not now  [r] refuse
 >
 ```
@@ -75,14 +75,14 @@ A refused machine stays visible in `conversations machine list` as `refused`
 <fingerprint>` on it clears the refusal and pairs it, so you can always
 recover from a refusal you did not mean.
 
-When the host runs without a terminal (`tmux new -d`, a service manager, or
+When the host runs without a terminal (a service manager or
 over SSH with no TTY), it prints one hint line per waiting machine instead of
 prompting, and never pairs anything by itself:
 
 ```
-This machine: abcd-abcd-abcd-abcd-abcd  Mac  (this machine)
+This machine: abcd-abcd-abcd-abcd-abcd  "Mac"  (this machine)
 No terminal: skipping the pairing prompt. 1 unpaired machine(s):
-  eeee-ffff-1111-2222-3333  Coder  (not paired)
+  eeee-ffff-1111-2222-3333  Unverified account label: "Coder"  (not paired)
     pair with: conversations machine pair eeee-ffff-1111-2222-3333
 ```
 

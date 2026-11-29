@@ -1288,6 +1288,12 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cred_id = Self::insert_credential(&tx, kind, alg, public_key, label, grants)?;
+        if kind == Kind::Owner && alg == Alg::Es256 {
+            tx.execute(
+                "DELETE FROM refused_browser_keys WHERE kid = ?1",
+                params![cred_id],
+            )?;
+        }
         tx.commit()?;
         Ok(cred_id)
     }
@@ -3396,18 +3402,6 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
-    /// Forget a permanent refusal for `kid`. Returns `true` if a row was
-    /// removed. Approving a browser key calls this, from any surface, so a
-    /// permanent refusal can always be undone by the same ceremony that would
-    /// have approved it the first time.
-    pub fn clear_browser_key_refusal(&mut self, kid: &str) -> Result<bool> {
-        let changed = self.conn.execute(
-            "DELETE FROM refused_browser_keys WHERE kid = ?1",
-            params![kid],
-        )?;
-        Ok(changed > 0)
     }
 
     /// Whether `kid` holds every [`FULL_CONTROL`] capability here, host-wide,

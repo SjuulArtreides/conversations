@@ -33,6 +33,7 @@ mod subject;
 #[cfg(test)]
 mod test_support;
 pub(crate) mod transfers;
+mod untrusted;
 mod web;
 mod wrapper;
 pub(crate) use wrapper::peer_input;

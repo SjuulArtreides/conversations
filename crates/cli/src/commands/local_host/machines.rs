@@ -36,6 +36,8 @@ pub struct Card {
     pub host_key: Vec<u8>,
     pub agent_key: Vec<u8>,
     pub label: String,
+    /// Terminal representation of the signed label, before storage normalization.
+    pub display_label: String,
     /// The signed card as presented, to pass on unchanged.
     pub signed: Signed,
 }
@@ -111,6 +113,7 @@ pub fn verify_card(host_key: &[u8], signed: &Signed) -> Result<Card> {
         host_key: host_key.to_vec(),
         agent_key,
         label: authz::store::machine_label(&card.label),
+        display_label: super::untrusted::label(&card.label),
         signed: signed.clone(),
     })
 }
@@ -492,6 +495,7 @@ mod tests {
             host_key: other_host_public,
             agent_key: other_agent_public,
             label: "Coder".into(),
+            display_label: super::super::untrusted::label("Coder"),
             signed: Signed {
                 p: String::new(),
                 s: String::new(),

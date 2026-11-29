@@ -7,42 +7,25 @@
 //! browser shows (identical form, the full `kid`), then answers approve / not
 //! now / refuse. A refusal may be made permanent; the record is bound to the
 //! exact credential id, so a new key under the same label is offered again.
-//! Approving from any surface (this prompt, the local page) clears a matching
-//! refusal, so the owner can always recover from a permanent refusal by
-//! approving the key again.
+//! Local approval enrolls the displayed public key and removes any matching
+//! refusal in the same transaction. The directory chooses the suggestions.
+//! Only the operator can compare a suggestion with the browser they trust.
+//! Without a terminal the host lists hints for `conversations open`.
 //!
-//! The server and the account only suggest candidates. Everything that reaches
-//! the prompt from the server (label, created_at, kid) is treated as display
-//! data: labels are stripped of control characters and bounded, the
-//! fingerprint shown is recomputed locally from the public key that will be
-//! approved, and only the exact public key whose fingerprint was shown is
-//! enrolled. A compromised server cannot forge a prompt or swap the key
-//! between display and approval.
-//!
-//! Headless hosts (no stdin TTY, wrapped, scripted) never prompt. They print
-//! one hint line per candidate pointing at the local management page (or a
-//! paired machine), which is the same existing path the local approval UI
-//! uses.
-//!
-//! Serialized with the machine pairing prompt through the shared process
-//! terminal lock in `machine_pairing`: machine prompts first, then browser
-//! prompts, never overlapping the browser-onboarding dialoguer prompt or the
-//! shell handed to `host ... shell -- …`.
+//! The daemon runs all three startup stages in order on one worker.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use conversations_core::private_channel::AccessCredential;
 
 use super::authz::{
     self,
     envelope::{key_id, valid_key_id, Alg},
-    store::{machine_label, now_secs, Store},
+    store::{now_secs, Store},
 };
-use super::machine_pairing;
 
 /// Opt-out for scripted terminals that must never see a prompt. Separate from
 /// the machine prompt opt-out so an owner can keep the machine prompt and
@@ -104,24 +87,24 @@ pub(super) struct Candidate {
     /// The browser's ES256 public key, as standard base64. The exact value
     /// enrolled when the owner approves this candidate.
     pub public_key_b64: String,
-    /// Decoded public key bytes, kept alongside the base64 form so the test
-    /// harness can assert what is approved without round-tripping base64.
+    #[cfg(test)]
     pub public_key: Vec<u8>,
     /// Owner-facing label, sanitised: control characters and terminal escape
-    /// sequences stripped, length bounded by `machine_label`.
+    /// sequences stripped, at most 64 bytes.
     pub label: String,
+    /// Quoted account claim for terminal output, before storage normalization.
+    display_label: String,
     /// Owner-facing publish time as the server reported it, likewise sanitised.
     /// Empty if the server sent nothing usable.
     pub created_at: String,
 }
 
-/// One entry from `/api/user-keys` for the owner's account. The shape mirrors
-/// `web::DirectoryKey` on purpose so the prompt and the local page agree on
-/// the source of truth.
-#[derive(Debug, Clone)]
+/// Wire format used by the directory search and waiting list.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct DirectoryKey {
     pub kid: String,
     pub alg: String,
+    #[serde(rename = "public_key")]
     pub public_key_b64: String,
     pub label: String,
     pub created_at: String,
@@ -145,21 +128,22 @@ pub(super) fn candidate_from_directory(entry: &DirectoryKey) -> Option<Candidate
     if !valid_key_id(&entry.kid) || local_kid != entry.kid {
         return None;
     }
-    let cleaned_label = machine_label(&entry.label);
-    let label = if cleaned_label == "Unnamed machine" {
+    let cleaned = conversations_core::host_relay::clean_text(&entry.label);
+    let mut cleaned_label = cleaned.trim().to_owned();
+    cleaned_label.truncate(cleaned_label.floor_char_boundary(64));
+    let label = if cleaned_label.is_empty() {
         EMPTY_LABEL_FALLBACK.to_owned()
     } else {
         cleaned_label
     };
-    let created_at: String = conversations_core::host_relay::clean_text(entry.created_at.trim())
-        .chars()
-        .take(64)
-        .collect();
+    let created_at = super::untrusted::render_timestamp(&entry.created_at).unwrap_or_default();
     Some(Candidate {
         kid: local_kid,
         public_key_b64: STANDARD.encode(&public_key),
+        #[cfg(test)]
         public_key,
         label,
+        display_label: super::untrusted::label(&entry.label),
         created_at,
     })
 }
@@ -171,11 +155,8 @@ pub(super) fn candidates(
     credentials: &[AccessCredential],
     refused_kids: &[String],
 ) -> Vec<Candidate> {
-    let approved: std::collections::HashSet<&str> = credentials
-        .iter()
-        .filter(|c| !c.revoked)
-        .map(|c| c.kid.as_str())
-        .collect();
+    let approved: std::collections::HashSet<&str> =
+        credentials.iter().map(|c| c.kid.as_str()).collect();
     let refused: std::collections::HashSet<&str> =
         refused_kids.iter().map(String::as_str).collect();
     let mut out = Vec::with_capacity(directory.len());
@@ -212,15 +193,21 @@ pub(super) enum Answer {
 /// panel shows it (`key.kid`, 43 url-safe base64 chars).
 pub(super) fn candidate_question(candidate: &Candidate) -> String {
     let mut question = String::new();
-    question.push_str("\nA browser signed in on your account is waiting for approval:\n");
-    question.push_str(&format!("  Label:    {}\n", candidate.label));
+    question.push_str("\nAccount directory suggestion. The server chooses which keys appear here.\nThe host cannot verify ownership.\n");
+    question.push_str(&format!(
+        "Claimed label (unverified): {}\n",
+        candidate.display_label
+    ));
     if !candidate.created_at.is_empty() {
-        question.push_str(&format!("  Published: {}\n", candidate.created_at));
+        question.push_str(&format!(
+            "Claimed publication (unverified): {}\n",
+            candidate.created_at
+        ));
     }
-    question.push_str(&format!("  Fingerprint (full): {}\n", candidate.kid));
-    question.push_str(
-        "  Compare this exact string with the fingerprint that browser shows under \"Publish my fingerprint\" or Settings → Host access.\n",
-    );
+    question.push_str(&format!(
+        "\nCompare this locally computed fingerprint with your browser's display:\n{}\n",
+        candidate.kid
+    ));
     question.push_str("[a] approve here  [n] not now  [r] refuse\n> ");
     question
 }
@@ -229,7 +216,7 @@ pub(super) fn candidate_question(candidate: &Candidate) -> String {
 pub(super) fn refuse_permanent_question(candidate: &Candidate) -> String {
     format!(
         "Refuse {} permanently? (y = never offer this exact key again; approving later undoes this; N = ask again at next startup)\n> ",
-        candidate.label
+        candidate.display_label
     )
 }
 
@@ -269,6 +256,7 @@ pub(super) fn read_answer<R: BufRead, W: Write>(
 /// What a dry-run of the prompt did for one candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Decision {
+    ApprovalFailed,
     Approve,
     NotNow,
     Refuse { permanent: bool },
@@ -307,33 +295,37 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
         let answer = read_answer(reader, writer, candidate)?;
         match answer {
             Answer::Approve => {
-                let credential = sink.approve(candidate)?;
+                let Ok(credential) = sink.approve(candidate) else {
+                    writeln!(writer, "Approval failed. Continuing with remaining keys.")?;
+                    decisions.push(Decision::ApprovalFailed);
+                    continue;
+                };
                 writeln!(
                     writer,
                     "Approved {}: it now has full access to this host. Credential: {credential}",
-                    candidate.label
+                    candidate.display_label
                 )?;
             }
             Answer::NotNow => {
                 writeln!(
                     writer,
                     "Not approved. {} will be offered again at the next startup.",
-                    candidate.label
+                    candidate.display_label
                 )?;
             }
             Answer::Refuse => {
                 writeln!(
                     writer,
                     "Refused for this startup only. {} will be offered again at the next startup.",
-                    candidate.label
+                    candidate.display_label
                 )?;
             }
             Answer::RefusePermanently => {
                 sink.refuse_permanent(candidate)?;
                 writeln!(
                     writer,
-                    "Refused permanently. {} will not be offered again until you approve it (either here or from the local Host access page).",
-                    candidate.label,
+                    "Refused permanently. {} will not be offered again in this terminal. Use conversations open to approve this exact key later.",
+                    candidate.display_label,
                 )?;
             }
         }
@@ -347,7 +339,6 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
 /// adding a new CLI command just so we have something to say.
 pub(super) fn write_headless_block<W: Write>(
     writer: &mut W,
-    port: Option<u16>,
     candidates: &[Candidate],
 ) -> std::io::Result<()> {
     if candidates.is_empty() {
@@ -360,115 +351,27 @@ pub(super) fn write_headless_block<W: Write>(
         candidates.len()
     )?;
     for candidate in candidates {
-        writeln!(writer, "  {}  {}", candidate.kid, candidate.label)?;
+        writeln!(
+            writer,
+            "  {}  Unverified account label: {}",
+            candidate.kid, candidate.display_label
+        )?;
     }
-    let where_to = match port {
-        Some(port) => {
-            format!("open http://localhost:{port}/settings and use \"Waiting for approval\"")
-        }
-        None => "open the local Host access page on this machine".to_owned(),
-    };
     writeln!(
         writer,
-        "  Approve each one on this machine ({where_to}), or from a machine already paired with this one."
+        "  Run conversations open on this host and choose Waiting for approval."
     )?;
     Ok(())
 }
 
-/// Snapshot of what the prompt sees at startup; built with a short-lived
-/// network call so the prompt loop itself is deterministic in tests.
-pub(super) struct Snapshot {
-    pub candidates: Vec<Candidate>,
-}
+const LISTING_ERROR: &str = "Cannot list browser keys waiting for approval. The host keeps running. Run conversations open to approve later.";
 
-/// The startup error that is printed, not fatal: the host keeps running.
-pub(super) fn describe_listing_error(error: &anyhow::Error) -> String {
-    format!(
-        "Cannot list browser keys waiting for approval right now: {error:#}. The host keeps running; approve from the local Host access page instead."
-    )
-}
-
-/// Fetch /api/me + /api/user-keys and build the candidate list. Mirrors
-/// `web::waiting_keys` so the prompt and the local page share the same source.
-async fn fetch_snapshot(server: &str, dir: &Path) -> Result<Snapshot> {
-    let cookie = crate::credentials::cookie_for(server).context("no saved server login")?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    #[derive(serde::Deserialize)]
-    struct Me {
-        email: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct Directory {
-        users: Vec<DirectoryUser>,
-    }
-    #[derive(serde::Deserialize)]
-    struct DirectoryUser {
-        email: String,
-        keys: Vec<WireKey>,
-    }
-    #[derive(serde::Deserialize)]
-    struct WireKey {
-        kid: String,
-        alg: String,
-        public_key: String,
-        label: String,
-        created_at: String,
-    }
-    let base = server.trim_end_matches('/');
-    let me: Me = client
-        .get(format!("{base}/api/me"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let mut url = reqwest::Url::parse(&format!("{base}/api/user-keys"))?;
-    url.query_pairs_mut()
-        .append_pair("q", &me.email)
-        .append_pair("limit", "20");
-    let directory: Directory = client
-        .get(url)
-        .header(reqwest::header::COOKIE, &cookie)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let entries: Vec<DirectoryKey> = directory
-        .users
+async fn waiting_candidates(server: &str, dir: &Path) -> Result<Vec<Candidate>> {
+    let (_, candidates, refused) = super::web::waiting_directory(server, dir).await?;
+    Ok(candidates
         .into_iter()
-        .filter(|u| u.email == me.email)
-        .flat_map(|u| u.keys)
-        .map(|k| DirectoryKey {
-            kid: k.kid,
-            alg: k.alg,
-            public_key_b64: k.public_key,
-            label: k.label,
-            created_at: k.created_at,
-        })
-        .collect();
-    let (credentials, refused_kids) = {
-        let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(Vec<AccessCredential>, Vec<String>)> {
-            authz::ensure_dir(&dir)?;
-            let credentials = super::access_metadata::list(&dir)?;
-            let store = Store::open(&dir)?;
-            let refused: Vec<String> = store
-                .refused_browser_keys()?
-                .into_iter()
-                .map(|r| r.kid)
-                .collect();
-            Ok((credentials, refused))
-        })
-        .await??
-    };
-    Ok(Snapshot {
-        candidates: candidates(&entries, &credentials, &refused_kids),
-    })
+        .filter(|c| !refused.contains(&c.kid))
+        .collect())
 }
 
 /// The live sink the startup thread uses to apply a decision. Enrols exactly
@@ -497,8 +400,6 @@ impl PromptSink for LiveSink {
             kid == candidate.kid,
             "enrolled kid differs from the fingerprint shown: refusing"
         );
-        let mut store = Store::open(&self.dir)?;
-        let _ = store.clear_browser_key_refusal(&candidate.kid)?;
         Ok(kid)
     }
 
@@ -510,51 +411,23 @@ impl PromptSink for LiveSink {
     }
 }
 
-/// Offer the startup browser approval prompt on a detached thread when this
-/// start is interactive. Returns at once so the daemon keeps serving while
-/// the owner answers; the caller keeps the returned guard so the terminal is
-/// restored on shutdown even if a prompt was still open.
-pub(super) fn offer(
-    dir: &Path,
-    server: &str,
-    web_port: Option<u16>,
-) -> Option<super::onboarding::TerminalRestore> {
+/// Run the browser stage on the shared startup worker.
+pub(super) fn offer(dir: &Path, server: &str, can_prompt: bool) {
     let env = |name: &str| std::env::var(name).ok();
     let stdin_tty =
         std::io::IsTerminal::is_terminal(&std::io::stdin()) && super::onboarding::foreground();
     let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    if !interactive(stdin_tty, stderr_tty, env) {
-        let (dir, server) = (dir.to_path_buf(), server.to_owned());
-        std::thread::Builder::new()
-            .name("browser-approval-hint".into())
-            .spawn(move || run_headless(&dir, &server, web_port))
-            .ok()?;
-        return None;
+    if env(OPT_OUT).is_some_and(|v| !v.is_empty()) {
+        return;
     }
-    let restore = super::onboarding::capture_terminal()?;
-    let (dir, server) = (dir.to_path_buf(), server.to_owned());
-    std::thread::Builder::new()
-        .name("browser-approval".into())
-        .spawn(move || {
-            // Serialize with the sibling machine pairing prompt and the
-            // browser-onboarding dialoguer prompt. Machine prompts first:
-            // the machine thread takes the lock before this one gets a chance
-            // to, because `offer()` for machine pairing is called first in
-            // the daemon, and both use the same process mutex.
-            let _guard = machine_pairing::terminal_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = run_interactive(&dir, &server) {
-                eprintln!(
-                    "Browser approval prompt stopped: {error:#}. The host keeps running; approve later from the local Host access page."
-                );
-            }
-        })
-        .ok()?;
-    Some(restore)
+    if !can_prompt || !interactive(stdin_tty, stderr_tty, env) {
+        run_headless(dir, server);
+    } else if run_interactive(dir, server).is_err() {
+        eprintln!("Startup prompt stopped. The host keeps running.");
+    }
 }
 
-fn run_headless(dir: &Path, server: &str, web_port: Option<u16>) {
+fn run_headless(dir: &Path, server: &str) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -565,38 +438,38 @@ fn run_headless(dir: &Path, server: &str, web_port: Option<u16>) {
             return;
         }
     };
-    let snapshot = match runtime.block_on(fetch_snapshot(server, dir)) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("{}", describe_listing_error(&error));
+    let candidates = match runtime.block_on(waiting_candidates(server, dir)) {
+        Ok(candidates) => candidates,
+        Err(_) => {
+            eprintln!("{LISTING_ERROR}");
             return;
         }
     };
-    let mut stderr = std::io::stderr().lock();
-    let _ = write_headless_block(&mut stderr, web_port, &snapshot.candidates);
+    let mut stderr = std::io::stderr();
+    let _ = write_headless_block(&mut stderr, &candidates);
 }
 
 fn run_interactive(dir: &Path, server: &str) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let snapshot = match runtime.block_on(fetch_snapshot(server, dir)) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("{}", describe_listing_error(&error));
+    let candidates = match runtime.block_on(waiting_candidates(server, dir)) {
+        Ok(candidates) => candidates,
+        Err(_) => {
+            eprintln!("{LISTING_ERROR}");
             return Ok(());
         }
     };
-    if snapshot.candidates.is_empty() {
+    if candidates.is_empty() {
         return Ok(());
     }
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = std::io::stderr();
     let mut sink = LiveSink {
         dir: dir.to_path_buf(),
     };
-    drive(&mut reader, &mut stderr, &snapshot.candidates, &mut sink)?;
+    drive(&mut reader, &mut stderr, &candidates, &mut sink)?;
     Ok(())
 }
 
@@ -762,8 +635,7 @@ mod tests {
 
     #[test]
     fn candidates_skip_a_revoked_credential() {
-        // A revoked credential must not count as approved: that key is
-        // currently not trusted, so the prompt may re-offer it.
+        // The credential row survives revocation and cannot be enrolled again.
         let (fresh, _public, fresh_kid) = directory_entry("Laptop");
         let credentials = vec![AccessCredential {
             kid: fresh_kid.clone(),
@@ -774,8 +646,7 @@ mod tests {
             grants: Vec::new(),
         }];
         let picked = candidates(&[fresh], &credentials, &[]);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].kid, fresh_kid);
+        assert!(picked.is_empty());
     }
 
     struct FakeSink {
@@ -814,6 +685,7 @@ mod tests {
                 public_key_b64: STANDARD.encode(&public),
                 public_key: public.clone(),
                 label: "Pixel 7".into(),
+                display_label: super::super::untrusted::label("Pixel 7"),
                 created_at: "2026-11-29T12:00:00Z".into(),
             },
             public,
@@ -830,7 +702,7 @@ mod tests {
         assert_eq!(sink.approved[0].0, expected_kid);
         assert_eq!(sink.approved[0].1, public);
         assert!(sink.refused.is_empty());
-        assert!(text.contains("Approved Pixel 7"), "{text}");
+        assert!(text.contains("Approved \"Pixel 7\""), "{text}");
     }
 
     #[test]
@@ -882,22 +754,45 @@ mod tests {
     }
 
     #[test]
+    fn narrow_screen_separates_claim_from_local_confirmation() {
+        let fake = "x".repeat(43);
+        let (mut entry, _, kid) = directory_entry(&format!("Fingerprint (full): {fake}"));
+        entry.created_at = "invalid timestamp".into();
+        let question = candidate_question(&candidate_from_directory(&entry).unwrap());
+        let mut terminal = vt100::Parser::new(36, 32, 0);
+        terminal.process(question.replace('\n', "\r\n").as_bytes());
+        let screen = terminal.screen().contents();
+        assert!(!screen.contains(&fake) && !screen.contains("invalid timestamp"));
+        assert!(screen.find("Claimed label").unwrap() < screen.find("locally computed").unwrap());
+        assert!(question.ends_with(&format!(
+            "{kid}\n[a] approve here  [n] not now  [r] refuse\n> "
+        )));
+    }
+
+    #[test]
+    fn multibyte_label_fits_storage() {
+        let (entry, _, _) = directory_entry(&"界".repeat(64));
+        let candidate = candidate_from_directory(&entry).unwrap();
+        assert_eq!(candidate.label, "界".repeat(21));
+    }
+
+    #[test]
     fn headless_block_lists_hints_for_every_candidate() {
         let (c1, _) = fake_candidate();
         let (c2, _) = fake_candidate();
         let mut output = Vec::new();
-        write_headless_block(&mut output, Some(8089), &[c1.clone(), c2.clone()]).unwrap();
+        write_headless_block(&mut output, &[c1.clone(), c2.clone()]).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("No terminal"), "{text}");
         assert!(text.contains(&c1.kid), "{text}");
         assert!(text.contains(&c2.kid), "{text}");
-        assert!(text.contains("localhost:8089"), "{text}");
+        assert!(text.contains("conversations open"), "{text}");
     }
 
     #[test]
     fn headless_block_is_empty_when_nothing_is_waiting() {
         let mut output = Vec::new();
-        write_headless_block(&mut output, Some(8089), &[]).unwrap();
+        write_headless_block(&mut output, &[]).unwrap();
         assert!(output.is_empty(), "output must be silent: {output:?}");
     }
 
@@ -932,60 +827,6 @@ mod tests {
         }
     }
 
-    /// Captures the exact bytes a terminal start writes for one waiting
-    /// browser key when the owner picks each answer. Fails without this PR
-    /// (no such prompt exists today).
-    #[test]
-    fn captured_terminal_output_for_each_answer() {
-        fn run(answer: &[u8]) -> String {
-            let (candidate, _public) = fake_candidate();
-            let mut writer = Vec::new();
-            let mut input = std::io::Cursor::new(answer.to_vec());
-            let mut sink = FakeSink {
-                approved: Vec::new(),
-                refused: Vec::new(),
-            };
-            drive(&mut input, &mut writer, &[candidate], &mut sink).unwrap();
-            String::from_utf8(writer).unwrap()
-        }
-        for (label, text) in [
-            ("[a] approve", run(b"a\n")),
-            ("[Enter] not now", run(b"\n")),
-            ("[r] refuse, permanent", run(b"r\ny\n")),
-            ("[r] refuse, this time only", run(b"r\n\n")),
-        ] {
-            assert!(text.contains("Pixel 7"), "{label}: {text}");
-            if std::env::var("CAPTURE").is_ok() {
-                println!("--- {label} ---\n{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn captured_headless_output() {
-        let (candidate, _public) = fake_candidate();
-        let mut output = Vec::new();
-        write_headless_block(&mut output, Some(8089), std::slice::from_ref(&candidate)).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("No terminal"), "{text}");
-        assert!(text.contains(&candidate.kid), "{text}");
-        assert!(text.contains("Waiting for approval"), "{text}");
-        if std::env::var("CAPTURE").is_ok() {
-            println!("--- no terminal ---\n{text}");
-        }
-    }
-
-    #[test]
-    fn captured_listing_failure_output() {
-        let error = anyhow::Error::msg("listing browser keys timed out: deadline has elapsed");
-        let line = describe_listing_error(&error);
-        assert!(line.contains("Cannot list browser keys"), "{line}");
-        assert!(line.contains("The host keeps running"), "{line}");
-        if std::env::var("CAPTURE").is_ok() {
-            println!("--- listing failed ---\n{line}");
-        }
-    }
-
     #[test]
     fn approving_clears_a_permanent_refusal() {
         let temp = tempfile::tempdir().unwrap();
@@ -997,6 +838,7 @@ mod tests {
             public_key_b64: STANDARD.encode(&public),
             public_key: public,
             label: "Pixel 7".into(),
+            display_label: super::super::untrusted::label("Pixel 7"),
             created_at: String::new(),
         };
         let mut store = Store::open(&dir).unwrap();
