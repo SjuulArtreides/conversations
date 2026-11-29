@@ -11,8 +11,10 @@ import type { QueryClient } from "@tanstack/react-query";
 export const privateTerminalGenerationKey = (hostId: string, session: string) =>
   ["private-terminal-generation", hostId, session] as const;
 
+export const unconfirmedStopsKey = (host: string) =>
+  ["private", host, "stop-unconfirmed"] as const;
+
 const deadlineMs = 45_000;
-const pollMs = 500;
 const unconfirmed =
   "The stop could not be confirmed. Your session may still be running.";
 
@@ -27,33 +29,18 @@ export function endPrivateSession(
   return joinOrStartClose(scope, id, async () => {
     const active = ["private", host, "active-sessions"];
     const archive = ["private", host, "sessions"];
-    let expired = false;
     let timer: ReturnType<typeof setTimeout>;
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        expired = true;
-        reject(new Error(unconfirmed));
-      }, deadlineMs);
+      timer = setTimeout(() => reject(new Error(unconfirmed)), deadlineMs);
     });
     markClosing(scope, id);
-    async function stop() {
-      await hostControl.endSession(id, host);
-      while (!expired) {
-        const running = await hostControl
-          .privateRead(
-            host,
-            (channel) => listSessions(channel, { runningOnly: true }),
-            { allowUnlock: false },
-          )
-          .catch(() => {
-            throw new Error(unconfirmed);
-          });
-        if (expired || !running.some((s) => s.id === id && s.running)) return;
-        await new Promise((resolve) => setTimeout(resolve, pollMs));
-      }
-    }
+    const unconfirmedStops = unconfirmedStopsKey(host);
     try {
-      await Promise.race([stop(), deadline]);
+      const result = await Promise.race([hostControl.endSession(id, host), deadline]);
+      if (result !== "terminal_exited") throw new Error(unconfirmed);
+      client.setQueryData<SessionEntry[]>(unconfirmedStops, (rows) =>
+        rows?.filter((row) => row.id !== id),
+      );
       // Cancel stale snapshots before publishing confirmation. Keep unrelated entries.
       void client.cancelQueries({ queryKey: active }, { revert: false });
       void client.cancelQueries({ queryKey: archive }, { revert: false });
@@ -65,6 +52,12 @@ export function endPrivateSession(
       );
       void client.invalidateQueries({ queryKey: ["private", host] });
     } catch (error) {
+      // A disconnected wrapper is absent from subsequent lists. Keep the tab
+      // and its warning even when those lists replace the active cache.
+      client.setQueryData<SessionEntry[]>(unconfirmedStops, (rows) => [
+        ...(rows ?? []).filter((row) => row.id !== id),
+        { ...visibleEntry, running: true, readiness: undefined },
+      ]);
       void client.cancelQueries({ queryKey: active }, { revert: false });
       client.setQueryData<SessionEntry[]>(active, (rows) => {
         // With no active snapshot, the row still uses the entire archive.

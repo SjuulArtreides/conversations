@@ -4,7 +4,7 @@ import { hostControl } from "@/lib/hostControl";
 import { useToast } from "./ui/toast";
 import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { endPrivateSession } from "@/lib/privateSessionLifecycle";
+import { endPrivateSession, unconfirmedStopsKey } from "@/lib/privateSessionLifecycle";
 import { privateScope, usePendingCloses } from "@/lib/pendingClose";
 import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import * as React from "react";
@@ -571,24 +571,36 @@ export function PrivateSessionTabs({
   const multiHost = !!hostLabel || otherHosts.length > 0;
   const currentKey = multiHost ? `${hostId}:${currentId}` : currentId;
   const closing = usePendingCloses();
-  const entries = [
-    ...sessions.map((session) => ({
-      ...session,
-      id: multiHost ? `${hostId}:${session.id}` : session.id,
-      tabHost: hostId,
-      hostLabel,
-      nativeId: session.id,
-    })),
-    ...otherHosts.flatMap((host) =>
-      host.sessions.map((session) => ({
-        ...session,
-        id: `${host.hostId}:${session.id}`,
-        nativeId: session.id,
-        tabHost: host.hostId,
-        hostLabel: host.label,
-      })),
-    ),
+  const tabsByHost = [
+    { hostId, label: hostLabel, sessions },
+    ...otherHosts,
   ];
+  const unconfirmedByHost = useQueries({
+    queries: tabsByHost.map(({ hostId }) => ({
+      queryKey: unconfirmedStopsKey(hostId),
+      queryFn: () => [] as SessionEntry[],
+      enabled: false,
+      gcTime: Infinity,
+    })),
+  });
+  const entries = tabsByHost.flatMap((host, index) => {
+    const unconfirmed = new Map(
+      (unconfirmedByHost[index].data ?? []).map((row) => [row.id, row]),
+    );
+    const rows = new Map(host.sessions.map((row) => [row.id, row]));
+    for (const [id, saved] of unconfirmed) {
+      const row = rows.get(id);
+      if (!row?.running) rows.set(id, saved);
+    }
+    return [...rows.values()].map((session) => ({
+      ...session,
+      id: multiHost ? `${host.hostId}:${session.id}` : session.id,
+      tabHost: host.hostId,
+      hostLabel: host.label,
+      nativeId: session.id,
+      stopUnconfirmed: unconfirmed.has(session.id),
+    }));
+  });
   const resolve = (id: string) => entries.find((entry) => entry.id === id);
   const { notifications } = useNotifications();
   const navigate = useNavigate();
@@ -662,6 +674,9 @@ export function PrivateSessionTabs({
         items={() =>
           running.map((session) => {
             const label = privateSessionTitle(session);
+            const displayLabel = session.stopUnconfirmed
+              ? `Stop unconfirmed · ${label}`
+              : label;
             const context = sessionContext(
               notifications,
               session.nativeId,
@@ -670,7 +685,7 @@ export function PrivateSessionTabs({
             return {
               id: session.id,
               context,
-              label,
+              label: displayLabel,
               hostLabel: session.hostLabel,
               agent: session.agent,
               cli_attached: true,
@@ -678,7 +693,7 @@ export function PrivateSessionTabs({
               cwd: session.cwd,
               isPrivate: true,
               title: tabTitle(
-                label,
+                displayLabel,
                 session.cwd,
                 true,
                 context.attention.map(

@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::authz::{self, dispatch::Decision, SignedFrame};
 use super::cmux::Cmux;
@@ -129,6 +129,7 @@ async fn codex_delivery_loop(host: Arc<Host>) {
 }
 
 struct Session {
+    exited: watch::Receiver<bool>,
     local_input_bytes: u64,
     readiness: Arc<Mutex<conversations_core::private_channel::AgentReadiness>>,
     local_input_dropped_chunks: u64,
@@ -1029,6 +1030,40 @@ impl Host {
         false
     }
 
+    /// Request End on this exact registration and wait for its proof of exit.
+    async fn end_registered(&self, id: &str) -> Result<()> {
+        let mut exited = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions
+                .get(id)
+                .context("session is not running on this host")?;
+            let owners: Vec<_> = session.pid.into_iter().collect();
+            if let Err(error) = mark_pending_end(&self.dir, id, &owners) {
+                eprintln!("Cannot record End for the terminal: {error:#}");
+            }
+            // Keep the last visible grid for Reopen, but prevent automatic restore.
+            authz::store::Store::open(&self.dir)?.close_for_restore(id)?;
+            crash_point("end-delivery");
+            session.commands.try_send(ServerMessage::End).map_err(|_| {
+                authz::dispatch::EffectUncertain("terminal control queue unavailable".into())
+            })?;
+            session.exited.clone()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        if matches!(
+            tokio::time::timeout_at(deadline, exited.wait_for(|reaped| *reaped)).await,
+            Ok(Ok(_))
+        ) {
+            return Ok(());
+        }
+        // A socket closing gives no evidence about the child in either direction.
+        tokio::time::sleep_until(deadline).await;
+        Err(authz::dispatch::EffectUncertain(
+            "The stop could not be confirmed. Your session may still be running.".into(),
+        )
+        .into())
+    }
+
     /// Hand a message to the terminal attached for `id`. Fails (never silently
     /// drops) when none is attached or its queue is full. Never retried:
     /// replaying keystrokes can execute a command twice.
@@ -1414,9 +1449,13 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
             write_message(&mut socket, &ServerMessage::LocalTransferResult { status }).await
         }
         ClientMessage::LocalAction { action } => {
+            let terminal_exited = matches!(action, super::protocol::LocalAction::End { .. });
             let result = local_terminal::action(&host, action).await;
             let reply = match result {
-                Ok(id) => ServerMessage::Started { id },
+                Ok(id) => ServerMessage::Started {
+                    id,
+                    terminal_exited,
+                },
                 Err(error) => ServerMessage::Error {
                     message: error.to_string(),
                 },
@@ -1497,7 +1536,10 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
         }
         ClientMessage::Start { launch } => {
             let reply = match host.launch(&launch).await {
-                Ok(()) => ServerMessage::Started { id: launch.id },
+                Ok(()) => ServerMessage::Started {
+                    id: launch.id,
+                    terminal_exited: false,
+                },
                 Err(error) => ServerMessage::Error {
                     message: error.to_string(),
                 },
@@ -1580,6 +1622,7 @@ struct SessionGuard {
     host: Arc<Host>,
     id: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    clear_end_on_drop: bool,
     /// This connection's screen; removed only if it is still the current one.
     screen: Option<super::protocol::SharedScreen>,
 }
@@ -1596,7 +1639,13 @@ impl Drop for SessionGuard {
             .lock()
             .unwrap()
             .retain(|_, (source, _)| source != &self.id);
-        self.host.sessions.lock().unwrap().remove(&self.id);
+        {
+            let mut sessions = self.host.sessions.lock().unwrap();
+            if self.clear_end_on_drop {
+                clear_pending_end(&self.host.dir, &self.id);
+            }
+            sessions.remove(&self.id);
+        }
         if let Some(own) = &self.screen {
             private_channel::abandon_receipts(&self.host.dir, &self.id, own);
         }
@@ -1746,6 +1795,7 @@ async fn session(
     let mut previous_size = None;
     let local_terminal = registration.local_terminal;
     let (commands, mut commands_rx) = mpsc::channel(64);
+    let (exited_tx, exited) = watch::channel(false);
     // The terminal stays on this machine: no central live registration, PTY
     // mirror, heartbeat, completion, native id or file receiver. Remote readers
     // use the private channel; sharing is an explicit, separate publication.
@@ -1782,6 +1832,7 @@ async fn session(
                 resume_published: None,
                 opencode_title_published: None,
                 commands,
+                exited,
                 pid,
                 screen: Some(screen.clone()),
             },
@@ -1813,6 +1864,7 @@ async fn session(
         host: host.clone(),
         id: id.clone(),
         tasks: vec![],
+        clear_end_on_drop: false,
         screen: Some(screen.clone()),
     };
     // Durable before the waiting launch hears of it: the journal, not the wait,
@@ -1925,8 +1977,13 @@ async fn session(
                         session.local_input_dropped_chunks.saturating_add(chunks);
                 }
             }
-            ClientMessage::Exit { code, interrupted } => {
+            ClientMessage::Exit {
+                code,
+                interrupted,
+                child_reaped,
+            } => {
                 screen.lock().unwrap().finish();
+                guard.clear_end_on_drop = child_reaped;
                 if interrupted.unwrap_or(matches!(code, 129 | 143)) {
                     if let Some(cmux) = &host.cmux {
                         // Closing one pane and quitting cmux both signal the
@@ -1942,15 +1999,15 @@ async fn session(
                         };
                         if !removed {
                             drop(guard);
-                            clear_pending_end(&host.dir, &id);
+                            exited_tx.send_replace(child_reaped);
                             return Ok(());
                         }
                     }
                 }
                 authz::store::Store::open(&host.dir)?.close_for_restore(&id)?;
-                // Keep End pending until the old registration is gone.
+                // Publish proof after removing this registration.
                 drop(guard);
-                clear_pending_end(&host.dir, &id);
+                exited_tx.send_replace(child_reaped);
                 return Ok(());
             }
             _ => bail!("unexpected wrapper message"),
@@ -2992,7 +3049,11 @@ pub(super) async fn execute_signed(
             reply_to,
             ..
         } => agent_message_signed(host, &op, source, source_host, text, reply_to.as_deref()).await,
-        authz::envelope::Operation::SessionEnd { session } => end_signed(host, &op, session).await,
+        authz::envelope::Operation::SessionEnd { session } => {
+            end_signed(host, &op, session).await.map(|()| {
+                status_detail = Some(super::protocol::TERMINAL_EXITED.into());
+            })
+        }
         authz::envelope::Operation::SessionPasteImage { .. }
         | authz::envelope::Operation::SessionSendFiles { .. } => transfer_signed(host, &op).await,
         authz::envelope::Operation::PrUnlink {
@@ -4015,20 +4076,7 @@ async fn end_signed(host: &Host, op: &authz::envelope::Verified, session: &str) 
         "session is not running on this host"
     );
     authz::dispatch::begin(&host.dir, op)?;
-    // Journal End before the checkpoint goes: a crash between the two must not
-    // leave a running agent with neither.
-    host.journal_end(session).await;
-    authz::store::Store::open(&host.dir)?.close_for_restore(session)?;
-    // Restart is End followed by Reopen with the same ID. Keep the last visible
-    // grid for that replacement's hidden PTY. This cache cannot restore an
-    // agent: End still removes its open-session checkpoint above.
-    if !host.deliver_end(session) {
-        return Err(authz::dispatch::EffectUncertain(
-            "terminal control queue unavailable; the session may still be running".into(),
-        )
-        .into());
-    }
-    Ok(())
+    host.end_registered(session).await
 }
 
 async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
@@ -5076,6 +5124,7 @@ else: print('{}')
                 (
                     id.to_owned(),
                     Session {
+                        exited: watch::channel(false).1,
                         registration: Registration {
                             launch: Launch {
                                 id: id.into(),
@@ -5179,6 +5228,7 @@ else: print('{}')
             sessions: Mutex::new(HashMap::from([(
                 id.clone(),
                 Session {
+                    exited: watch::channel(false).1,
                     registration: registration.clone(),
                     resume_published: Some("native".into()),
                     opencode_title_published: None,
@@ -5436,6 +5486,7 @@ esac
                     backend: Backend::Cmux,
                     cmux: None,
                     sessions: Mutex::new(HashMap::from([(id.clone(), Session {
+                        exited: watch::channel(false).1,
                         registration: registration.clone(),
                         resume_published: None,
                         opencode_title_published: None,
@@ -5580,6 +5631,7 @@ esac
             host.sessions.lock().unwrap().insert(
                 id.clone(),
                 Session {
+                    exited: watch::channel(false).1,
                     registration: Registration {
                         launch: Launch {
                             id: id.clone(),
@@ -6411,6 +6463,7 @@ esac
             (
                 id.to_owned(),
                 Session {
+                    exited: watch::channel(false).1,
                     registration: Registration {
                         launch: Launch {
                             id: id.into(),

@@ -226,13 +226,20 @@ pub(super) async fn reply(
 async fn action(state: &WebState, action: LocalAction) -> Response {
     let result =
         match super::super::request(&state.dir, ClientMessage::LocalAction { action }).await {
-            Ok(ServerMessage::Started { .. }) => Ok(()),
+            Ok(ServerMessage::Started {
+                terminal_exited, ..
+            }) => Ok(terminal_exited.then_some(super::super::protocol::TERMINAL_EXITED)),
             Ok(ServerMessage::Error { message }) => Err(anyhow::anyhow!(message)),
             _ => Err(anyhow::anyhow!(
                 "The local host did not confirm the action. Check the session before retrying."
             )),
         };
-    outcome(result)
+    match result {
+        Ok(detail) => {
+            Json(json!({"status":"executed","detail":detail,"body":null})).into_response()
+        }
+        Err(error) => outcome(Err(error)),
+    }
 }
 fn outcome(result: Result<()>) -> Response {
     match result {

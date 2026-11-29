@@ -382,6 +382,8 @@ pub struct Frame {
     pub kind: PtyFrameKind,
 }
 
+pub const TERMINAL_EXITED: &str = "terminal_exited";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
@@ -469,6 +471,9 @@ pub enum ClientMessage {
         code: u32,
         #[serde(default)]
         interrupted: Option<bool>,
+        /// Explicit proof from a wrapper that successfully waited for the child.
+        #[serde(default)]
+        child_reaped: bool,
     },
     Start {
         launch: Launch,
@@ -605,6 +610,8 @@ pub enum ServerMessage {
     Detach,
     Started {
         id: String,
+        #[serde(default)]
+        terminal_exited: bool,
     },
     /// Owner rename committed to the DB, with any cmux sidebar push already
     /// attempted. `title` is the effective title `History::summary()` returns.

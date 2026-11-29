@@ -892,15 +892,17 @@ async fn run_with(
     content_shutdown.trigger();
     // Give shells and agents a short chance to save history and flush state.
     child_guard.hangup();
+    let mut child_reaped = false;
     for _ in 0..15 {
         if child.try_wait()?.is_some() {
+            child_reaped = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // The guard also stops descendants still in the process group.
     drop(child_guard);
-    let child_exited = child.wait().is_ok();
+    child_reaped = child_reaped || child.wait().is_ok();
     for mut task in applying {
         if tokio::time::timeout(Duration::from_secs(2), &mut task)
             .await
@@ -909,7 +911,7 @@ async fn run_with(
             task.abort();
         }
     }
-    if child_exited {
+    if child_reaped {
         if let Some(id) = cleanup {
             if super::opencode_bridge::cleanup_after_exit(dir, &id).is_err() {
                 eprintln!("CONVERSATIONS_BRIDGE_CLEANUP: Cannot remove private launch config. Check the host runtime directory permissions.");
@@ -929,7 +931,11 @@ async fn run_with(
         let _ = input.join();
     }
     screen.lock().unwrap().finish();
-    exited_tx.send_replace(Some((code, interrupted)));
+    exited_tx.send_replace(Some(TerminalExit {
+        code,
+        interrupted,
+        child_reaped,
+    }));
     let mut network = network;
     if tokio::time::timeout(Duration::from_secs(4), &mut network)
         .await
@@ -1021,6 +1027,13 @@ fn size_with_window(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TerminalExit {
+    code: u32,
+    interrupted: bool,
+    child_reaped: bool,
+}
+
 struct ConnectionState {
     sharing: Arc<AtomicBool>,
     ever_connected: bool,
@@ -1033,7 +1046,7 @@ async fn connect_loop(
     registration: Registration,
     screen: SharedScreen,
     commands: mpsc::Sender<ServerMessage>,
-    mut exited: watch::Receiver<Option<(u32, bool)>>,
+    mut exited: watch::Receiver<Option<TerminalExit>>,
     mut local_input: broadcast::Receiver<Vec<u8>>,
     peer_results: broadcast::Receiver<ClientMessage>,
 ) {
@@ -1097,7 +1110,7 @@ async fn connection(
     registration: &Registration,
     screen: &SharedScreen,
     commands: &mpsc::Sender<ServerMessage>,
-    exited: &mut watch::Receiver<Option<(u32, bool)>>,
+    exited: &mut watch::Receiver<Option<TerminalExit>>,
     local_input: &mut broadcast::Receiver<Vec<u8>>,
     state: &mut ConnectionState,
 ) -> Result<()> {
@@ -1141,7 +1154,7 @@ async fn connection(
                 result = &mut reader => { result??; return Ok(()); }
                 _ = exited.changed() => {
                     let code = *exited.borrow();
-                    if let Some((code, interrupted)) = code {
+                    if let Some(TerminalExit { code, interrupted, child_reaped }) = code {
                         // The stdin thread has joined: flush its final observations
                         // before telling the daemon to tear down this session.
                         loop {
@@ -1154,7 +1167,7 @@ async fn connection(
                         }
                         let snapshot = screen.lock().unwrap().snapshot();
                         write_message(&mut write, &ClientMessage::Frame { frame: snapshot }).await?;
-                        write_message(&mut write, &ClientMessage::Exit { code, interrupted: Some(interrupted) }).await?;
+                        write_message(&mut write, &ClientMessage::Exit { code, interrupted: Some(interrupted), child_reaped }).await?;
                         return Ok(());
                     }
                 }

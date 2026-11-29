@@ -1810,9 +1810,15 @@ mod tests {
                     ("reply", LocalAction::Reply { text, .. }) => assert_eq!(text, "hello"),
                     _ => panic!("wrong action"),
                 }
-                write_message(&mut socket, &ServerMessage::Started { id: "test".into() })
-                    .await
-                    .unwrap();
+                write_message(
+                    &mut socket,
+                    &ServerMessage::Started {
+                        id: "test".into(),
+                        terminal_exited: false,
+                    },
+                )
+                .await
+                .unwrap();
             }
         });
         let id = "00000000-0000-0000-0000-000000000001";

@@ -98,15 +98,7 @@ pub(super) async fn action(
     };
     ensure!(authz::envelope::valid_session_id(&id), "invalid session id");
     match action {
-        LocalAction::End { session } => {
-            ensure!(
-                host.sessions.lock().unwrap().contains_key(&session),
-                "session is not running on this host"
-            );
-            host.journal_end(&session).await;
-            authz::store::Store::open(&host.dir)?.close_for_restore(&session)?;
-            host.deliver_end(&session);
-        }
+        LocalAction::End { session } => host.end_registered(&session).await?,
 
         LocalAction::Start {
             session,

@@ -916,13 +916,7 @@ describe("private active-session tabs", () => {
   });
 
   it("keeps a private tab closed when an invalidate refetch still returns it as running", async () => {
-    // Regression: `hostControl.endSession` returns the moment the host accepts
-    // the signed op — the agent process is still being reaped, so the private
-    // channel's `listSessions(runningOnly: true)` triggered by the post-end
-    // invalidation can still carry the just-closed id. If the pending-close
-    // guard is cleared before that refetch lands, the tab flickers back.
-    const confirmation = deferred<never[]>();
-    vi.spyOn(hostControl, "privateRead").mockReturnValue(confirmation.promise);
+    const confirmation = deferred<"terminal_exited">();
     const { PrivateSessionTabs } = await import("./LiveTabs");
     const sessions = [
       {
@@ -944,7 +938,7 @@ describe("private active-session tabs", () => {
         last_activity: null,
       },
     ];
-    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(confirmation.promise);
     const queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -974,7 +968,7 @@ describe("private active-session tabs", () => {
     await waitFor(() =>
       expect(screen.queryByRole("tab", { name: /private one/i })).toBeNull(),
     );
-    // Give invalidation + refetch a chance to race the clearClosing step.
+    // A running snapshot can arrive while End is waiting for exit proof.
     await act(async () => {
       await queryClient.refetchQueries({
         queryKey: ["private", "host", "active-sessions"],
@@ -983,7 +977,7 @@ describe("private active-session tabs", () => {
     expect(
       screen.queryByRole("tab", { name: /private one/i }),
     ).toBeNull();
-    await act(async () => confirmation.resolve([]));
+    await act(async () => confirmation.resolve("terminal_exited"));
   });
 
   it("drops the tab immediately when ending from the Actions menu, not only from the ✕", async () => {
@@ -1235,7 +1229,8 @@ describe("all-hosts close", () => {
 
   it("keeps a queued stop hidden across polling and reconnect and reports a still-running session at the deadline", async () => {
     vi.useFakeTimers();
-    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
     const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
     mount();
     close("Alpha");
@@ -1282,29 +1277,62 @@ describe("all-hosts close", () => {
     await act(async () => end.reject(new Error("page closed")));
   });
 
-  it("restores a tab immediately when the confirmation read fails", async () => {
-    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+  it("restores a disconnected wrapper's tab and retains the warning across polls", async () => {
+    vi.useFakeTimers();
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
     const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
     mount();
-    read.mockRejectedValueOnce(new Error("disconnected"));
     close("Alpha");
-    expect(
-      await screen.findByText(/stop could not be confirmed/i),
-    ).toBeVisible();
-    expect(tab("Alpha")).toBeVisible();
+    read.mockResolvedValue([rows[1]]);
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(tab("Alpha")).toBeNull();
+    await act(async () => end.reject(new Error("The host lost the wrapper connection.")));
+    expect(tab("Alpha")).toHaveTextContent(/stop unconfirmed/i);
+    expect(screen.getByText(/stop could not be confirmed/i)).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(tab("Alpha")).toHaveTextContent(/stop unconfirmed/i);
   });
 
-  it("commits a confirmed stop even if the archive refetch stalls", async () => {
+  it("restores the tab when an older host only acknowledges queuing End", async () => {
     const end = deferred<void>();
     vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
     const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
     const client = mount();
     close("Alpha");
-    read
-      .mockReset()
-      .mockResolvedValueOnce([])
-      .mockReturnValue(new Promise(() => {}));
+    read.mockResolvedValue([rows[1]]);
     await act(async () => end.resolve());
+    expect(tab("Alpha")).toHaveTextContent(/stop unconfirmed/i);
+    expect(screen.getByText(/stop could not be confirmed/i)).toBeVisible();
+    await act(async () => client.refetchQueries({ queryKey: active }));
+    expect(tab("Alpha")).toHaveTextContent(/stop unconfirmed/i);
+  });
+
+  it("keeps an exited wrapper's tab gone after explicit confirmation", async () => {
+    vi.useFakeTimers();
+    const end = deferred<"terminal_exited">();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    close("Alpha");
+    read.mockResolvedValue([rows[1]]);
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(tab("Alpha")).toBeNull();
+    await act(async () => end.resolve("terminal_exited"));
+    await act(async () => vi.advanceTimersByTimeAsync(45_000));
+    expect(tab("Alpha")).toBeNull();
+    expect(tab("Beta")).toBeVisible();
+    expect(screen.queryByText(/stop could not be confirmed/i)).toBeNull();
+  });
+
+  it("commits a confirmed stop even if the archive refetch stalls", async () => {
+    const end = deferred<"terminal_exited">();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    const client = mount();
+    close("Alpha");
+    read.mockReturnValue(new Promise(() => {}));
+    await act(async () => end.resolve("terminal_exited"));
     expect(
       client.getQueryData<typeof rows>(archive)?.find((s) => s.id === "alpha")
         ?.running,
