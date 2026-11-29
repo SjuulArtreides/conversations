@@ -280,29 +280,17 @@ CREATE TABLE IF NOT EXISTS refused_vouched_keys(
   cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
   label TEXT NOT NULL, refused_at INTEGER NOT NULL,
   PRIMARY KEY(cred_id, source_host_id));
--- Stage 2: sender-side per-receiver monotone counter. One row per paired
--- receiver; advanced only at the moment a statement is written to the
--- channel, so an outbox retry reuses the same `seq` embedded in the signed
--- statement. The receiver's `vouch_rx_seq` mirrors this value under its
--- own write lock.
+-- The counter survives unpairing and re-pairing with the same host key.
 CREATE TABLE IF NOT EXISTS vouch_tx_seq(
   target_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
--- Stage 2 + 3 durable outbox for vouch statements this host has committed
--- to sending to a paired machine. One row per (target, cred_id, op): a
--- later queued action replaces an earlier queued one for the same
--- (target, cred_id). The `statement` and `signature` are the exact
--- already-signed bytes so a retry across a host restart reuses the same
--- signed form and the same `seq`. `attempts` and `last_error` are
--- diagnostic; the loop never gives up (unpair clears the row). Removal is
--- the sender's own commit after the receiver acknowledged with
--- `status=executed`.
+-- Acknowledged grants stay here so a future revocation can withdraw them.
+-- A pending withdrawal replaces a grant and stays until the peer acknowledges.
 CREATE TABLE IF NOT EXISTS vouch_outbox(
-  target_host_id TEXT NOT NULL, cred_id TEXT NOT NULL, op TEXT NOT NULL,
+  target_host_id TEXT NOT NULL, cred_id TEXT NOT NULL, op TEXT NOT NULL CHECK(op IN ('grant','withdraw')),
   seq INTEGER NOT NULL, statement BLOB NOT NULL, signature BLOB NOT NULL,
   queued_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-  last_attempt_at INTEGER, last_error TEXT,
+  last_attempt_at INTEGER, last_error TEXT, delivered_at INTEGER,
   PRIMARY KEY(target_host_id, cred_id));
-CREATE INDEX IF NOT EXISTS vouch_outbox_by_queued ON vouch_outbox(queued_at);
 "#;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
@@ -1372,19 +1360,25 @@ pub(super) fn credential_allows(
         return Ok(Err("this key kind cannot hold this capability"));
     }
     if !ceiling.split(',').any(|c| c == cap.as_str()) {
-        return Ok(Err("capability outside credential ceiling"));
+        let vouched = kind == Kind::Owner
+            && auth == "raw_key"
+            && super::vouch::VOUCHED_CAPS.contains(&cap)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vouched_browser_keys v JOIN paired_machines p
+                   ON p.host_id=v.source_host_id AND p.unpaired_at IS NULL
+                   WHERE v.cred_id=?1 AND v.withdrawn_at IS NULL)",
+                [cred_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if !vouched {
+            return Ok(Err("capability outside credential ceiling"));
+        }
     }
     Ok(Ok(kind))
 }
 
 /// Paired tools require every effective writer to hold host-wide owner access.
 pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
-    const OWNER: [Cap; 4] = [
-        Cap::HistoryRead,
-        Cap::SessionWrite,
-        Cap::SessionStart,
-        Cap::SessionReopen,
-    ];
     if conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_interactions WHERE session_id=?1 AND drain_pending=1)",
         [session],
@@ -1402,7 +1396,7 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
         if current_grant(conn, &kid, Cap::SessionWrite, Some(session), false, None)?.is_err() {
             continue;
         }
-        for cap in OWNER {
+        for cap in super::vouch::VOUCHED_CAPS {
             if current_grant(conn, &kid, cap, None, false, None)?.is_err() {
                 return Ok(false);
             }
@@ -1417,7 +1411,7 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
         })? {
             let (id, browser, caps) = row?;
             if delegated_parent(conn, &browser, Cap::SessionWrite, session, &id, now)?.is_ok()
-                && !OWNER
+                && !super::vouch::VOUCHED_CAPS
                     .iter()
                     .all(|cap| caps.split(',').any(|grant| grant == cap.as_str()))
             {
@@ -1754,7 +1748,14 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cred_id = Self::insert_credential(&tx, kind, alg, public_key, label, grants)?;
+        let cred_id = if kind == Kind::Owner && alg == Alg::Es256 {
+            match super::vouch::approve_independently(&tx, public_key, label, grants, now_secs())? {
+                Some(kid) => kid,
+                None => Self::insert_credential(&tx, kind, alg, public_key, label, grants)?,
+            }
+        } else {
+            Self::insert_credential(&tx, kind, alg, public_key, label, grants)?
+        };
         if kind == Kind::Owner && alg == Alg::Es256 {
             tx.execute(
                 "DELETE FROM refused_browser_keys WHERE kid = ?1",
@@ -2874,6 +2875,13 @@ impl Store {
                 "affected approvals changed; review the revocation again"
             );
         }
+        tx.execute(
+            "INSERT INTO refused_browser_keys(kid,label,refused_at)
+             SELECT cred_id,label,?2 FROM credentials WHERE cred_id=?1 AND EXISTS(
+                SELECT 1 FROM vouched_browser_keys WHERE cred_id=?1)
+             ON CONFLICT(kid) DO NOTHING",
+            params![cred_id, now],
+        )?;
         let result = Self::revoke_tree(&tx, cred_id, now)?;
         tx.commit()?;
         Ok(result)
@@ -2890,6 +2898,8 @@ impl Store {
             VALUES(?1)
             UNION SELECT CASE WHEN EXISTS(SELECT 1 FROM independent_pairings p WHERE p.agent_kid=c.cred_id)
                 THEN 'base:' || c.cred_id ELSE c.cred_id END FROM credentials c JOIN tree t ON c.approver=t.id OR 'base:' || c.approver=t.id
+                WHERE NOT EXISTS(SELECT 1 FROM vouched_browser_keys v
+                    WHERE v.cred_id=c.cred_id AND c.approver='pairing:' || v.source_host_id)
             UNION SELECT 'pairing:' || p.host_id FROM independent_pairings p JOIN tree t ON p.approver=t.id OR p.agent_kid=t.id OR 'base:' || p.approver=t.id
             UNION SELECT 'delegation:' || d.dlg_id FROM delegations d JOIN tree t ON d.parent_cred=t.id
         ) INSERT INTO revoked_tree SELECT id FROM tree", [cred_id])?;
@@ -2933,7 +2943,11 @@ impl Store {
         Self::preview_in(&tx, kid)
     }
 
-    fn revoke_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str, now: i64) -> Result<Revocation> {
+    pub(super) fn revoke_tree(
+        tx: &rusqlite::Transaction<'_>,
+        cred_id: &str,
+        now: i64,
+    ) -> Result<Revocation> {
         let earlier: Option<i64> = tx
             .query_row(
                 "SELECT revoked_at FROM credentials WHERE cred_id=?1
@@ -3007,6 +3021,13 @@ impl Store {
         let browser_keys = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        tx.execute(
+            "UPDATE vouched_browser_keys SET withdrawn_at=?1
+             WHERE withdrawn_at IS NULL AND cred_id IN revoked_tree",
+            [now],
+        )?;
+        super::vouch::withdraw_unpaired(tx, now)?;
+        super::vouch::queue_withdrawals(tx, now)?;
         Ok(Revocation {
             already: earlier.is_some(),
             grants,

@@ -372,8 +372,11 @@ async fn run(
                                 }
                                 let mut write = || {
                                     let mut open = rtc.channel(channel).context("channel vanished")?;
-                                    open.write(false, &request)
-                                        .context("could not send the operation")?;
+                                    ensure!(
+                                        open.write(false, &request)
+                                            .context("could not send the operation")?,
+                                        "private channel could not queue the operation"
+                                    );
                                     Ok(())
                                 };
                                 if let Some((payload, signature)) = &vouch {

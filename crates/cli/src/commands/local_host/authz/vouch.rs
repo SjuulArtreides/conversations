@@ -22,7 +22,7 @@
 //! enabled until stage 2; stage 3 adds the withdrawal retry and the local
 //! sticky refusal.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ring::signature;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -339,6 +339,14 @@ impl Store {
             tx.rollback()?;
             return Ok(Err(Reject::PairingAbsent));
         }
+        let now = if authority.is_some() {
+            super::store::now_secs()
+        } else {
+            now
+        };
+        if verified.statement.exp <= now {
+            return Ok(Err(Reject::Expired));
+        }
         if let Some(op) = authority {
             ensure!(
                 op.dlg.is_none()
@@ -373,16 +381,16 @@ impl Store {
         // Permanently refused keys stay refused across restarts and
         // across the sender's retransmissions.
         let refused: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM refused_vouched_keys WHERE cred_id=?1 AND source_host_id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM refused_vouched_keys WHERE cred_id=?1 AND source_host_id=?2
+               UNION ALL SELECT 1 FROM refused_browser_keys WHERE kid=?1)",
             params![verified.cred_id, pairing.host_id],
             |r| r.get(0),
         )?;
-        if refused {
+        if refused && verified.statement.op == VouchOp::Grant {
             tx.rollback()?;
             return Ok(Err(Reject::Refused));
         }
         let op = verified.statement.op;
-        let cred_id = verified.cred_id.clone();
         let outcome = match op {
             VouchOp::Grant => apply_grant(&tx, &verified, pairing, now)?,
             VouchOp::Withdraw => apply_withdraw(&tx, &verified, pairing, now)?,
@@ -393,7 +401,6 @@ impl Store {
             params![pairing.host_id, incoming],
         )?;
         tx.commit()?;
-        let _ = cred_id;
         Ok(Ok(outcome))
     }
 
@@ -534,7 +541,7 @@ pub(super) fn queue_grants(
     for key in vouchable_browser_keys(tx, kid)? {
         for peer in &peers {
             let pending: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2)",
+                "SELECT EXISTS(SELECT 1 FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2 AND delivered_at IS NULL)",
                 params![peer, key.cred_id],
                 |row| row.get(0),
             )?;
@@ -556,10 +563,57 @@ pub(super) fn queue_grants(
             tx.execute(
                 "INSERT INTO vouch_outbox(target_host_id,cred_id,op,seq,statement,signature,queued_at)
                  VALUES(?1,?2,'grant',?3,?4,?5,?6)
-                 ON CONFLICT(target_host_id,cred_id) DO NOTHING",
+                 ON CONFLICT(target_host_id,cred_id) DO UPDATE SET op=excluded.op,seq=excluded.seq,
+                    statement=excluded.statement,signature=excluded.signature,queued_at=excluded.queued_at,
+                    attempts=0,last_attempt_at=NULL,last_error=NULL,delivered_at=NULL",
                 params![peer, key.cred_id, seq, payload, signature, now],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// A grant that may have crossed the wire stays recorded until a withdrawal
+/// is acknowledged. Revocation updates the durable queue in the same transaction.
+pub(super) fn queue_withdrawals(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<()> {
+    let mut rows = tx.prepare(
+        "SELECT o.target_host_id,c.cred_id,c.public_key,c.alg,c.label FROM vouch_outbox o
+         JOIN paired_machines p ON p.host_id=o.target_host_id AND p.unpaired_at IS NULL
+         JOIN credentials c USING(cred_id) WHERE o.op='grant'",
+    )?;
+    let rows = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (peer, kid, key, alg, label) in rows {
+        if !vouchable_browser_keys(tx, Some(&kid))?.is_empty() {
+            continue;
+        }
+        let seq = next_vouch_tx_seq(tx, &peer)?;
+        let (_, payload, signature) = build_statement(
+            tx,
+            &peer,
+            VouchOp::Withdraw,
+            &kid,
+            &key,
+            &alg,
+            &machine_label(&label),
+            seq,
+            now,
+        )?;
+        tx.execute(
+            "UPDATE vouch_outbox SET op='withdraw',seq=?3,statement=?4,signature=?5,queued_at=?6,
+                attempts=0,last_attempt_at=NULL,last_error=NULL,delivered_at=NULL
+             WHERE target_host_id=?1 AND cred_id=?2",
+            params![peer, kid, seq, payload, signature, now],
+        )?;
     }
     Ok(())
 }
@@ -570,6 +624,48 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         queue_grants(&tx, None, target, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn refresh_vouch_queue(&mut self, now: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        queue_withdrawals(&tx, now)?;
+        let expired = {
+            let mut rows = tx.prepare(
+                "SELECT target_host_id,statement FROM vouch_outbox WHERE delivered_at IS NULL AND queued_at<=?1",
+            )?;
+            let found = rows
+                .query_map([now - MAX_LIFETIME_SECS / 2], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            found
+        };
+        for (target, payload) in expired {
+            let previous: VouchStatement = serde_json::from_slice(&payload)?;
+            let key = B64.decode(&previous.key)?;
+            let kid = key_id(&key);
+            let seq = i64::try_from(previous.seq)?;
+            let (_, payload, signature) = build_statement(
+                &tx,
+                &target,
+                previous.op,
+                &kid,
+                &key,
+                &previous.key_alg,
+                &previous.label,
+                seq,
+                now,
+            )?;
+            tx.execute(
+                "UPDATE vouch_outbox SET statement=?4,signature=?5,queued_at=?6
+                 WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3 AND delivered_at IS NULL",
+                params![target, kid, seq, payload, signature, now],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -589,7 +685,7 @@ impl Store {
             "machine pairing changed during vouch"
         );
         let current: Option<(String, String)> = tx.query_row(
-            "SELECT cred_id,op FROM vouch_outbox WHERE target_host_id=?1 AND statement=?2 AND signature=?3",
+            "SELECT cred_id,op FROM vouch_outbox WHERE target_host_id=?1 AND statement=?2 AND signature=?3 AND delivered_at IS NULL",
             params![target, payload, signature],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
@@ -624,7 +720,7 @@ impl Store {
     pub fn pending_vouches(&self, target_host_id: &str) -> Result<Vec<PendingVouch>> {
         let mut stmt = self.conn.prepare(
             "SELECT target_host_id, cred_id, op, seq, statement, signature, queued_at, attempts
-             FROM vouch_outbox WHERE target_host_id=?1
+             FROM vouch_outbox WHERE target_host_id=?1 AND delivered_at IS NULL
              ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![target_host_id], |r| {
@@ -649,33 +745,44 @@ impl Store {
     /// Every outbox row across targets, used by the drain loop so it
     /// can iterate currently paired machines without redoing joins.
     pub fn all_pending_vouch_targets(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT target_host_id FROM vouch_outbox")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT target_host_id FROM vouch_outbox WHERE delivered_at IS NULL",
+        )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Drop the queued row for one (target, cred_id). Called after the
-    /// receiver answered `status=executed`, so a retry does not re-send.
-    pub fn clear_vouch_outbox(
-        &mut self,
-        target_host_id: &str,
-        cred_id: &str,
-        seq: i64,
-    ) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3",
-            params![target_host_id, cred_id, seq],
-        )? > 0)
+    /// Apply only the acknowledgment of the exact queued sequence.
+    pub fn acknowledge_vouch(&mut self, target: &str, kid: &str, seq: i64, now: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3 AND op='withdraw'",
+            params![target, kid, seq],
+        )?;
+        tx.execute(
+            "UPDATE vouch_outbox SET delivered_at=?4,last_error=NULL
+             WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3 AND op='grant'",
+            params![target, kid, seq, now],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
-    /// Clear every queued row for a target. Used by the unpair path so a
-    /// re-pair does not immediately re-send withdraws from the previous
-    /// pairing.
-    pub fn clear_vouch_outbox_for_target(&mut self, target_host_id: &str) -> Result<usize> {
+    pub fn discard_unsupported_grant(&mut self, target: &str, kid: &str, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM vouch_outbox WHERE target_host_id=?1 AND cred_id=?2 AND seq=?3 AND op='grant'",
+            params![target, kid, seq],
+        )?;
+        Ok(())
+    }
+
+    /// Remove rows for a destination that is still unpaired.
+    pub fn discard_unpaired_vouches(&mut self, target_host_id: &str) -> Result<usize> {
         Ok(self.conn.execute(
-            "DELETE FROM vouch_outbox WHERE target_host_id=?1",
+            "DELETE FROM vouch_outbox WHERE target_host_id=?1 AND NOT EXISTS(
+                SELECT 1 FROM paired_machines WHERE host_id=?1 AND unpaired_at IS NULL)",
             params![target_host_id],
         )?)
     }
@@ -687,13 +794,14 @@ impl Store {
         &mut self,
         target_host_id: &str,
         cred_id: &str,
+        seq: i64,
         now: i64,
         error: &str,
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE vouch_outbox SET attempts=attempts+1, last_attempt_at=?3, last_error=?4
-             WHERE target_host_id=?1 AND cred_id=?2",
-            params![target_host_id, cred_id, now, error],
+             WHERE target_host_id=?1 AND cred_id=?2 AND seq=?5 AND delivered_at IS NULL",
+            params![target_host_id, cred_id, now, error, seq],
         )?;
         Ok(())
     }
@@ -743,8 +851,7 @@ pub struct VouchableKey {
     pub label: String,
 }
 
-/// One queued statement the sender still has to deliver. The bytes are
-/// the exact signed form; a retry never re-signs.
+/// A pending signed statement. Refreshing its expiry keeps the same sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingVouch {
     pub target_host_id: String,
@@ -769,9 +876,8 @@ pub struct PendingVouch {
 /// outbox write, so a retry reuses the identical signed bytes (and the
 /// receiver treats a replay as `StaleSequence` or `AlreadyApplied`).
 ///
-/// A random 128-bit `nonce` is generated here. Labels longer than 64
-/// characters are refused rather than silently trimmed: a sender must
-/// present the label shape the receiver will accept.
+/// A random 128-bit nonce is generated here. The caller supplies a label
+/// already normalized by the same rule the receiver checks.
 pub fn build_statement(
     conn: &rusqlite::Connection,
     receiver_host_id: &str,
@@ -843,6 +949,56 @@ pub fn build_statement(
     Ok((statement, payload, signature))
 }
 
+/// An explicit local enrollment can coexist with an already-live vouch.
+pub(super) fn approve_independently(
+    tx: &rusqlite::Transaction<'_>,
+    public: &[u8],
+    label: &str,
+    grants: &[Grant],
+    now: i64,
+) -> Result<Option<String>> {
+    let kid = key_id(public);
+    let ceiling: Option<String> = tx
+        .query_row(
+            "SELECT c.ceiling FROM credentials c WHERE c.cred_id=?1 AND c.public_key=?2
+           AND c.kind='owner' AND c.alg='es256' AND c.auth='raw_key' AND c.revoked_at IS NULL
+           AND EXISTS(SELECT 1 FROM vouched_browser_keys v JOIN paired_machines p
+                ON p.host_id=v.source_host_id AND p.unpaired_at IS NULL WHERE v.cred_id=c.cred_id
+                  AND v.withdrawn_at IS NULL AND c.approver='pairing:' || v.source_host_id)",
+            params![kid, public],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(ceiling) = ceiling else {
+        return Ok(None);
+    };
+    super::store::validate_enrollment(Kind::Owner, label, grants)?;
+    let mut caps: std::collections::BTreeSet<&str> = ceiling.split(',').collect();
+    caps.extend(grants.iter().map(|grant| grant.cap.as_str()));
+    let ceiling = caps.into_iter().collect::<Vec<_>>().join(",");
+    tx.execute(
+        "UPDATE credentials SET approver=NULL,label=?2,ceiling=?3 WHERE cred_id=?1",
+        params![kid, label, ceiling],
+    )?;
+    for grant in grants.iter().filter(|grant| !grant.ceiling_only) {
+        let scope = grant.session.as_deref().unwrap_or(ANY_SESSION);
+        tx.execute(
+            "INSERT INTO grants(cred_id,session_id,cap,granted_at,approver)
+             VALUES(?1,?2,?3,?4,NULL) ON CONFLICT(cred_id,session_id,cap) DO UPDATE SET
+               revoked_at=NULL, approver=NULL,
+               granted_at=CASE WHEN grants.revoked_at IS NULL THEN grants.granted_at ELSE excluded.granted_at END",
+            params![kid, scope, grant.cap.as_str(), now],
+        )?;
+        tx.execute(
+            "INSERT INTO grant_approvals(cred_id,session_id,cap,epoch,approver)
+             SELECT cred_id,session_id,cap,COALESCE(epoch,0),NULL FROM grants
+             WHERE cred_id=?1 AND session_id=?2 AND cap=?3",
+            params![kid, scope, grant.cap.as_str()],
+        )?;
+    }
+    Ok(Some(kid))
+}
+
 fn apply_grant(
     tx: &rusqlite::Transaction<'_>,
     verified: &Verified,
@@ -861,10 +1017,14 @@ fn apply_grant(
     let alg =
         Alg::parse(&verified.statement.key_alg).context("algorithm already validated at verify")?;
     let credential_label = verified.statement.label.clone();
-    let existing: Option<(String, String, Option<i64>)> = tx
+    let existing: Option<(bool, bool, bool)> = tx
         .query_row(
-            "SELECT alg, kind, revoked_at FROM credentials WHERE cred_id=?1",
-            params![verified.cred_id],
+            "SELECT kind='owner' AND alg='es256' AND auth='raw_key' AND public_key=?2,
+                    revoked_at IS NOT NULL,
+                    EXISTS(SELECT 1 FROM vouched_browser_keys v WHERE v.cred_id=c.cred_id
+                           AND c.approver='pairing:' || v.source_host_id)
+             FROM credentials c WHERE cred_id=?1",
+            params![verified.cred_id, verified.key_bytes],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -895,24 +1055,25 @@ fn apply_grant(
                 cred_id: verified.cred_id.clone(),
             })
         }
-        Some((existing_alg, _, revoked_at)) => {
-            // The key is already enrolled here (either approved locally
-            // or by another sender). Accept the vouch as an additional
-            // approval only when the existing enrolment names the same
-            // algorithm and the credential is still live. A key that
-            // was explicitly revoked here keeps being rejected until
-            // the owner re-approves it locally.
-            if existing_alg != alg.as_str() {
-                bail!(
-                    "vouched key is already enrolled under a different algorithm; refusing to upgrade"
-                );
-            }
-            if revoked_at.is_some() {
-                // Cannot revive a revoked credential by relay. The
-                // owner must reapprove locally first.
+        Some((matching, revoked, previously_vouched)) => {
+            if !matching {
                 return Ok(Applied::AlreadyApplied {
                     cred_id: verified.cred_id.clone(),
                 });
+            }
+            // Earlier local revocations remain final. A vouch-only credential
+            // may return after an unpair or remote withdrawal, or once the
+            // owner explicitly clears their local refusal.
+            if revoked {
+                if !previously_vouched {
+                    return Ok(Applied::AlreadyApplied {
+                        cred_id: verified.cred_id.clone(),
+                    });
+                }
+                tx.execute(
+                    "UPDATE credentials SET revoked_at=NULL,approver=?2 WHERE cred_id=?1",
+                    params![verified.cred_id, approver],
+                )?;
             }
             let already_vouched: Option<i64> = tx
                 .query_row(
@@ -962,63 +1123,101 @@ fn apply_withdraw(
     pairing: &PairedMachine,
     now: i64,
 ) -> Result<Applied> {
-    let approver = approver_node(&pairing.host_id);
-    let row: Option<(i64, Option<i64>)> = tx
-        .query_row(
-            "SELECT seq, withdrawn_at FROM vouched_browser_keys
-             WHERE cred_id=?1 AND source_host_id=?2",
-            params![verified.cred_id, pairing.host_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((_, withdrawn_at)) = row else {
+    let kid = &verified.cred_id;
+    if !remove_vouch(tx, kid, &pairing.host_id, now)? {
         return Ok(Applied::AlreadyWithdrawn {
-            cred_id: verified.cred_id.clone(),
-        });
-    };
-    if withdrawn_at.is_some() {
-        return Ok(Applied::AlreadyWithdrawn {
-            cred_id: verified.cred_id.clone(),
+            cred_id: kid.clone(),
         });
     }
-    tx.execute(
-        "UPDATE vouched_browser_keys SET withdrawn_at=?3
-         WHERE cred_id=?1 AND source_host_id=?2",
-        params![verified.cred_id, pairing.host_id, now],
+    let removed = tx.query_row(
+        "SELECT revoked_at IS NOT NULL FROM credentials WHERE cred_id=?1",
+        [kid],
+        |row| row.get(0),
     )?;
+    Ok(Applied::Withdrawn {
+        cred_id: kid.clone(),
+        removed,
+    })
+}
+
+pub(super) fn withdraw_unpaired(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<()> {
+    let mut rows = tx.prepare(
+        "SELECT v.cred_id,v.source_host_id FROM vouched_browser_keys v JOIN paired_machines p
+           ON p.host_id=v.source_host_id WHERE v.withdrawn_at IS NULL AND p.unpaired_at IS NOT NULL",
+    )?;
+    let rows = rows
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (kid, source) in rows {
+        remove_vouch(tx, &kid, &source, now)?;
+    }
+    tx.execute(
+        "DELETE FROM vouch_outbox WHERE target_host_id IN (SELECT host_id FROM paired_machines WHERE unpaired_at IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn remove_vouch(tx: &rusqlite::Transaction<'_>, kid: &str, source: &str, now: i64) -> Result<bool> {
+    let approver = approver_node(source);
+    if tx.execute(
+        "UPDATE vouched_browser_keys SET withdrawn_at=?3
+         WHERE cred_id=?1 AND source_host_id=?2 AND withdrawn_at IS NULL",
+        params![kid, source, now],
+    )? == 0
+    {
+        return Ok(false);
+    }
     // Remove only the approvals that descend from this sender. The
     // revocation tree's recursive CTE walks `approver=?` edges and
     // cascades through the pairing's lineage, leaving any independent
     // local approval of the same key untouched.
-    let before: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM grants g WHERE g.cred_id=?1 AND g.revoked_at IS NULL)",
-        params![verified.cred_id],
-        |r| r.get(0),
-    )?;
     tx.execute(
-        "DELETE FROM grant_approvals WHERE cred_id=?1 AND approver=?2",
-        params![verified.cred_id, approver],
+        "DELETE FROM grant_approvals WHERE cred_id=?1 AND approver=?2 AND session_id=?3
+           AND cap IN (?4,?5,?6,?7)",
+        params![
+            kid,
+            approver,
+            ANY_SESSION,
+            VOUCHED_CAPS[0].as_str(),
+            VOUCHED_CAPS[1].as_str(),
+            VOUCHED_CAPS[2].as_str(),
+            VOUCHED_CAPS[3].as_str()
+        ],
     )?;
     // A grant whose only approver was this sender loses its approver
     // reference. Switch it to a surviving approval; or revoke it when
     // none remain.
     let mut stmt = tx.prepare(
         "SELECT session_id, cap, COALESCE(epoch,0) FROM grants
-         WHERE cred_id=?1 AND revoked_at IS NULL AND approver=?2",
+         WHERE cred_id=?1 AND revoked_at IS NULL AND approver=?2 AND session_id=?3
+           AND cap IN (?4,?5,?6,?7)",
     )?;
     let touched: Vec<(String, String, i64)> = stmt
-        .query_map(params![verified.cred_id, approver], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(
+            params![
+                kid,
+                approver,
+                ANY_SESSION,
+                VOUCHED_CAPS[0].as_str(),
+                VOUCHED_CAPS[1].as_str(),
+                VOUCHED_CAPS[2].as_str(),
+                VOUCHED_CAPS[3].as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
+    let mut revoked = false;
     for (session, cap, epoch) in touched {
         let surviving: Option<Option<String>> = tx
             .query_row(
                 "SELECT approver FROM grant_approvals
                  WHERE cred_id=?1 AND session_id=?2 AND cap=?3 AND epoch=?4
                  ORDER BY approval_id LIMIT 1",
-                params![verified.cred_id, session, cap, epoch],
+                params![kid, session, cap, epoch],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1027,34 +1226,54 @@ fn apply_withdraw(
                 tx.execute(
                     "UPDATE grants SET approver=?5
                      WHERE cred_id=?1 AND session_id=?2 AND cap=?3 AND COALESCE(epoch,0)=?4",
-                    params![verified.cred_id, session, cap, epoch, approver_opt],
+                    params![kid, session, cap, epoch, approver_opt],
                 )?;
             }
             None => {
+                revoked = true;
                 tx.execute(
                     "UPDATE grants SET revoked_at=?5
                      WHERE cred_id=?1 AND session_id=?2 AND cap=?3 AND COALESCE(epoch,0)=?4",
-                    params![verified.cred_id, session, cap, epoch, now],
+                    params![kid, session, cap, epoch, now],
                 )?;
             }
         }
     }
-    // When no grant remains, mark the credential revoked here too.
     let any_live: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND revoked_at IS NULL)",
-        params![verified.cred_id],
+        [kid],
         |r| r.get(0),
     )?;
     if !any_live {
+        Store::revoke_tree(tx, kid, now)?;
+    } else {
+        // Preserve a different vouch source as the credential's parent
+        // when it still holds a grant authorized by that pairing.
         tx.execute(
-            "UPDATE credentials SET revoked_at=?2 WHERE cred_id=?1 AND revoked_at IS NULL",
-            params![verified.cred_id, now],
+            "UPDATE credentials SET approver=COALESCE(
+                (SELECT 'pairing:' || source_host_id FROM vouched_browser_keys v
+                 JOIN paired_machines p ON p.host_id=v.source_host_id
+                 WHERE v.cred_id=?1 AND v.withdrawn_at IS NULL AND p.unpaired_at IS NULL
+                 ORDER BY source_host_id LIMIT 1), approver)
+             WHERE cred_id=?1 AND approver=?2",
+            params![kid, approver],
         )?;
+        if revoked {
+            tx.execute(
+                "UPDATE session_interactions AS i SET drain_pending=1 WHERE EXISTS(
+                   SELECT 1 FROM grants g WHERE g.cred_id=?1 AND g.cred_id=i.kid
+                     AND g.cap=i.cap AND g.session_id IN ('*',i.session_id)
+                     AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)",
+                [kid],
+            )?;
+            tx.execute(
+                "INSERT INTO channel_generations(cred_id,generation) VALUES(?1,1)
+                 ON CONFLICT(cred_id) DO UPDATE SET generation=generation+1",
+                [kid],
+            )?;
+        }
     }
-    Ok(Applied::Withdrawn {
-        cred_id: verified.cred_id.clone(),
-        removed: before && !any_live,
-    })
+    Ok(true)
 }
 
 fn insert_grant_approvals(
@@ -1063,6 +1282,14 @@ fn insert_grant_approvals(
     approver: &str,
 ) -> Result<()> {
     for cap in VOUCHED_CAPS {
+        tx.execute(
+            "INSERT INTO grant_approvals(cred_id,session_id,cap,epoch,approver)
+             SELECT cred_id,session_id,cap,COALESCE(epoch,0),approver FROM grants g
+             WHERE cred_id=?1 AND session_id=?2 AND cap=?3 AND revoked_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM grant_approvals a WHERE a.cred_id=g.cred_id
+                AND a.session_id=g.session_id AND a.cap=g.cap AND a.epoch=COALESCE(g.epoch,0))",
+            params![cred_id, ANY_SESSION, cap.as_str()],
+        )?;
         tx.execute(
             "INSERT INTO grant_approvals(cred_id,session_id,cap,epoch,approver)
              SELECT cred_id,session_id,cap,COALESCE(epoch,0),?3 FROM grants

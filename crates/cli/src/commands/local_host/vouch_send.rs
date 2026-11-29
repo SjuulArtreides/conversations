@@ -8,17 +8,15 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 
 use super::authz::envelope::HOST_SCOPE;
 use super::authz::store::{now_secs, Store};
+use super::authz::vouch::VouchOp;
 use super::machines::Net;
-
-// Enable delivery with the withdrawal path. Until then, the host may queue
-// grants locally, but never sends them.
-pub(super) const SEND_ENABLED: bool = cfg!(test);
 
 pub(super) async fn drain(net: &Net<'_>, dir: &Path) -> Result<()> {
     let mut store = Store::open(dir)?;
+    store.refresh_vouch_queue(now_secs())?;
     for target in store.all_pending_vouch_targets()? {
         let Some(pair) = store.paired_machine(&target)? else {
-            store.clear_vouch_outbox_for_target(&target)?;
+            store.discard_unpaired_vouches(&target)?;
             continue;
         };
         for row in store.pending_vouches(&target)? {
@@ -38,18 +36,38 @@ pub(super) async fn drain(net: &Net<'_>, dir: &Path) -> Result<()> {
             .await;
             match result {
                 Ok((status, detail))
-                    if status == "executed"
-                        || (status == "refused"
-                            && detail.as_deref() == Some("unknown operation")) =>
+                    if status == "executed" && detail.as_deref() == Some("vouch acknowledged") =>
                 {
-                    store.clear_vouch_outbox(&target, &row.cred_id, row.seq)?;
+                    store.acknowledge_vouch(&target, &row.cred_id, row.seq, now_secs())?;
+                }
+                Ok((status, detail))
+                    if status == "refused"
+                        && detail.as_deref() == Some("unknown operation")
+                        && row.op == VouchOp::Grant =>
+                {
+                    // The unsigned directory cannot claim this. The channel
+                    // reply is signed by this exact paired peer.
+                    store.discard_unsupported_grant(&target, &row.cred_id, row.seq)?;
+                    break;
                 }
                 result => {
                     let error = match result {
-                        Ok((status, _)) => status,
-                        Err(error) => error.to_string(),
+                        Ok(_) => "peer did not acknowledge".to_owned(),
+                        Err(_) => "private connection failed".to_owned(),
                     };
-                    store.record_vouch_attempt(&target, &row.cred_id, now_secs(), &error)?;
+                    store.record_vouch_attempt(
+                        &target,
+                        &row.cred_id,
+                        row.seq,
+                        now_secs(),
+                        &error,
+                    )?;
+                    if row.attempts == 0 && row.op == VouchOp::Withdraw {
+                        eprintln!(
+                            "Browser vouch {:?} pending for {} ({error})",
+                            row.op, pair.label
+                        );
+                    }
                     // Later sequences would make this one stale at the receiver.
                     break;
                 }
@@ -65,9 +83,6 @@ pub(super) async fn run_loop(
     client: reqwest::Client,
     cookie: Option<String>,
 ) {
-    if !SEND_ENABLED {
-        return;
-    }
     let net = Net {
         http: &client,
         server: &server,
@@ -80,7 +95,7 @@ pub(super) async fn run_loop(
         if let Err(error) = drain(&net, &dir).await {
             eprintln!("Browser vouch delivery: {error:#}");
         }
-        tokio::time::sleep(Duration::from_secs(45)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 

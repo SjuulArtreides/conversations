@@ -4385,17 +4385,13 @@ async fn machine_vouch_signed(
     signature: &[u8],
 ) -> Result<String> {
     use authz::vouch::{Applied, Reject};
-    anyhow::ensure!(
-        super::vouch_send::SEND_ENABLED,
-        "browser vouch delivery is disabled"
-    );
     let (dir, verified, payload, signature) = (
         host.dir.clone(),
         op.clone(),
         payload.to_vec(),
         signature.to_vec(),
     );
-    tokio::task::spawn_blocking(move || -> Result<String> {
+    let withdrawn = tokio::task::spawn_blocking(move || -> Result<bool> {
         authz::dispatch::begin(&dir, &verified)?;
         let mut store = authz::store::Store::open(&dir)?;
         // The outer signed envelope was already verified against the
@@ -4416,26 +4412,17 @@ async fn machine_vouch_signed(
             authz::store::now_secs(),
             Some(&verified),
         )?;
-        // A Reject is the firewall point, not a transient failure: the
-        // receiver answers `executed` with the reason so the sender's
-        // outbox stops retrying the signed statement. (Everything in
-        // `Reject` is non-retryable: bad signature, wrong audience,
-        // expired, stale sequence, permanently refused.) An
-        // apply_vouch error (SQL etc.) is a true failure.
-        let detail = match outcome {
-            Ok(Applied::Enrolled { cred_id }) => format!("enrolled {cred_id}"),
-            Ok(Applied::AlreadyApplied { cred_id }) => format!("already applied {cred_id}"),
-            Ok(Applied::Withdrawn { cred_id, removed }) => format!(
-                "withdrew {cred_id}{}",
-                if removed { " (credential revoked)" } else { "" }
-            ),
-            Ok(Applied::AlreadyWithdrawn { cred_id }) => format!("already withdrawn {cred_id}"),
-            Err(Reject::PairingAbsent) => "pairing no longer current".to_owned(),
-            Err(reject) => format!("refused: {reject}"),
-        };
-        Ok(detail)
+        match outcome {
+            Ok(Applied::Withdrawn { .. }) => Ok(true),
+            Ok(_) | Err(Reject::StaleSequence | Reject::Refused) => Ok(false),
+            Err(error) => anyhow::bail!("browser vouch refused: {error}"),
+        }
     })
-    .await?
+    .await??;
+    if withdrawn {
+        host.interrupt_revoked().await?;
+    }
+    Ok("vouch acknowledged".to_owned())
 }
 
 /// The signing machine unpaired this one: drop its pairing here too, then

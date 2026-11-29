@@ -55,6 +55,9 @@ const MAX_PEERS: usize = 4;
 const MAX_CANDIDATES: usize = 4;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
+// Vouches use one native request per channel. Release the receiving slot
+// promptly even when an SCTP stream reset races the sender's socket cleanup.
+const VOUCH_IDLE_LIMIT: Duration = Duration::from_secs(2);
 const PEER_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// Requests waiting behind the one being handled; more closes the channel.
 const MAX_QUEUED: usize = 48;
@@ -471,6 +474,7 @@ async fn run(
         mpsc::channel::<ChannelReply>(conversations_core::private_channel::MAX_INBOUND_TRANSFERS);
     let mut awaiting: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
     let mut active = Instant::now();
+    let mut idle_limit = IDLE_LIMIT;
     let mut check_authority = tokio::time::interval(Duration::from_millis(250));
     check_authority.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reason = loop {
@@ -489,7 +493,17 @@ async fn run(
         for arrival in arrived.drain(..) {
             active = Instant::now();
             match arrival {
-                Arrival::Op(id, frame) => queue.push_back((id, frame)),
+                Arrival::Op(id, frame) => {
+                    idle_limit = if super::authz::envelope::claimed_operation(&frame.payload)
+                        .as_deref()
+                        == Some("machine.vouch")
+                    {
+                        VOUCH_IDLE_LIMIT
+                    } else {
+                        IDLE_LIMIT
+                    };
+                    queue.push_back((id, frame));
+                }
                 Arrival::Chunk {
                     transfer,
                     file,
@@ -562,7 +576,7 @@ async fn run(
         if now - start > PEER_LIFETIME {
             break "lifetime reached".into();
         }
-        if !busy && subs.is_empty() && now - active > IDLE_LIMIT {
+        if !busy && subs.is_empty() && now - active > idle_limit {
             break "idle".into();
         }
         if !rtc.is_alive() {
