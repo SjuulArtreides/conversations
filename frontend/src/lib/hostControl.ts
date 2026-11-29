@@ -1562,7 +1562,7 @@ export const hostControl = {
 
 export interface InputChannel {
   /** Queue raw terminal input. Order is preserved; never retried. */
-  send(text: string): void;
+  send(input: string | Uint8Array): void;
   close(): void;
 }
 
@@ -1580,16 +1580,21 @@ export function createInputChannel(
 ): InputChannel {
   const ch = randomHex(16);
   let seq = 0;
-  let pending = "";
+  const pending: (string | Uint8Array)[] = [];
   let busy = false;
   let closed = false;
   async function flush() {
     if (busy) return;
     busy = true;
     try {
-      while (pending && !closed) {
-        const [chunk, rest] = takeChunk(pending);
-        pending = rest;
+      while (pending.length && !closed) {
+        const input = pending.shift()!;
+        const [chunk, rest] =
+          typeof input === "string"
+            ? takeChunk(input)
+            : [input.subarray(0, MAX_INPUT_CHARS), input.subarray(MAX_INPUT_CHARS)];
+        if (rest.length) pending.unshift(rest);
+        const bytes = typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
         await channelOperation(
           hostOrActive(hostId),
           "session.input",
@@ -1597,13 +1602,13 @@ export function createInputChannel(
           {
             ch,
             seq: (seq += 1),
-            b64: toBase64(new TextEncoder().encode(chunk)),
+            b64: toBase64(bytes),
           },
           STREAM_LIFETIME_SECS,
         );
       }
     } catch (error) {
-      pending = "";
+      pending.length = 0;
       if (!closed) {
         onError(
           error instanceof HostControlError
@@ -1619,14 +1624,19 @@ export function createInputChannel(
     }
   }
   return {
-    send(text) {
-      if (closed || !text) return;
-      pending += text;
+    send(input) {
+      if (closed || !input.length) return;
+      const tail = pending.at(-1);
+      if (typeof input === "string" && typeof tail === "string") {
+        pending[pending.length - 1] = tail + input;
+      } else {
+        pending.push(input);
+      }
       void flush();
     },
     close() {
       closed = true;
-      pending = "";
+      pending.length = 0;
     },
   };
 }
