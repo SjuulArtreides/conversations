@@ -1445,6 +1445,7 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     std::fs::create_dir(&barrier).unwrap();
     let extra = [("CONVERSATIONS_TEST_PEER_BEFORE_WRITE", barrier.as_path())];
     let mut paused = a.mcp(S, false, &extra).await;
+    // Exercise more aborts than the host's four peer slots.
     for (tool, args) in [
         (
             "sessions_handoff",
@@ -1456,7 +1457,11 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
             }),
         ),
         ("sessions_end", json!({"session_id": child})),
-    ] {
+    ]
+    .into_iter()
+    .cycle()
+    .take(6)
+    {
         let hold = barrier.join("hold");
         let ready = barrier.join("ready");
         std::fs::write(&hold, b"hold").unwrap();
@@ -1733,9 +1738,32 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
     let admitted_start = admitted_start.unwrap_err();
     assert!(
-        admitted_start.contains("only a currently paired machine"),
+        admitted_start.contains("only a currently paired machine")
+            || admitted_start.contains("no signed answer"),
         "{admitted_start}"
     );
+    let admitted_child: String = rusqlite::Connection::open(a.runtime.join("authz.db"))
+        .unwrap()
+        .query_row(
+            "SELECT child_session_id FROM paired_start_sends
+             WHERE source_session=?1 AND idem='start-admitted-before-unpair'",
+            [S],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Unpair can also close the active channel before it carries the refusal.
+    // In either case the target must have refused the already admitted effect.
+    wait_until("the target journal rejected the admitted start", 10, || {
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM op_journal WHERE session_id='{admitted_child}'
+             AND state='failed' AND result='authority_revoked'"
+        )) == 1
+    })
+    .await;
+    assert!(!b
+        .stubs
+        .join(format!("claude.pid.{admitted_child}"))
+        .exists());
     let (_, a_kid) = a.agent_key();
     assert_eq!(
         b.authz_count(&format!(
