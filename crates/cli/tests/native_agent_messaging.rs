@@ -467,15 +467,16 @@ async fn mixed_paired_messaging_versions() {
     }
 }
 
-/// Use an actual released host with pairing and no paired start/end operations.
+/// Exercise the released 0.80 peer and a running MCP across a local upgrade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires CONVERSATIONS_TEST_080_BIN (a released 0.80.0 host)"]
-async fn mixed_paired_start_and_end_with_released_080() {
+async fn mixed_paired_directory_messaging_and_upgrade_with_released_080() {
     let temp = tempfile::tempdir().unwrap();
     let central = start_central(&temp.path().join("central")).await;
     let transport = json!({"candidate_ips": ["127.0.0.1"]});
     let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
-    let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport.clone());
+    let mut c = NativeHost::new(&temp.path().join("c"), &central.url, transport);
     b.binary =
         std::fs::canonicalize(std::env::var_os("CONVERSATIONS_TEST_080_BIN").unwrap()).unwrap();
     let version = b.command().arg("--version").output().unwrap();
@@ -520,6 +521,132 @@ async fn mixed_paired_start_and_end_with_released_080() {
         .unwrap_err();
     assert!(end.contains("update its Conversations host"), "{end}");
     assert!(!b.stubs.join("claude.runs").exists());
+
+    b.start_session(T).await;
+    c.start().await;
+    c.start_session(U).await;
+    c.cli(&["machine", "pair", &a_id]);
+    a.cli(&["machine", "pair", &c.id()]);
+    let mut c_tools = c.mcp(U, false, &[]).await;
+    let paired = c_tools
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "make the new host directory include a paired child",
+                "agent": "claude",
+                "machine": a_id,
+                "idempotency_key": "mixed-directory-paired-child",
+            }),
+        )
+        .await
+        .unwrap();
+    let paired_child = paired["session_id"].as_str().unwrap();
+    assert_eq!(a.authz_count(&format!("SELECT COUNT(*) FROM paired_session_starts WHERE child_session_id='{paired_child}' AND state='started'")), 1);
+
+    let has_session = |list: &Value, id: &str| {
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == id)
+    };
+    let mut old_tools = b.mcp(T, false, &[]).await;
+    let older_directory = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert!(has_session(&older_directory, T), "{older_directory}");
+    let newer_directory = old_tools.tool("sessions_list", json!({})).await.unwrap();
+    assert!(has_session(&newer_directory, S), "{newer_directory}");
+    assert!(
+        has_session(&newer_directory, paired_child),
+        "{newer_directory}"
+    );
+
+    mcp.send_message(T, SECRET, "new-to-old", None)
+        .await
+        .unwrap();
+    old_tools
+        .send_message(paired_child, REPLY, "old-to-new", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{T}'"
+        )),
+        1
+    );
+    assert_eq!(
+        a.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{paired_child}'"
+        )),
+        1
+    );
+
+    assert_eq!(b.authz_count("PRAGMA user_version"), 22);
+    let mut old_binary = b.command();
+    b.crash_daemon();
+    b.binary = a.binary.clone();
+    b.start().await;
+    assert_eq!(b.authz_count("PRAGMA user_version"), 24);
+    assert_eq!(
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM sessions WHERE session_id='{T}'"
+        )),
+        1
+    );
+    wait_until(
+        "the released wrapper reconnected to the upgraded host",
+        10,
+        || {
+            let status = native::ask_host(&b.runtime.join("host.sock"), json!({"type":"status"}));
+            status["sessions"]
+                .as_array()
+                .is_some_and(|sessions| sessions.iter().any(|session| session["launch"]["id"] == T))
+        },
+    )
+    .await;
+    let rejected = old_binary
+        .args(["--server", &b.central, "credential", "--runtime-dir"])
+        .arg(&b.runtime)
+        .arg("identity")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("newer host (schema 24)"));
+    let stale_list = old_tools
+        .tool("sessions_list", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        stale_list.contains("newer host (schema 24)"),
+        "{stale_list}"
+    );
+    let stale_send = old_tools
+        .send_message(S, REPLY, "old-tool-after-upgrade", None)
+        .await
+        .unwrap_err();
+    assert!(
+        stale_send.contains("newer host (schema 24)"),
+        "{stale_send}"
+    );
+
+    let mut upgraded_tools = b.mcp(T, false, &[]).await;
+    let upgraded_directory = upgraded_tools
+        .tool("sessions_list", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        has_session(&upgraded_directory, paired_child),
+        "{upgraded_directory}"
+    );
+    upgraded_tools
+        .send_message(S, REPLY, "new-tool-after-upgrade", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{S}'"
+        )),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

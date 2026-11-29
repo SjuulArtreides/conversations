@@ -1215,13 +1215,24 @@ export function withoutReadiness(sessions: SessionEntry[]): SessionEntry[] {
 export function sessionListing(
   operation: PrivateChannel["operation"],
 ): PrivateChannel["sessionsList"] {
+  let listOp: OperationName = "sessions.list.with_origin";
   let readiness = true;
   return async (after = null, limit = 50, running_only = false) => {
     const args = { after, limit, ...(running_only ? { running_only } : {}) };
-    const answer = await operation("sessions.list", HOST_SCOPE, {
-      ...args,
-      ...(readiness ? { readiness: true } : {}),
-    });
+    const read = () =>
+      operation(listOp, HOST_SCOPE, {
+        ...args,
+        ...(readiness ? { readiness: true } : {}),
+      });
+    let answer = await read();
+    if (
+      listOp === "sessions.list.with_origin" &&
+      answer.status === "refused" &&
+      answer.detail === "unknown operation"
+    ) {
+      listOp = "sessions.list";
+      answer = await read();
+    }
     if (
       readiness &&
       answer.status === "refused" &&
@@ -1229,9 +1240,8 @@ export function sessionListing(
         "malformed operation: unknown field `readiness`",
       )
     ) {
-      // The old host cannot parse the additive request. Retry this read only.
       readiness = false;
-      return operation("sessions.list", HOST_SCOPE, args);
+      return read();
     }
     return answer;
   };
@@ -1353,6 +1363,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           reopenable: s.reopenable,
           resume_mode: s.resume_mode,
           readiness: s.readiness,
+          paired_source: s.paired_source,
         },
         [
           "id",
@@ -1366,8 +1377,19 @@ export function checkBody(body: unknown): ReplyBody | null {
           "reopenable",
           "resume_mode",
           "readiness",
+          "paired_source",
         ],
       );
+      if (s.paired_source != null) {
+        const source = record(s.paired_source);
+        exactKeys(source, ["host_id", "session_id"]);
+        if (
+          typeof source.host_id !== "string" ||
+          typeof source.session_id !== "string"
+        ) {
+          throw bad();
+        }
+      }
       if (
         typeof s.id !== "string" ||
         typeof s.agent !== "string" ||

@@ -1833,6 +1833,7 @@ fn answer_read(
             limit,
             running_only,
             paired_source,
+            include_paired_origin,
             ..
         } => {
             let (listed, next) = Store::open(dir)?.readable_sessions(
@@ -1847,12 +1848,16 @@ fn answer_read(
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
-                let paired_origin = store.paired_start_by_child(&row.session_id)?.map(|rec| {
-                    conversations_core::private_channel::PairedSessionSource {
-                        host_id: rec.source_host,
-                        session_id: rec.source_session,
-                    }
-                });
+                let paired_origin = if *include_paired_origin {
+                    store.paired_start_by_child(&row.session_id)?.map(|rec| {
+                        conversations_core::private_channel::PairedSessionSource {
+                            host_id: rec.source_host,
+                            session_id: rec.source_session,
+                        }
+                    })
+                } else {
+                    None
+                };
                 sessions.push(SessionEntry {
                     readiness: None,
                     running: running.contains(&row.session_id),
@@ -3933,6 +3938,59 @@ mod tests {
             authz::dispatch::begin(dir.path(), &op).is_err(),
             "a revoked delegation cannot mutate history after admission"
         );
+    }
+
+    #[test]
+    fn only_an_opted_in_session_listing_releases_paired_origin() {
+        let reader = Signer::new();
+        let source_host = Signer::new();
+        let dir = host(&reader, &["history.read"]);
+        let child = "20000000-0000-0000-0000-000000000001";
+        let parent = "20000000-0000-0000-0000-000000000002";
+        let mut store = Store::open(dir.path()).unwrap();
+        let now = authz::store::now_secs();
+        store
+            .paired_start_reserve(
+                &source_host.kid,
+                parent,
+                "directory",
+                child,
+                "claude",
+                "/fixture",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        insert(dir.path(), child);
+        store.paired_start_confirm(child, now).unwrap();
+        for (name, opted_in) in [
+            ("sessions.list", false),
+            ("sessions.list.with_origin", true),
+        ] {
+            let request = op(
+                dir.path(),
+                &reader,
+                name,
+                "host",
+                r#"{"after":null,"limit":50}"#,
+                now,
+            );
+            let (_, _, body) = read_now(dir.path(), &request, &[child.into()], now).unwrap();
+            let Some((ReplyBody::Sessions { sessions, .. }, _)) = body else {
+                panic!("session listing refused")
+            };
+            let row = sessions.iter().find(|session| session.id == child).unwrap();
+            if opted_in {
+                let source = row.paired_source.as_ref().unwrap();
+                assert_eq!(source.host_id, source_host.kid);
+                assert_eq!(source.session_id, parent);
+            } else {
+                assert!(serde_json::to_value(row)
+                    .unwrap()
+                    .get("paired_source")
+                    .is_none());
+            }
+        }
     }
 
     #[test]

@@ -256,6 +256,7 @@ export type OperationName =
   | "history.fragment"
   | "history.search"
   | "sessions.list"
+  | "sessions.list.with_origin"
   | "terminal.subscribe";
 
 /**

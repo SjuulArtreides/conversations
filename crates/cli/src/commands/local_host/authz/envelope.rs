@@ -360,6 +360,7 @@ pub enum Operation {
         limit: u32,
         running_only: bool,
         readiness: bool,
+        include_paired_origin: bool,
     },
     /// Full-text search within one session's local history. Answered only on the
     /// private channel; the query never crosses the relay.
@@ -1103,6 +1104,7 @@ pub fn private_only(op: &str) -> bool {
             | "history.fragment"
             | "history.search"
             | "sessions.list"
+            | "sessions.list.with_origin"
             | "agent.sessions.list"
             | "settings.get"
             | "terminal.subscribe"
@@ -2137,9 +2139,10 @@ pub fn verify_as(
                 limit: 8,
                 running_only: false,
                 readiness: false,
+                include_paired_origin: false,
             }))
         }
-        "sessions.list" => {
+        name @ ("sessions.list" | "sessions.list.with_origin") => {
             use conversations_core::private_channel::MAX_SESSION_PAGE;
             let envelope: Envelope<SessionsListArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
@@ -2157,6 +2160,7 @@ pub fn verify_as(
                 limit: a.limit,
                 running_only: a.running_only,
                 readiness: a.readiness,
+                include_paired_origin: name == "sessions.list.with_origin",
             }))
         }
         "history.search" => {

@@ -435,8 +435,8 @@ pub struct SessionEntry {
     pub prs: Vec<String>,
     /// When present, this session was started here by another paired machine
     /// via `agent.paired.start`: the signer's host id and the source session
-    /// it was started from. Older hosts omit the field; agents that know it
-    /// render "started from <machine> / <session>" in the UI origin row.
+    /// it was started from. Only the opt-in listing operation includes it,
+    /// because released peers decode the original directory strictly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_source: Option<PairedSessionSource>,
 }
