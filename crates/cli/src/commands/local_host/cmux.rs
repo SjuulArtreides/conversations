@@ -206,11 +206,30 @@ impl Cmux {
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        let output = tokio::process::Command::new(&self.binary)
+        self.rpc_with_authority(method, params, None).await
+    }
+
+    async fn rpc_with_authority(
+        &self,
+        method: &str,
+        params: Value,
+        authority: Option<(&Path, &super::authz::envelope::Verified)>,
+    ) -> Result<Value> {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
             .args(["rpc", method, &params.to_string()])
             .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(RPC_TIMEOUT, output).await??;
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = if let Some((dir, op)) = authority {
+            super::authz::dispatch::begin(dir, op)?;
+            super::authz::dispatch::with_paired_effect(dir, op, || {
+                command.spawn().context(NotStarted)
+            })??
+        } else {
+            command.spawn()?
+        };
+        let output = tokio::time::timeout(RPC_TIMEOUT, child.wait_with_output()).await??;
         ensure!(
             output.status.success(),
             "cmux {method}: {}",
@@ -224,7 +243,15 @@ impl Cmux {
         Ok(response.get("result").cloned().unwrap_or(response))
     }
 
-    async fn create_workspace(&self, mut params: Value) -> Result<Value> {
+    async fn create_workspace(&self, params: Value) -> Result<Value> {
+        self.create_workspace_with_authority(params, None).await
+    }
+
+    async fn create_workspace_with_authority(
+        &self,
+        mut params: Value,
+        authority: Option<(&Path, &super::authz::envelope::Verified)>,
+    ) -> Result<Value> {
         let window = self
             .workspace_order()
             .await?
@@ -242,7 +269,8 @@ impl Cmux {
         params["window_id"] = window.window.into();
         // Resolve the window on each launch: restored or moved workspaces may
         // no longer belong to the window inherited by the host process.
-        self.rpc("workspace.create", params).await
+        self.rpc_with_authority("workspace.create", params, authority)
+            .await
     }
 
     /// Query cmux instead of trusting the terminal's inherited workspace ID:
@@ -512,6 +540,15 @@ impl Cmux {
     }
 
     pub async fn launch(&self, runtime_dir: &Path, launch: &Launch) -> Result<()> {
+        self.launch_with_authority(runtime_dir, launch, None).await
+    }
+
+    pub(super) async fn launch_with_authority(
+        &self,
+        runtime_dir: &Path,
+        launch: &Launch,
+        op: Option<&super::authz::envelope::Verified>,
+    ) -> Result<()> {
         // Nothing has been sent to cmux until the workspace RPC below: a failure
         // here is a definite non-start, unlike a failure of the RPC itself.
         let (executable, bootstrap) = (|| -> Result<_> {
@@ -550,7 +587,7 @@ impl Cmux {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        let created = self.create_workspace(
+        let created = self.create_workspace_with_authority(
             json!({
                 "title": launch.title(),
                 "working_directory": launch.cwd,
@@ -560,6 +597,7 @@ impl Cmux {
                 "workspace_env": {"GHOSTTY_ZSH_ZDOTDIR": bootstrap, "CONVERSATIONS_CAPTURE": "1", "CONVERSATIONS_HOST_DIR": runtime_dir},
                 "focus": false,
             }),
+            op.map(|op| (runtime_dir, op)),
         )
         .await?;
         let workspace = created["workspace_id"]

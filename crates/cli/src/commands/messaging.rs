@@ -686,9 +686,9 @@ impl MessagingClient {
                     &transport,
                 )
                 .await
-                .context(
+                .map_err(|error| paired_exchange_error(error,
                     "no signed answer: the paired start may or may not have been admitted; retry with the same idempotency_key",
-                )?;
+                ))?;
                 let host_id = prepared.host_id.clone();
                 match status.as_str() {
                     "executed" | "replayed" => {
@@ -831,9 +831,12 @@ impl MessagingClient {
         let (status, detail) =
             private_peer::exchange(&relay, &self.local_dir, &prepared, &transport)
                 .await
-                .context(
-                    "no signed answer: the paired end may or may not have taken effect; retry",
-                )?;
+                .map_err(|error| {
+                    paired_exchange_error(
+                        error,
+                        "no signed answer: the paired end may or may not have taken effect; retry",
+                    )
+                })?;
         match status.as_str() {
             "executed" | "replayed" => Ok(json!({
                 "session_id": session_id,
@@ -927,6 +930,14 @@ fn state_note(state: &str) -> &'static str {
         "absent" => "The recipient host holds no such message from this machine. Retry messages_send with the same idempotency_key.",
         "unconfirmed" => "The recipient host never confirmed admission. Retry messages_send with the same idempotency_key.",
         _ => "",
+    }
+}
+
+fn paired_exchange_error(error: anyhow::Error, unknown: &'static str) -> anyhow::Error {
+    if error.is::<super::local_host::authz::store::PairedSourceRefused>() {
+        error
+    } else {
+        error.context(unknown)
     }
 }
 

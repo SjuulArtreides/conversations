@@ -23,6 +23,7 @@ pub enum Decision {
         /// Recorded outcome. Deliberately not relayed: it may name local details.
         #[allow(dead_code)]
         result: Option<String>,
+        authority: Option<Box<Verified>>,
     },
     /// An input-class frame (keystrokes, resize, repaint): authorized against
     /// current rows just now, NOT journaled. The caller orders it per channel and
@@ -67,7 +68,17 @@ pub fn decide(dir: &Path, frame: &SignedFrame, now: i64) -> Result<Decision> {
             Decision::Execute(verified)
         }
         Admission::Applied(detail) => Decision::Applied(detail),
-        Admission::Duplicate { state, result } => Decision::Replay { state, result },
+        Admission::Duplicate { state, result } => {
+            let authority = verified
+                .admitted_under
+                .is_some()
+                .then(|| Box::new(verified));
+            Decision::Replay {
+                state,
+                result,
+                authority,
+            }
+        }
         Admission::PayloadMismatch => {
             Decision::Refused("operation id reused with different content".into())
         }
@@ -105,6 +116,24 @@ pub fn begin(dir: &Path, op: &Verified) -> Result<()> {
     match Store::open(dir)?.begin(op, super::store::now_secs())? {
         None => Ok(()),
         Some(reason) => Err(anyhow::Error::new(Revoked(reason))),
+    }
+}
+
+/// Order a synchronous paired handoff against any concurrent authority change.
+pub fn with_paired_effect<T>(dir: &Path, op: &Verified, effect: impl FnOnce() -> T) -> Result<T> {
+    let mut handed_off = false;
+    let result =
+        Store::open(dir)?.with_current_authority(op, super::store::now_secs(), &[], || {
+            handed_off = true;
+            effect()
+        });
+    match result {
+        Ok(Some(outcome)) => Ok(outcome),
+        Ok(None) => Err(Revoked("paired authority changed before the effect").into()),
+        Err(error) if handed_off => Err(EffectUncertain(format!(
+            "the paired effect was handed off but its authorization check could not close: {error:#}"
+        )).into()),
+        Err(error) => Err(error),
     }
 }
 

@@ -83,6 +83,30 @@ pub(super) fn running_sessions(
     Ok(rows)
 }
 
+pub(super) fn insert_session(
+    conn: &rusqlite::Connection,
+    session: &LocalSession,
+    origin: &str,
+) -> Result<bool> {
+    ensure!(valid_session_id(&session.session_id), "invalid session id");
+    let now = now_secs();
+    let changed = conn.execute(
+            "INSERT OR IGNORE INTO sessions(session_id, agent, cwd, resume_id, launcher, adk_statusline, origin, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                session.session_id,
+                to_text(&session.agent)?,
+                session.cwd,
+                session.resume_id,
+                to_text(&session.launcher)?,
+                session.adk_statusline,
+                origin,
+                now
+            ],
+        )?;
+    Ok(changed == 1)
+}
+
 impl Store {
     /// Local owner listing. Remote callers must use readable_sessions instead.
     pub(crate) fn owner_sessions(
@@ -127,23 +151,7 @@ impl Store {
 
     /// Insert a session this host just started. Refuses to replace one.
     pub fn insert_session(&mut self, session: &LocalSession, origin: &str) -> Result<bool> {
-        ensure!(valid_session_id(&session.session_id), "invalid session id");
-        let now = now_secs();
-        let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO sessions(session_id, agent, cwd, resume_id, launcher, adk_statusline, origin, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![
-                session.session_id,
-                to_text(&session.agent)?,
-                session.cwd,
-                session.resume_id,
-                to_text(&session.launcher)?,
-                session.adk_statusline,
-                origin,
-                now
-            ],
-        )?;
-        Ok(changed == 1)
+        insert_session(&self.conn, session, origin)
     }
 
     /// Only explicit local import creates these records; it never changes an existing binding.

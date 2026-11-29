@@ -167,7 +167,7 @@ fn paired_agent_start_requires_a_currently_paired_source_machine() {
         Decision::Refused(_)
     ));
     // The real paired source is admitted.
-    let Decision::Execute(_) = start(&machine_identity.kid, &jti(3), child) else {
+    let Decision::Execute(admitted) = start(&machine_identity.kid, &jti(3), child) else {
         panic!("paired start was refused");
     };
     // The same child session id cannot start twice.
@@ -180,11 +180,40 @@ fn paired_agent_start_requires_a_currently_paired_source_machine() {
         .unwrap()
         .unpair_machine(&machine_identity.kid, now)
         .unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.start' AND revoked_at IS NULL)",
+        [&machine_agent.kid],
+        |row| row.get::<_, bool>(0),
+    ).unwrap(), "the independent grant must survive unpairing");
+    assert_eq!(
+        store.begin(&admitted, now).unwrap(),
+        Some("only a currently paired machine may start a session here")
+    );
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(3), child),
+        Decision::Refused(_)
+    ));
     let fresh_child = "5e1aeb93-5aba-419e-8856-a7c721406280";
     assert!(matches!(
         start(&machine_identity.kid, &jti(5), fresh_child),
         Decision::Refused(_)
     ));
+    store
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    let effect = store
+        .with_current_authority(&admitted, now, &[], || ())
+        .unwrap();
+    assert!(
+        effect.is_none(),
+        "re-pairing must not revive an admitted start"
+    );
 }
 
 #[test]
@@ -275,9 +304,37 @@ fn paired_agent_end_requires_the_source_that_started_the_child() {
         Decision::Refused(_)
     ));
     // The real originator is admitted.
-    let Decision::Execute(_) = end(&machine_agent, &machine_identity.kid, source, &jti(3)) else {
+    let Decision::Execute(admitted) = end(&machine_agent, &machine_identity.kid, source, &jti(3))
+    else {
         panic!("paired end was refused for the real originator");
     };
+    let guest = Signer::new();
+    enroll(
+        dir.path(),
+        "owner",
+        &guest,
+        &[&format!("session.write:{child}")],
+    )
+    .unwrap();
+    assert_eq!(
+        Store::open(dir.path())
+            .unwrap()
+            .begin(&admitted, now)
+            .unwrap(),
+        Some("recipient session allows guest typing")
+    );
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .with_current_authority(&admitted, now, &[], || ())
+            .unwrap()
+            .is_none(),
+        "a guest writer added after admission must block end delivery"
+    );
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, source, &jti(3)),
+        Decision::Refused(_)
+    ));
     // After unpair the same originator is refused again.
     Store::open(dir.path())
         .unwrap()
@@ -902,7 +959,7 @@ fn journal_survives_restart_and_crash_recovery_never_replays() {
     // "restart": every Store is dropped and reopened; recovery runs once.
     assert_eq!(recover(dir.path()).unwrap(), 2);
     match decide(dir.path(), &first_frame, now + 1).unwrap() {
-        Decision::Replay { state, result } => {
+        Decision::Replay { state, result, .. } => {
             assert_eq!(state, "failed");
             assert_eq!(result.as_deref(), Some("not_started_after_restart"));
         }

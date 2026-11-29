@@ -616,6 +616,21 @@ pub enum Admission {
     Denied(&'static str),
 }
 
+#[derive(Debug)]
+pub struct PairedSourceRefused(anyhow::Error);
+
+impl std::fmt::Display for PairedSourceRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PairedSourceRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// What one [`Store::revoke_credential`] changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revocation {
@@ -1158,8 +1173,23 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let pairing_epoch = match &op.op {
+        Operation::PairedAgentStart { source_host, .. }
+        | Operation::PairedAgentEnd { source_host, .. } => tx
+            .query_row(
+                "SELECT epoch FROM pairing_activations WHERE host_id=?1",
+                params![source_host],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?,
+        _ => None,
+    };
     Ok(serde_json::to_string(&(
-        parent, credential, delegation, grants,
+        parent,
+        credential,
+        delegation,
+        grants,
+        pairing_epoch,
     ))?)
 }
 
@@ -2079,8 +2109,9 @@ impl Store {
                     | Operation::PairedAgentStart { .. }
                     | Operation::PairedAgentEnd { .. }
             ) {
-                if let Err(reason) = current(&tx, op, now)? {
-                    return Ok(Admission::Denied(reason));
+                match current(&tx, op, now)? {
+                    Ok(snapshot) => op.admitted_under = Some(snapshot),
+                    Err(reason) => return Ok(Admission::Denied(reason)),
                 }
             }
             tx.commit()?;
@@ -2399,11 +2430,11 @@ impl Store {
             op.op,
             Operation::PairedAgentStart { .. } | Operation::PairedAgentEnd { .. }
         ) {
-            // Paired ops rest on the current pairing (and, for end, on the
-            // confirmed start and the guest-typing rule). The grant-and-epoch
-            // recheck does not see any of that, so bind the paired checks AS
-            // THEY STAND NOW to this operation's effect.
-            paired_operation_denial(&tx, &op.kid, op, op.dlg.is_some(), now)?
+            match current(&tx, op, now)? {
+                Err(reason) => Some(reason),
+                Ok(snapshot) => (now > op.exp || op.admitted_under.as_ref() != Some(&snapshot))
+                    .then_some("paired authority changed before the effect"),
+            }
         } else {
             super::cutover::current_denial(&tx, &super::cutover::Authority::of(op), now)?
         };
@@ -2807,6 +2838,7 @@ impl Store {
              SET result = CASE state WHEN 'uncertain' THEN 'registered_after_deadline' ELSE 'started' END,
                  state = 'done'
              WHERE session_id = ?1 AND cap = 'session.start' AND state IN ('dispatching', 'uncertain')
+               AND NOT EXISTS (SELECT 1 FROM paired_session_starts p WHERE p.child_session_id = ?1 AND p.state='pending')
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = ?1
                            AND s.origin = 'signed_start' AND s.agent = ?2 AND s.cwd = ?3)",
             params![session_id, agent.as_str(), cwd],
@@ -4213,12 +4245,14 @@ impl Store {
         deliver: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.require_paired_tools(session)?;
-        ensure!(
-            self.paired_machine(host)?
-                .is_some_and(|m| m.host_key == key),
-            "machine pairing changed during the exchange"
-        );
+        self.require_paired_tools(session)
+            .map_err(PairedSourceRefused)?;
+        if self.paired_machine(host)?.is_none_or(|m| m.host_key != key) {
+            return Err(PairedSourceRefused(anyhow::anyhow!(
+                "machine pairing changed during the exchange"
+            ))
+            .into());
+        }
         let result = deliver()?;
         tx.commit()?;
         Ok(result)
@@ -4354,6 +4388,7 @@ impl Store {
     /// rejected because the signed child id already names a local session
     /// cannot later authorize an end nor attribute that session to a paired
     /// machine.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn paired_start_reserve(
         &mut self,
@@ -4364,6 +4399,54 @@ impl Store {
         agent: &str,
         cwd: &str,
         now: i64,
+    ) -> Result<std::result::Result<(), PairedStartRow>> {
+        self.reserve_paired_start(
+            source_host,
+            source_session,
+            idem,
+            child,
+            agent,
+            cwd,
+            now,
+            None,
+        )
+    }
+
+    pub fn claim_paired_start(
+        &mut self,
+        source_host: &str,
+        source_session: &str,
+        idem: &str,
+        session: &super::sessions::LocalSession,
+        model: Option<&conversations_core::messaging::HandoffModel>,
+        now: i64,
+    ) -> Result<std::result::Result<(), PairedStartRow>> {
+        self.reserve_paired_start(
+            source_host,
+            source_session,
+            idem,
+            &session.session_id,
+            session.agent.as_str(),
+            &session.cwd,
+            now,
+            Some((session, model)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_paired_start(
+        &mut self,
+        source_host: &str,
+        source_session: &str,
+        idem: &str,
+        child: &str,
+        agent: &str,
+        cwd: &str,
+        now: i64,
+        claim: Option<(
+            &super::sessions::LocalSession,
+            Option<&conversations_core::messaging::HandoffModel>,
+        )>,
     ) -> Result<std::result::Result<(), PairedStartRow>> {
         let tx = self
             .conn
@@ -4417,6 +4500,18 @@ impl Store {
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
             params![source_host, source_session, idem, child, agent, cwd, now],
         )?;
+        if let Some((session, model)) = claim {
+            ensure!(
+                super::sessions::insert_session(&tx, session, "signed_start")?,
+                "a local record for this session already exists"
+            );
+            if let Some(model) = model {
+                tx.execute(
+                    "UPDATE sessions SET handoff_model=?2 WHERE session_id=?1",
+                    params![session.session_id, serde_json::to_string(model)?],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(Ok(()))
     }
