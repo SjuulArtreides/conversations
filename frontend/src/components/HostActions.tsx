@@ -289,9 +289,12 @@ function useCloseLiveSession(
       // Optimistic: pull the tab now so closing feels instant, and mark the id
       // closing so a poll that was already in flight cannot land it back.
       markClosing(LIVE_SCOPE, targetId);
-      const previous = queryClient.getQueryData<LiveSession[]>(
-        LIVE_SESSIONS_QUERY_KEY,
-      );
+      // Snapshot just this entry so an error restores it alone. Replacing the
+      // full list would resurrect a concurrently-closed tab or erase a tab
+      // that arrived while this close was in flight.
+      const previousEntry = queryClient
+        .getQueryData<LiveSession[]>(LIVE_SESSIONS_QUERY_KEY)
+        ?.find((s) => s.id === targetId);
       await queryClient.cancelQueries({ queryKey: LIVE_SESSIONS_QUERY_KEY });
       queryClient.setQueryData<LiveSession[]>(LIVE_SESSIONS_QUERY_KEY, (prev) =>
         prev?.filter((s) => s.id !== targetId),
@@ -317,9 +320,18 @@ function useCloseLiveSession(
           queryClient.invalidateQueries({ queryKey: ["sessions"] }),
         ]);
       } catch (err) {
-        // Close failed — restore the tab so the user can see and retry.
-        if (previous)
-          queryClient.setQueryData(LIVE_SESSIONS_QUERY_KEY, previous);
+        // Close failed — restore JUST the removed entry so the user can see
+        // and retry, without stomping on unrelated tabs that may have changed
+        // during the in-flight close.
+        if (previousEntry) {
+          queryClient.setQueryData<LiveSession[]>(
+            LIVE_SESSIONS_QUERY_KEY,
+            (prev = []) =>
+              prev.some((s) => s.id === targetId)
+                ? prev
+                : [...prev, previousEntry],
+          );
+        }
         const message =
           err instanceof ApiError
             ? err.status === 403

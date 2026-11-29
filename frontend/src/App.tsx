@@ -29,6 +29,8 @@ import { EmptyState, ErrorState, Spinner } from "./components/states";
 import { useAuth } from "./lib/useAuth";
 import { refreshLocalHost, useLocalHost } from "./lib/localHost";
 import { useKeyboardInsetVar } from "./lib/useVisualViewport";
+import { takeInterruptedClose } from "./lib/pendingClose";
+import { useToast } from "./components/ui/toast";
 
 function HostLinkSignIn() {
   const navigate = useNavigate();
@@ -45,6 +47,16 @@ export default function App() {
   const host = useLocalHost();
   const location = useLocation();
   const navigate = useNavigate();
+
+  const { toast } = useToast();
+  React.useEffect(() => {
+    if (takeInterruptedClose()) {
+      toast(
+        "This page closed before a session stop could be confirmed. Check the host’s running sessions.",
+        "error",
+      );
+    }
+  }, [toast]);
 
   // Track the on-screen keyboard so fixed panels (e.g. the docked chat rail)
   // can sit above it on mobile instead of behind it. No-op on desktop.

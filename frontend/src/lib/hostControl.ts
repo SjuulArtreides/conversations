@@ -1454,8 +1454,12 @@ export const hostControl = {
   },
 
   /** End the session's terminal on the host. */
-  async endSession(sessionId: string, hostId?: string): Promise<void> {
-    await channelOperation(hostOrActive(hostId), "session.end", sessionId);
+  async endSession(
+    sessionId: string,
+    hostId?: string,
+  ): Promise<"terminal_exited" | void> {
+    const detail = await channelOperation(hostOrActive(hostId), "session.end", sessionId);
+    if (detail === "terminal_exited") return detail;
   },
 
   async resizeSession(

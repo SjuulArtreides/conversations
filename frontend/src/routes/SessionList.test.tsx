@@ -596,6 +596,7 @@ it("keeps a private conversation in Sessions after ending it from its live tab",
     .spyOn(hostControl, "endSession")
     .mockImplementation(async () => {
       running = false;
+      return "terminal_exited";
     });
   try {
     const { queryClient } = renderWithProviders(

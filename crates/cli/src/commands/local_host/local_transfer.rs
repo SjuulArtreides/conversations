@@ -173,6 +173,7 @@ mod tests {
         host.sessions.lock().unwrap().insert(
             SESSION.into(),
             Session {
+                exited: tokio::sync::watch::channel(false).1,
                 screen: Some(screen.clone()),
                 readiness: Default::default(),
                 local_input_bytes: 0,

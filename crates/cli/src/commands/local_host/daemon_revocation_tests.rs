@@ -153,6 +153,7 @@ fn host_for(w: &World, central: &Central) -> (Arc<Host>, mpsc::Receiver<ServerMe
     host.sessions.lock().unwrap().insert(
         B.into(),
         Session {
+            exited: tokio::sync::watch::channel(false).1,
             screen: Some(Screen::new(80, 24)),
             readiness: Default::default(),
             local_input_bytes: 0,

@@ -21,6 +21,7 @@ async fn status_reports_the_hosts_native_identity_for_live_sessions() {
     host.sessions.lock().unwrap().insert(
         id.clone(),
         Session {
+            exited: watch::channel(false).1,
             screen: None,
             readiness: Default::default(),
             local_input_bytes: 0,
@@ -611,6 +612,7 @@ mod signed {
             host.sessions.lock().unwrap().insert(
                 id.into(),
                 Session {
+                    exited: watch::channel(false).1,
                     readiness: Default::default(),
                     local_input_bytes: 0,
                     local_input_dropped_chunks: 0,
@@ -1442,6 +1444,7 @@ mod owner_cookie {
             host.sessions.lock().unwrap().insert(
                 id.into(),
                 Session {
+                    exited: watch::channel(false).1,
                     readiness: Default::default(),
                     local_input_bytes: 0,
                     local_input_dropped_chunks: 0,
@@ -2899,6 +2902,7 @@ mod passkey {
             for id in [A, B] {
                 let (commands, rx) = mpsc::channel(8);
                 host.sessions.lock().unwrap().insert(id.into(), Session {
+                    exited: watch::channel(false).1,
                     screen: Some(Screen::new(80, 24)),
                     readiness: Default::default(),
             local_input_bytes: 0, local_input_dropped_chunks: 0,
@@ -2938,6 +2942,7 @@ mod passkey {
             let restarted = fixture.host(fixture.server());
             let (commands, mut restarted_rx) = mpsc::channel(8);
             restarted.sessions.lock().unwrap().insert(A.into(), Session {
+                exited: watch::channel(false).1,
                 screen: Some(Screen::new(80, 24)),
                 readiness: Default::default(),
             local_input_bytes: 0, local_input_dropped_chunks: 0,
@@ -4466,6 +4471,7 @@ mod write {
             host.sessions.lock().unwrap().insert(
                 id.into(),
                 Session {
+                    exited: watch::channel(false).1,
                     screen: Some(Screen::new(80, 24)),
                     readiness: Default::default(),
                     local_input_bytes: 0,
@@ -8093,14 +8099,144 @@ exit 0
                 &format!(r#"{{"session":"{A}"}}"#),
                 60,
             );
-            assert!(ok(&w.send(end.clone()).await));
-            let ended = Terminals::drain(&mut t.a);
-            assert!(
-                matches!(ended.as_slice(), [ServerMessage::End]),
-                "{ended:?}"
+            let host = Arc::new(w.fixture.host(w.fixture.server()));
+            let mut wrapper = attach_end_test_wrapper(&w, &host).await;
+            let (reply, ()) = tokio::join!(deliver_signed(&host, end.clone()), async {
+                assert!(matches!(
+                    read_message(&mut wrapper).await.unwrap(),
+                    ServerMessage::End
+                ));
+                write_message(
+                    &mut wrapper,
+                    &ClientMessage::Exit {
+                        code: 0,
+                        interrupted: Some(false),
+                        child_reaped: true,
+                    },
+                )
+                .await
+                .unwrap();
+            });
+            assert_eq!(
+                reply,
+                (
+                    OpStatus::Executed,
+                    Some(crate::commands::local_host::protocol::TERMINAL_EXITED.into())
+                )
             );
-            assert_eq!(w.send(end).await.0, OpStatus::Replayed);
-            assert!(Terminals::drain(&mut t.a).is_empty());
+            assert_eq!(deliver_signed(&host, end).await.0, OpStatus::Replayed);
+            assert!(!host.sessions.lock().unwrap().contains_key(A));
+        });
+    }
+
+    async fn attach_end_test_wrapper(w: &World, host: &Arc<Host>) -> tokio::net::UnixStream {
+        let mut registration = w.host.sessions.lock().unwrap()[A].registration.clone();
+        registration.launch.cwd = w.dir().to_owned();
+        let (wrapper, socket) = tokio::net::UnixStream::pair().unwrap();
+        let (registered, ready) = oneshot::channel();
+        host.pending.lock().unwrap().insert(A.into(), registered);
+        let host = host.clone();
+        tokio::spawn(async move {
+            let _ = session(host, socket, registration).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        wrapper
+    }
+
+    #[test]
+    fn signed_end_distinguishes_disconnect_from_proven_child_exit() {
+        if !isolated("write::signed_end_distinguishes_disconnect_from_proven_child_exit") {
+            return;
+        }
+        runtime().block_on(async {
+            for (exit_report, expected_status) in [
+                (None, OpStatus::Uncertain),
+                (
+                    Some(json!({"type":"exit","code":0,"interrupted":false})),
+                    OpStatus::Uncertain,
+                ),
+                (
+                    Some(json!({"type":"exit","code":0,"interrupted":false,"child_reaped":true})),
+                    OpStatus::Executed,
+                ),
+            ] {
+                let (w, _) = world();
+                let owner = Signer::new();
+                w.enroll("owner", &owner, &[format!("session.write:{A}")])
+                    .unwrap();
+                let host = Arc::new(w.fixture.host(w.fixture.server()));
+                let mut wrapper = attach_end_test_wrapper(&w, &host).await;
+                let end = w.frame(
+                    &owner,
+                    "session.end",
+                    A,
+                    &format!(r#"{{"session":"{A}"}}"#),
+                    60,
+                );
+                let proven_exit = expected_status == OpStatus::Executed;
+                let mut child = tokio::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let (reply, ()) = tokio::join!(deliver_signed(&host, end), async {
+                    assert!(matches!(
+                        read_message(&mut wrapper).await.unwrap(),
+                        ServerMessage::End
+                    ));
+                    if proven_exit {
+                        child.kill().await.unwrap();
+                        child.wait().await.unwrap();
+                    }
+                    if let Some(report) = exit_report {
+                        write_message(&mut wrapper, &report).await.unwrap();
+                    }
+                    drop(wrapper);
+                });
+                assert_eq!(reply.0, expected_status);
+                assert_eq!(
+                    reply.1.as_deref()
+                        == Some(crate::commands::local_host::protocol::TERMINAL_EXITED),
+                    proven_exit,
+                );
+                assert!(!host.sessions.lock().unwrap().contains_key(A));
+                if !proven_exit {
+                    assert!(child.try_wait().unwrap().is_none());
+                    assert!(pending_end(w.dir(), A).is_some());
+                    child.kill().await.unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn signed_end_reports_a_full_terminal_queue() {
+        if !isolated("write::signed_end_reports_a_full_terminal_queue") {
+            return;
+        }
+        runtime().block_on(async {
+            let (w, _terminals) = world();
+            let owner = Signer::new();
+            w.enroll("owner", &owner, &[format!("session.write:{A}")])
+                .unwrap();
+            let commands = w.host.sessions.lock().unwrap()[A].commands.clone();
+            while commands.try_send(ServerMessage::Repaint).is_ok() {}
+            let frame = w.frame(
+                &owner,
+                "session.end",
+                A,
+                &format!(r#"{{"session":"{A}"}}"#),
+                60,
+            );
+            let reply = w.send(frame).await;
+            assert_eq!(
+                reply.0,
+                OpStatus::Uncertain,
+                "an undelivered End must report uncertainty"
+            );
         });
     }
 

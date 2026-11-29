@@ -4,7 +4,8 @@ import { hostControl } from "@/lib/hostControl";
 import { useToast } from "./ui/toast";
 import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { clearClosing, markClosing, privateScope } from "@/lib/pendingClose";
+import { endPrivateSession, unconfirmedStopsKey } from "@/lib/privateSessionLifecycle";
+import { privateScope, usePendingCloses } from "@/lib/pendingClose";
 import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import * as React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -569,30 +570,42 @@ export function PrivateSessionTabs({
 }) {
   const multiHost = !!hostLabel || otherHosts.length > 0;
   const currentKey = multiHost ? `${hostId}:${currentId}` : currentId;
-  const entries = [
-    ...sessions.map((session) => ({
-      ...session,
-      id: multiHost ? `${hostId}:${session.id}` : session.id,
-      tabHost: hostId,
-      hostLabel,
-      nativeId: session.id,
-    })),
-    ...otherHosts.flatMap((host) =>
-      host.sessions.map((session) => ({
-        ...session,
-        id: `${host.hostId}:${session.id}`,
-        nativeId: session.id,
-        tabHost: host.hostId,
-        hostLabel: host.label,
-      })),
-    ),
+  const closing = usePendingCloses();
+  const tabsByHost = [
+    { hostId, label: hostLabel, sessions },
+    ...otherHosts,
   ];
+  const unconfirmedByHost = useQueries({
+    queries: tabsByHost.map(({ hostId }) => ({
+      queryKey: unconfirmedStopsKey(hostId),
+      queryFn: () => [] as SessionEntry[],
+      enabled: false,
+      gcTime: Infinity,
+    })),
+  });
+  const entries = tabsByHost.flatMap((host, index) => {
+    const unconfirmed = new Map(
+      (unconfirmedByHost[index].data ?? []).map((row) => [row.id, row]),
+    );
+    const rows = new Map(host.sessions.map((row) => [row.id, row]));
+    for (const [id, saved] of unconfirmed) {
+      const row = rows.get(id);
+      if (!row?.running) rows.set(id, saved);
+    }
+    return [...rows.values()].map((session) => ({
+      ...session,
+      id: multiHost ? `${host.hostId}:${session.id}` : session.id,
+      tabHost: host.hostId,
+      hostLabel: host.label,
+      nativeId: session.id,
+      stopUnconfirmed: unconfirmed.has(session.id),
+    }));
+  });
   const resolve = (id: string) => entries.find((entry) => entry.id === id);
   const { notifications } = useNotifications();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const [endingId, setEndingId] = React.useState<string | null>(null);
   const [contextTarget, setContextTarget] = React.useState<{
     session: SessionEntry;
     hostId: string;
@@ -600,46 +613,22 @@ export function PrivateSessionTabs({
     y: number;
   } | null>(null);
   async function end(id: string) {
-    if (endingId) return;
     const entry = resolve(id);
     if (!entry) return;
     const hostId = entry.tabHost;
     const nativeId = entry.nativeId;
-    setEndingId(id);
-
-    // Hide the live tab while the host stops it. Keep its history cached.
-    const scope = privateScope(hostId);
-    markClosing(scope, nativeId);
-    const activeKey = ["private", hostId, "active-sessions"] as const;
-    await queryClient.cancelQueries({ queryKey: activeKey });
-    const previous = queryClient
-      .getQueryData<SessionEntry[]>(activeKey)
-      ?.find((session) => session.id === nativeId);
-    queryClient.setQueryData<SessionEntry[]>(activeKey, (sessions) =>
-      sessions?.filter((session) => session.id !== nativeId),
-    );
+    // The viewer can hop off the current tab before the host answers.
     if (id === currentKey) {
       const next = running.find((entry) => entry.id !== id);
       if (next) select(next.id);
     }
 
-    try {
-      await hostControl.endSession(nativeId, hostId);
-    } catch (error) {
-      if (previous) {
-        queryClient.setQueryData<SessionEntry[]>(activeKey, (sessions = []) =>
-          sessions.some((session) => session.id === nativeId)
-            ? sessions
-            : [...sessions, previous],
-        );
-      }
-      toast((error as Error).message, "error");
-      return;
-    } finally {
-      clearClosing(scope, nativeId);
-      setEndingId(null);
-    }
-    await queryClient.invalidateQueries({ queryKey: ["private", hostId] });
+    await endPrivateSession(
+      queryClient,
+      hostId,
+      { ...entry, id: nativeId },
+      (message) => toast(message, "error"),
+    );
   }
   const [searchParams] = useSearchParams();
   const storageKey = multiHost
@@ -658,7 +647,7 @@ export function PrivateSessionTabs({
     }
   });
   const running = entries
-    .filter((session) => session.running)
+    .filter((s) => s.running && !closing(privateScope(s.tabHost), s.nativeId))
     .sort((a, b) => {
       const ai = order.indexOf(a.id),
         bi = order.indexOf(b.id);
@@ -685,6 +674,9 @@ export function PrivateSessionTabs({
         items={() =>
           running.map((session) => {
             const label = privateSessionTitle(session);
+            const displayLabel = session.stopUnconfirmed
+              ? `Stop unconfirmed · ${label}`
+              : label;
             const context = sessionContext(
               notifications,
               session.nativeId,
@@ -693,7 +685,7 @@ export function PrivateSessionTabs({
             return {
               id: session.id,
               context,
-              label,
+              label: displayLabel,
               hostLabel: session.hostLabel,
               agent: session.agent,
               cli_attached: true,
@@ -701,7 +693,7 @@ export function PrivateSessionTabs({
               cwd: session.cwd,
               isPrivate: true,
               title: tabTitle(
-                label,
+                displayLabel,
                 session.cwd,
                 true,
                 context.attention.map(
@@ -711,7 +703,7 @@ export function PrivateSessionTabs({
               close: {
                 label: `End ${label}`,
                 title: "End session",
-                pending: endingId === session.id,
+                pending: false,
                 run: () => void end(session.id),
               },
               onContext: (event: React.MouseEvent) => {

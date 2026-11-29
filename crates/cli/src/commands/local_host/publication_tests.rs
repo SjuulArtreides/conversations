@@ -1141,6 +1141,7 @@ fn attach_terminal(host: &Host) -> mpsc::Receiver<ServerMessage> {
     host.sessions.lock().unwrap().insert(
         S.into(),
         Session {
+            exited: tokio::sync::watch::channel(false).1,
             screen: Some(Screen::new(80, 24)),
             readiness: Default::default(),
             local_input_bytes: 0,
