@@ -5911,7 +5911,10 @@ fn assert_browser_vouch_upgrade(version: i64) {
     .unwrap();
 
     tx.commit().unwrap();
-    let mut store = Store { conn };
+    let mut store = Store {
+        conn,
+        dir: dir.path().to_owned(),
+    };
     let host = store.host_id().unwrap();
 
     if version < 22 {
