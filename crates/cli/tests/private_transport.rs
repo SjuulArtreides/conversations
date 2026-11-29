@@ -76,7 +76,8 @@ impl Host {
         let settings = root.join("local-host.json");
         std::fs::write(
             &settings,
-            json!({"transport": {"candidate_ips": ["127.0.0.1"]}}).to_string(),
+            json!({"transport": {"candidate_ips": ["127.0.0.1"]}, "web":{"enabled":false}})
+                .to_string(),
         )
         .unwrap();
         // The stub agent records how it was run, writes a transcript in Claude's
@@ -149,16 +150,11 @@ finally:
 
     fn command(&self) -> Command {
         let mut command = Command::new(BIN);
-        // Inherited cmux and Conversations variables would point the host at a
-        // real agent or another host.
-        for (key, _) in std::env::vars_os() {
-            let key = key.to_string_lossy();
-            if key.starts_with("CMUX_") || key.starts_with("CONVERSATIONS_") {
-                command.env_remove(&*key);
-            }
-        }
+        // The recording agent and every wrapper use the fixture's environment.
+        // In particular, system Python on Darwin must not inherit the dev
+        // shell's Python libraries or Xcode selection.
         command
-            .env_remove("CLAUDE_PROJECTS_DIR")
+            .env_clear()
             .env("HOME", &self.root)
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
