@@ -1,23 +1,39 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   act,
+  cleanup,
   fireEvent,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, useQuery } from "@tanstack/react-query";
+import { onlineManager, QueryClient, useQuery } from "@tanstack/react-query";
 import { renderWithProviders } from "@/test/utils";
-import { filterClosing, privateScope } from "@/lib/pendingClose";
+import {
+  filterClosing,
+  privateScope,
+} from "@/lib/pendingClose";
 import { api } from "@/lib/api";
 import {
   LIVE_SESSIONS_QUERY_KEY,
   useLiveSessions,
 } from "@/lib/useLiveSessions";
 import type { LiveSession } from "@/lib/types";
-import { LiveTabs } from "./LiveTabs";
+import { AllHostSessionTabs, LiveTabs } from "./LiveTabs";
 import { hostControl } from "@/lib/hostControl";
+
+import { useHostSessions } from "@/routes/PrivateSessions";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
 
 const navigate = vi.fn();
 vi.mock("react-router-dom", async () => {
@@ -738,6 +754,10 @@ it.each([
 );
 
 describe("private active-session tabs", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("uses the same tabs and keyboard navigation but keeps private routes and fullscreen", async () => {
     const { PrivateSessionTabs } = await import("./LiveTabs");
     const sessions = ["one", "two"].map((id) => ({
@@ -901,6 +921,8 @@ describe("private active-session tabs", () => {
     // channel's `listSessions(runningOnly: true)` triggered by the post-end
     // invalidation can still carry the just-closed id. If the pending-close
     // guard is cleared before that refetch lands, the tab flickers back.
+    const confirmation = deferred<never[]>();
+    vi.spyOn(hostControl, "privateRead").mockReturnValue(confirmation.promise);
     const { PrivateSessionTabs } = await import("./LiveTabs");
     const sessions = [
       {
@@ -961,6 +983,7 @@ describe("private active-session tabs", () => {
     expect(
       screen.queryByRole("tab", { name: /private one/i }),
     ).toBeNull();
+    await act(async () => confirmation.resolve([]));
   });
 
   it("drops the tab immediately when ending from the Actions menu, not only from the ✕", async () => {
@@ -968,6 +991,7 @@ describe("private active-session tabs", () => {
     // and the follow-up refresh before updating the tab bar, so the tab
     // lingered for the whole host round-trip.
     const { PrivateSessionTabs } = await import("./LiveTabs");
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue([]);
     let settle: () => void = () => {};
     vi.spyOn(hostControl, "endSession").mockImplementation(
       () => new Promise<void>((resolve) => (settle = resolve)),
@@ -1144,5 +1168,192 @@ it("collects running sessions from other paired hosts even when one host is offl
   });
   expect(read).toHaveBeenCalledWith("c".repeat(43), expect.any(Function), {
     allowUnlock: false,
+  });
+});
+
+describe("all-hosts close", () => {
+  const active = ["private", "host", "active-sessions"];
+  const archive = ["private", "host", "sessions"];
+  const rows = ["Alpha", "Beta"].map((id) => ({
+    id: id.toLowerCase(),
+    title: id + " task",
+    agent: "codex",
+    cwd: "/work",
+    messages: 1,
+    running: true,
+    last_activity: null,
+  }));
+
+  function mount(archiveOnly = false) {
+    localStorage.clear();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(archive, rows);
+    if (!archiveOnly) client.setQueryData(active, rows);
+    function Bar() {
+      const sessions = useHostSessions("host");
+      return (
+        <AllHostSessionTabs
+          sessions={sessions.data ?? []}
+          hostId="host"
+          currentId="beta"
+        />
+      );
+    }
+    renderWithProviders(<Bar />, { queryClient: client });
+    return client;
+  }
+  const close = (id: string) =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "End " + id + " task" }),
+    );
+  const tab = (id: string) =>
+    screen.queryByRole("tab", { name: new RegExp(id) });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    onlineManager.setOnline(true);
+  });
+
+  it("hides an archive-only tab before delivery and restores it on a queue error", async () => {
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    vi.spyOn(hostControl, "privateRead").mockReturnValue(new Promise(() => {}));
+    const client = mount(true);
+    expect(client.getQueryData(active)).toBeUndefined();
+    close("Alpha");
+    expect(tab("Alpha")).toBeNull();
+    await act(async () =>
+      end.reject(new Error("terminal control queue unavailable")),
+    );
+    expect(tab("Alpha")).toBeVisible();
+    expect(
+      screen.getByText(/terminal control queue unavailable/),
+    ).toBeVisible();
+  });
+
+  it("keeps a queued stop hidden across polling and reconnect and reports a still-running session at the deadline", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+    const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    close("Alpha");
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(tab("Alpha")).toBeNull();
+    const before = read.mock.calls.length;
+    await act(async () => {
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(read.mock.calls.length).toBeGreaterThan(before);
+    expect(tab("Alpha")).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(40_010));
+    expect(tab("Alpha")).toBeVisible();
+    expect(screen.getByText(/stop could not be confirmed/i)).toBeVisible();
+  });
+
+  it("restores the tab on timeout and ignores a late delivery answer", async () => {
+    vi.useFakeTimers();
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    close("Alpha");
+    await act(async () => vi.advanceTimersByTimeAsync(45_010));
+    expect(tab("Alpha")).toBeVisible();
+    await act(async () => end.resolve());
+    expect(screen.getAllByText(/stop could not be confirmed/i)).toHaveLength(1);
+    expect(tab("Alpha")).toBeVisible();
+  });
+
+  it("warns on the next app load when the page closed during delivery", async () => {
+    const { default: App } = await import("@/App");
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    close("Alpha");
+    window.dispatchEvent(new Event("pagehide"));
+    cleanup();
+    renderWithProviders(<App />, {route: "/login"});
+    expect(screen.getByText(/page closed before a session stop could be confirmed/i)).toBeVisible();
+    await act(async () => end.reject(new Error("page closed")));
+  });
+
+  it("restores a tab immediately when the confirmation read fails", async () => {
+    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+    const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    read.mockRejectedValueOnce(new Error("disconnected"));
+    close("Alpha");
+    expect(
+      await screen.findByText(/stop could not be confirmed/i),
+    ).toBeVisible();
+    expect(tab("Alpha")).toBeVisible();
+  });
+
+  it("commits a confirmed stop even if the archive refetch stalls", async () => {
+    const end = deferred<void>();
+    vi.spyOn(hostControl, "endSession").mockReturnValue(end.promise);
+    const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    const client = mount();
+    close("Alpha");
+    read
+      .mockReset()
+      .mockResolvedValueOnce([])
+      .mockReturnValue(new Promise(() => {}));
+    await act(async () => end.resolve());
+    expect(
+      client.getQueryData<typeof rows>(archive)?.find((s) => s.id === "alpha")
+        ?.running,
+    ).toBe(false);
+    expect(tab("Alpha")).toBeNull();
+    expect(tab("Beta")).toBeVisible();
+  });
+
+  it("closes two tabs independently while both deliveries are pending", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    const end = vi
+      .spyOn(hostControl, "endSession")
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue(rows);
+    mount();
+    close("Alpha");
+    close("Beta");
+    await act(async () => {});
+    expect(end).toHaveBeenCalledTimes(2);
+    expect(tab("Alpha")).toBeNull();
+    expect(tab("Beta")).toBeNull();
+    await act(async () => first.reject(new Error("delivery failed")));
+    expect(tab("Alpha")).toBeVisible();
+    expect(tab("Beta")).toBeNull();
+    await act(async () => second.reject(new Error("delivery failed")));
+  });
+
+  it("joins a menu close with a close from the tab", async () => {
+    const end = deferred<void>();
+    const send = vi
+      .spyOn(hostControl, "endSession")
+      .mockReturnValue(end.promise);
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue([]);
+    const buttonName = "End Alpha task";
+    mount();
+    const button = screen.getByRole("button", { name: buttonName });
+    fireEvent.contextMenu(tab("Alpha")!);
+    const item = screen.getByRole("menuitem", { name: "End session" });
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(item);
+    });
+    await act(async () => {});
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(tab("Alpha")).toBeNull();
+    await act(async () => end.reject(new Error("delivery refused")));
+    expect(screen.getAllByText(/delivery refused/)).toHaveLength(1);
+    expect(tab("Alpha")).toBeVisible();
   });
 });

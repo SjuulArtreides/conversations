@@ -8105,6 +8105,34 @@ exit 0
     }
 
     #[test]
+    fn signed_end_reports_a_full_terminal_queue() {
+        if !isolated("write::signed_end_reports_a_full_terminal_queue") {
+            return;
+        }
+        runtime().block_on(async {
+            let (w, _terminals) = world();
+            let owner = Signer::new();
+            w.enroll("owner", &owner, &[format!("session.write:{A}")])
+                .unwrap();
+            let commands = w.host.sessions.lock().unwrap()[A].commands.clone();
+            while commands.try_send(ServerMessage::Repaint).is_ok() {}
+            let frame = w.frame(
+                &owner,
+                "session.end",
+                A,
+                &format!(r#"{{"session":"{A}"}}"#),
+                60,
+            );
+            let reply = w.send(frame).await;
+            assert_eq!(
+                reply.0,
+                OpStatus::Uncertain,
+                "an undelivered End must report uncertainty"
+            );
+        });
+    }
+
+    #[test]
     fn a_signed_input_frame_is_never_delivered_twice_even_across_a_host_restart() {
         if !isolated(
             "write::a_signed_input_frame_is_never_delivered_twice_even_across_a_host_restart",

@@ -5,7 +5,7 @@ import { useToast } from "./ui/toast";
 import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { endPrivateSession } from "@/lib/privateSessionLifecycle";
-import { privateScope } from "@/lib/pendingClose";
+import { privateScope, usePendingCloses } from "@/lib/pendingClose";
 import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import * as React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -570,6 +570,7 @@ export function PrivateSessionTabs({
 }) {
   const multiHost = !!hostLabel || otherHosts.length > 0;
   const currentKey = multiHost ? `${hostId}:${currentId}` : currentId;
+  const closing = usePendingCloses();
   const entries = [
     ...sessions.map((session) => ({
       ...session,
@@ -593,7 +594,6 @@ export function PrivateSessionTabs({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const [endingId, setEndingId] = React.useState<string | null>(null);
   const [contextTarget, setContextTarget] = React.useState<{
     session: SessionEntry;
     hostId: string;
@@ -601,26 +601,22 @@ export function PrivateSessionTabs({
     y: number;
   } | null>(null);
   async function end(id: string) {
-    if (endingId) return;
     const entry = resolve(id);
     if (!entry) return;
     const hostId = entry.tabHost;
     const nativeId = entry.nativeId;
-    setEndingId(id);
-
     // The viewer can hop off the current tab before the host answers.
     if (id === currentKey) {
       const next = running.find((entry) => entry.id !== id);
       if (next) select(next.id);
     }
 
-    try {
-      await endPrivateSession(queryClient, hostId, nativeId);
-    } catch (error) {
-      toast((error as Error).message, "error");
-    } finally {
-      setEndingId(null);
-    }
+    await endPrivateSession(
+      queryClient,
+      hostId,
+      { ...entry, id: nativeId },
+      (message) => toast(message, "error"),
+    );
   }
   const [searchParams] = useSearchParams();
   const storageKey = multiHost
@@ -639,7 +635,7 @@ export function PrivateSessionTabs({
     }
   });
   const running = entries
-    .filter((session) => session.running)
+    .filter((s) => s.running && !closing(privateScope(s.tabHost), s.nativeId))
     .sort((a, b) => {
       const ai = order.indexOf(a.id),
         bi = order.indexOf(b.id);
@@ -692,7 +688,7 @@ export function PrivateSessionTabs({
               close: {
                 label: `End ${label}`,
                 title: "End session",
-                pending: endingId === session.id,
+                pending: false,
                 run: () => void end(session.id),
               },
               onContext: (event: React.MouseEvent) => {

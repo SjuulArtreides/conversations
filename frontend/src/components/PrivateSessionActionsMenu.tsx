@@ -16,6 +16,7 @@ import {
 import { RenameSessionDialog } from "./RenameSessionDialog";
 import { SessionShareDialog } from "./SessionShareDialog";
 import { useToast } from "./ui/toast";
+import { privateScope, usePendingCloses } from "@/lib/pendingClose";
 import { hostControl } from "@/lib/hostControl";
 import type { SessionEntry } from "@/lib/privateChannel";
 
@@ -43,6 +44,8 @@ export function PrivateSessionActionsMenu({
     "rename" | "share" | "project" | "attention" | "migrate" | null
   >(null);
   const [busy, setBusy] = React.useState(false);
+  const isClosing = usePendingCloses();
+  const ending = isClosing(privateScope(hostId), session.id);
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["private", hostId] });
   const close = (open: boolean) => {
@@ -53,8 +56,8 @@ export function PrivateSessionActionsMenu({
   };
   const title = session.title || session.id;
   async function lifecycle(restart = false) {
-    if (busy) return;
-    setBusy(true);
+    if (busy || (ending && (restart || !session.running))) return;
+    if (restart || !session.running) setBusy(true);
     try {
       if (restart) {
         await restartPrivateSession(hostId, session.id);
@@ -66,8 +69,11 @@ export function PrivateSessionActionsMenu({
       } else if (session.running) {
         // Optimistic: drop the tab now so the menu's "End session" feels as
         // instant as the tab's ✕. endPrivateSession also invalidates on
-        // success, so no separate refresh is needed.
-        await endPrivateSession(queryClient, hostId, session.id);
+        // success, so no separate refresh is needed. Concurrent callers for
+        // the same (host, session) are coalesced into one operation.
+        await endPrivateSession(queryClient, hostId, session, (message) =>
+          toast(message, "error"),
+        );
       } else {
         await hostControl.reopenSession(session.id, hostId);
         await refresh();
@@ -91,7 +97,7 @@ export function PrivateSessionActionsMenu({
         {session.running && session.reopenable !== false && (
           <DropdownMenu.Item
             className={sessionMenuItemClass}
-            disabled={busy}
+            disabled={busy || ending}
             onSelect={() => void lifecycle(true)}
           >
             {busy ? "Restarting…" : "Restart session"}
@@ -100,10 +106,10 @@ export function PrivateSessionActionsMenu({
         {(session.running || session.reopenable !== false) && (
           <DropdownMenu.Item
             className={`${sessionMenuItemClass}${session.running ? " text-red-400" : ""}`}
-            disabled={busy}
+            disabled={busy || ending}
             onSelect={() => void lifecycle()}
           >
-            {busy
+            {busy || ending
               ? session.running
                 ? "Ending…"
                 : "Reopening…"

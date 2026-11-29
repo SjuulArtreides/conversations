@@ -4022,7 +4022,12 @@ async fn end_signed(host: &Host, op: &authz::envelope::Verified, session: &str) 
     // Restart is End followed by Reopen with the same ID. Keep the last visible
     // grid for that replacement's hidden PTY. This cache cannot restore an
     // agent: End still removes its open-session checkpoint above.
-    host.deliver_end(session);
+    if !host.deliver_end(session) {
+        return Err(authz::dispatch::EffectUncertain(
+            "terminal control queue unavailable; the session may still be running".into(),
+        )
+        .into());
+    }
     Ok(())
 }
 
