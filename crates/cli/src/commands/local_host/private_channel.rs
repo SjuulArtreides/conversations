@@ -816,6 +816,11 @@ async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Bindi
         task.abort();
         forget_receipt(&host.dir, &transfer);
     }
+    // Flush the DTLS close notification so idle peers observe revocation
+    // without waiting for ICE to time out.
+    if rtc.close().is_ok() {
+        let _ = drain(&mut rtc, &sockets, &binding, &mut channel, &mut arrived, 0);
+    }
     rtc.disconnect();
     for reader in readers {
         reader.abort();

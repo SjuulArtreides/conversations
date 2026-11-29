@@ -451,6 +451,67 @@ fn history_search_and_input_cross_only_the_private_channel_and_every_operation_i
         .block_on(scenario(chrome, node, modules));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PRIVATE_TRANSPORT_CHROME and PRIVATE_TRANSPORT_NODE"]
+async fn removing_a_parent_closes_an_idle_descendant_channel() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let static_dir = build_static(&required_env("PRIVATE_TRANSPORT_NODE"), &root);
+    let central = start_central(&root, &static_dir).await;
+    let mut host = Host::new(&root, &central.url);
+    host.start(&central).await;
+    let mut browser = Browser::launch(
+        &required_env("PRIVATE_TRANSPORT_CHROME"),
+        &root.join("chrome"),
+        &central.url,
+    )
+    .await;
+    browser
+        .run(&format!(
+            "pt.host = {{id: {:?}, key: {:?}}}; return true;",
+            host.id(),
+            host.public_key()
+        ))
+        .await;
+    let mut kids = Vec::new();
+    for name in ["parent", "child", "independent"] {
+        let key = browser
+            .run(&format!("return await pt.extraKey({name:?})"))
+            .await;
+        kids.push(host.enroll(
+            "es256",
+            key["public"].as_str().unwrap(),
+            &["host.settings_read".into()],
+        ));
+    }
+    // The ceremony test exercises creation of this edge. Here the host is
+    // already populated when both browsers open their real channels.
+    assert!(host
+        .authz_sql(&format!(
+            "UPDATE credentials SET approver='{}' WHERE cred_id='{}'",
+            kids[0], kids[1]
+        ))
+        .wait()
+        .unwrap()
+        .success());
+    for name in ["child", "independent"] {
+        browser.run(&format!("pt.channels.{name} = await pt.channel.openPrivateChannel({{host:pt.host, key:pt.keys.{name}, dlg:null}}); return true")).await;
+    }
+    assert!(host.revoke_credential(&kids[0]).wait().unwrap().success());
+    wait("the idle channel to close on the host", || {
+        std::fs::read_to_string(host.root.join("host.log"))
+            .unwrap_or_default()
+            .contains("Private connection closed: channel approval ended")
+    })
+    .await;
+    let independent = browser
+        .run("return await pt.channels.independent.operation('settings.get', 'host', {})")
+        .await;
+    assert_eq!(independent["status"], "executed");
+    let child = browser.run("return await pt.channels.child.operation('settings.get', 'host', {}).then(r=>r.status,e=>e.code)").await;
+    assert_eq!(child, "unavailable");
+}
+
 async fn scenario(chrome: String, node: String, modules: String) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
