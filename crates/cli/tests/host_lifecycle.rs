@@ -1078,12 +1078,12 @@ fn hoisted_management_reaches_a_running_host_in_a_custom_runtime() {
     let search = owned_process::run(&mut command, b"", Duration::from_secs(20)).unwrap();
     assert!(search.status.success(), "{search:?}");
     assert!(String::from_utf8_lossy(&search.stdout).contains("xylophone"));
-    // The running host itself answers: this fixture configures no passkeys.
+    // Credential management reaches the running host even when this test's
+    // literal-IP server cannot run a WebAuthn ceremony.
     let pending = env.management("passkey", &["pending"]);
-    assert!(
-        String::from_utf8_lossy(&pending.stderr).contains("passkeys are not configured"),
-        "{pending:?}"
-    );
+    assert!(pending.status.success(), "{pending:?}");
+    let pending: Value = serde_json::from_slice(&pending.stdout).unwrap();
+    assert_eq!(pending, json!({"result": "pending", "pending": []}));
     let status = env.management("host", &["status", "--json"]);
     assert!(status.status.success(), "{status:?}");
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();

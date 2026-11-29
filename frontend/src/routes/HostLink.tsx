@@ -24,6 +24,7 @@ interface Ceremony {
   descriptor: string;
   challenge: string;
   options: unknown;
+  invitation?: { inviter: string | null; session: string | null };
 }
 
 /**
@@ -42,7 +43,14 @@ export async function parseHostLink(hash: string): Promise<Ceremony | null> {
     const options = JSON.parse(
       new TextDecoder().decode(fromBase64Url(encoded)),
     ) as unknown;
-    return { host, descriptor, challenge, options };
+    const invitation =
+      params.get("kind") === "invite"
+        ? {
+            inviter: params.get("inviter"),
+            session: params.get("session"),
+          }
+        : undefined;
+    return { host, descriptor, challenge, options, invitation };
   } catch {
     return null;
   }
@@ -98,9 +106,11 @@ export function HostLink() {
     );
   }
 
+  const { invitation } = ceremony;
   const existing = pairedHost(ceremony.host.id);
   const alreadyPaired = existing !== null && isPinned(existing);
 
+  const needsConfirmation = Boolean(invitation) || !alreadyPaired;
   const register = async () => {
     setState({ kind: "working" });
     try {
@@ -152,10 +162,25 @@ export function HostLink() {
 
   return (
     <div className="mx-auto max-w-xl space-y-3 p-4">
-      <h1 className="text-xl font-semibold">Connect this device</h1>
+      <h1 className="text-xl font-semibold">
+        {invitation ? "Invitation to type" : "Connect this device"}
+      </h1>
       <p className="text-sm text-muted-foreground">
-        Your laptop started this request. Only continue if you opened the link
-        from your own laptop.
+        {invitation ? (
+          <>
+            The link names {invitation.inviter || "the person who sent it"} as
+            the inviter
+            {invitation.session && <> for the session “{invitation.session}”</>}
+            . Confirm these details with the sender. Creating a passkey lets
+            their host recognise this browser. You can type only after the
+            inviter compares your key with you and approves it on their host.
+          </>
+        ) : (
+          <>
+            Your laptop started this request. Only continue if you opened the
+            link from your own laptop.
+          </>
+        )}
       </p>
       <details className="text-xs text-muted-foreground">
         <summary>Connection details</summary>
@@ -166,20 +191,24 @@ export function HostLink() {
           {ceremony.host.id}
         </code>
       </details>
-      {!registered && !alreadyPaired && (
+      {!registered && needsConfirmation && (
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"
             checked={confirmed}
             onChange={(e) => setConfirmed(e.target.checked)}
           />
-          I opened this setup link from my own laptop.
+          {invitation
+            ? "I expected this invitation from the sender."
+            : "I opened this setup link from my own laptop."}
         </label>
       )}
       {!registered && (
         <Button
           onClick={() => void register()}
-          disabled={state.kind === "working" || (!alreadyPaired && !confirmed)}
+          disabled={
+            state.kind === "working" || (needsConfirmation && !confirmed)
+          }
         >
           {state.kind === "working" ? "Waiting for passkey…" : "Create passkey"}
         </Button>
@@ -196,7 +225,9 @@ export function HostLink() {
         >
           <p>
             Your passkey is registered but <strong>not trusted yet</strong>.
-            Approve this device on your laptop, then continue here.
+            {invitation
+              ? " The inviter must confirm this key with you and approve it on their host."
+              : " Approve this device on your laptop, then continue here."}
           </p>
           {code && (
             <p>
@@ -211,7 +242,11 @@ export function HostLink() {
               matching words prove this offer is really yours.
             </p>
           )}
-          <p>Match this code on your laptop before approving:</p>
+          <p>
+            {invitation
+              ? "Compare this code with the inviter before they approve your key."
+              : "Match this code on your laptop before approving:"}
+          </p>
           <code
             className="block break-all rounded bg-background p-3 text-lg font-semibold tracking-wider"
             aria-label="Device verification code"
@@ -240,8 +275,9 @@ export function HostLink() {
             Continue to sessions
           </Button>
           <p className="text-muted-foreground">
-            You may be asked to use your passkey after your laptop approves this
-            device.
+            {invitation
+              ? "You may be asked to use your passkey after the inviter approves it."
+              : "You may be asked to use your passkey after your laptop approves this device."}
           </p>
         </div>
       )}

@@ -20,32 +20,12 @@ fn failure(err: anyhow::Error) -> Response {
     error(StatusCode::BAD_REQUEST, &err.to_string())
 }
 
-pub(super) async fn configure(State(state): State<Arc<WebState>>) -> Response {
-    let dir = state.dir.clone();
-    let server = state.server.clone();
-    match tokio::task::spawn_blocking(move || {
-        super::super::settings::configure_device_passkeys(&dir, &server)
-    })
-    .await
-    {
-        Ok(Ok(())) => Json(json!({"ok":true})).into_response(),
-        Ok(Err(err)) => failure(err),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not configure passkeys.",
-        ),
-    }
-}
-
 /// Begin a local-owner device enrollment and return its short-lived
 /// `/host-link` setup link. Shared by the loopback UI and the terminal
 /// onboarding prompt; the registration it produces still waits for local
 /// approval ([`decide_device`]).
 pub(in crate::commands::local_host) fn setup_link(dir: &Path, server: &str) -> Result<String> {
-    let settings = super::super::settings::Settings::load(dir)?;
-    let (webauthn, rp_id) = passkey::relying_party(&settings)?;
-    let origin = reqwest::Url::parse(server)?.origin().ascii_serialization();
-    anyhow::ensure!(settings.webauthn.origins.iter().any(|allowed| allowed == &origin), "This server is not in the host's configured passkey origins. Use the configured server on your laptop.");
+    let (webauthn, rp_id) = passkey::relying_party(server)?;
     let mut store = Store::open(dir)?;
     let grants: Vec<String> = GRANTS.iter().map(|s| (*s).to_owned()).collect();
     let PasskeyResponse::Started { challenge, options } = passkey::enroll_start(
@@ -198,14 +178,12 @@ mod tests {
             let state = super::WebState::for_test(dir.path(), "https://example.test", port, "fixture");
             let server = tokio::spawn(async move { axum::serve(listener, super::super::router(state)).await.unwrap(); });
             let client = reqwest::Client::new();
-            for endpoint in ["configure", "start", "approve", "reject"] {
+            for endpoint in ["start", "approve", "reject"] {
                 let request = || client.post(format!("{base}/api/devices/{endpoint}")).json(&json!({"cred_id":"bad"}));
                 assert_eq!(request().header("Origin", &base).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
                 assert_eq!(request().header("Cookie", "ac_local_owner=fixture").header("Origin", "https://evil.test").send().await.unwrap().status(), StatusCode::FORBIDDEN);
             }
             let post = |endpoint: &str| client.post(format!("{base}/api/devices/{endpoint}")).header("Origin", &base).header("Cookie", "ac_local_owner=fixture");
-            assert_eq!(post("configure").send().await.unwrap().status(), StatusCode::OK);
-            assert_eq!(post("configure").send().await.unwrap().status(), StatusCode::BAD_REQUEST);
             let response = post("start").send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let result: Value = response.json().await.unwrap();

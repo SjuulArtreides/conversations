@@ -494,6 +494,22 @@ On their side, the setup goes back to waiting for approval, and the
 
 ## Troubleshooting
 
+**An invitation reports a different passkey relying party.** Update the host
+and start it against the intended Conversations server. The host uses the
+hostname of its local server URL as the RP ID and accepts WebAuthn only from
+that URL's exact origin, including its scheme and port. For example,
+`https://conversations.example.com` uses RP ID `conversations.example.com`.
+The loopback management page opens the ceremony on the connected server.
+Legacy `webauthn.rp_id` and `webauthn.origins` values are ignored. There is
+no separate RP or allowed-origin override.
+
+After moving to a different hostname, enroll a new passkey on the current
+server and approve it on the host. The host reports how many previously
+approved passkeys need new enrollment and retains their records. Any active
+browser unlock delegated by those passkeys ends. Browser keys approved by
+fingerprint keep their host grants. Once you have access on the current
+server, create a fresh invitation and approve the recipient's new key.
+
 **The host isn't running.** The hosted setup shows **Machine connected** as
 *Offline* and asks you to start `conversations host` on that machine.
 The page keeps checking while it is open. On the machine itself, `open` and

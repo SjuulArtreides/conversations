@@ -40,18 +40,6 @@ export function DeviceSetup() {
       setMessage("Could not copy the link. Use the QR code or try again.");
     }
   };
-  const configure = async () => {
-    setBusy(true);
-    setMessage("");
-    try {
-      await localRequest("/api/devices/configure", { method: "POST" });
-      await start();
-    } catch (error) {
-      setMessage((error as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
   const decide = async (cred_id: string, approve: boolean) => {
     setBusy(true);
     setMessage("");
@@ -171,16 +159,6 @@ export function DeviceSetup() {
           {message && (
             <div role="status">
               <p className="break-words">{message}</p>
-              {/passkeys are not configured|webauthn\.rp_id/i.test(message) && (
-                <Button
-                  className="mt-2"
-                  variant="outline"
-                  onClick={() => void configure()}
-                  disabled={busy}
-                >
-                  Set up passkeys for this server
-                </Button>
-              )}
             </div>
           )}
         </div>

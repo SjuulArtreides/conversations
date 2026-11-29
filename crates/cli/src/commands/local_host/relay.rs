@@ -22,7 +22,6 @@ use crate::commands::local_host::authz::{
     self,
     passkey::{PasskeyRequest, PasskeyResponse},
 };
-use crate::commands::local_host::settings::Settings;
 
 /// Requests handled at once. The server caps in-flight requests per host at 8.
 const CONCURRENT: usize = 1;
@@ -263,15 +262,14 @@ async fn enroll_finish(
     vouch: Option<conversations_core::host_relay::VouchProof>,
 ) -> RelayReply {
     let dir = host.dir.clone();
+    let server = host.server.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let settings = Settings::load(&dir)
-            .map_err(|_| anyhow::anyhow!("the host's settings are unreadable"))?;
         let request = PasskeyRequest::EnrollFinish {
             challenge: challenge.clone(),
             response,
             vouch,
         };
-        match authz::passkey::handle(&dir, &settings, request, None, authz::store::now_secs())? {
+        match authz::passkey::handle(&dir, &server, request, None, authz::store::now_secs())? {
             PasskeyResponse::Registered {
                 cred_id,
                 response_digest,
@@ -293,12 +291,10 @@ async fn enroll_finish(
 
 async fn passkey(host: &Host, request: PasskeyRequest) -> RelayReply {
     let dir = host.dir.clone();
+    let server = host.server.clone();
     // `None`: a relayed request never carries local-socket trust.
     let outcome = tokio::task::spawn_blocking(move || {
-        // A settings error names a local path; keep it out of the reply.
-        let settings = Settings::load(&dir)
-            .map_err(|_| anyhow::anyhow!("the host's settings are unreadable"))?;
-        authz::passkey::handle(&dir, &settings, request, None, authz::store::now_secs())
+        authz::passkey::handle(&dir, &server, request, None, authz::store::now_secs())
     })
     .await;
     match outcome {

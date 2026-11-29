@@ -547,6 +547,8 @@ pub enum ServerMessage {
     Passkey {
         response: Option<super::authz::passkey::PasskeyResponse>,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
     },
     PeerInput {
         request_id: String,

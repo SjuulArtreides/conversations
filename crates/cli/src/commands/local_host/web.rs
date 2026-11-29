@@ -289,7 +289,6 @@ pub(super) fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/llm/status", get(projects::llm_status))
         .route("/api/local/passkeys", post(passkeys::operate))
-        .route("/api/devices/configure", post(devices::configure))
         .route("/api/devices/start", post(devices::start))
         .route("/api/devices/pending", get(devices::pending))
         .route("/api/devices/approve", post(devices::approve))
