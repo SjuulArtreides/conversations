@@ -351,6 +351,7 @@ pub enum Operation {
     /// so this reveals nothing a per-session read would not. Answered only on
     /// the private channel.
     SessionsList {
+        paired_source: Option<String>,
         after: Option<String>,
         limit: u32,
         running_only: bool,
@@ -736,6 +737,14 @@ impl Verified {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairedSessionsListArgs {
+    source: String,
+    #[serde(deserialize_with = "required")]
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Peek {
     op: String,
 }
@@ -985,6 +994,7 @@ pub fn private_only(op: &str) -> bool {
             | "history.fragment"
             | "history.search"
             | "sessions.list"
+            | "agent.sessions.list"
             | "settings.get"
             | "terminal.subscribe"
     )
@@ -1878,6 +1888,26 @@ pub fn verify_as(
                 Operation::TerminalSubscribe { session: a.session }
             }))
         }
+        "agent.sessions.list" => {
+            let envelope: Envelope<PairedSessionsListArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.source)
+                || envelope
+                    .args
+                    .after
+                    .as_deref()
+                    .is_some_and(|cursor| !valid_list_cursor(cursor))
+            {
+                return Err(Reject::Malformed("source or cursor".into()));
+            }
+            Ok(verified(envelope, frame, |args| Operation::SessionsList {
+                paired_source: Some(args.source),
+                after: args.after,
+                limit: 8,
+                running_only: false,
+                readiness: false,
+            }))
+        }
         "sessions.list" => {
             use conversations_core::private_channel::MAX_SESSION_PAGE;
             let envelope: Envelope<SessionsListArgs> = expect.envelope()?;
@@ -1891,6 +1921,7 @@ pub fn verify_as(
                 }
             }
             Ok(verified(envelope, frame, |a| Operation::SessionsList {
+                paired_source: None,
                 after: a.after,
                 limit: a.limit,
                 running_only: a.running_only,

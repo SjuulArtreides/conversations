@@ -353,6 +353,12 @@ pub enum ReplyBody {
         sessions: Vec<SessionEntry>,
         next: Option<String>,
     },
+    /// The same session metadata for a machine-paired agent.
+    PairedSessions {
+        sessions: Vec<SessionEntry>,
+        next: Option<String>,
+        owner_email: Option<String>,
+    },
     /// The host's launch settings.
     Settings {
         launch: serde_json::Value,

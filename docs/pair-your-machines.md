@@ -135,6 +135,23 @@ to the new machine. If you pair from the new machine second, it introduces
 itself and the other machine passes the pairing on then. A machine that is
 offline is reported; pair it again once it is online.
 
+## Discover sessions on paired machines
+
+From an agent in a managed session, `sessions_list` searches every paired
+machine, including private sessions, without publishing anything or asking
+for another approval. It shows session titles and working directories, and
+identifies each machine by its paired label and fingerprint. Offline machines,
+older hosts that do not support paired discovery, and hosts that refuse or
+cannot answer are listed as unreachable. Sessions locally published to other
+people use the existing shared directory.
+
+Text an agent reads can steer it into using its tools (prompt injection). That
+agent can list sessions and read their titles and directories on your paired
+machines today. Full pairing trust also permits messaging and starting a
+session in any directory the paired host can access, with any brief. The
+discovery feature adds no new message route or remote handoff tool. Pair only
+machines you trust with all of this access.
+
 ## Messages between your machines
 
 An agent can message a session on any paired machine without anyone pinning

@@ -840,6 +840,24 @@ fn authority_denial(
             Err(reason) => return Ok(Some(reason)),
         }
     }
+    if matches!(
+        op.op,
+        Operation::SessionsList {
+            paired_source: Some(_),
+            ..
+        }
+    ) {
+        let paired = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid = ?1 AND unpaired_at IS NULL)",
+            params![cred_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if via_delegation || !paired {
+            return Ok(Some(
+                "only a currently paired machine may discover agent sessions",
+            ));
+        }
+    }
     if op.is_listing() {
         return Ok(credential_allows(tx, cred_id, op.op.capability(), via_delegation)?.err());
     }

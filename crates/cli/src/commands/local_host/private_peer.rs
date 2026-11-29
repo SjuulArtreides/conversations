@@ -1,5 +1,5 @@
 //! The sending end of a private channel to ANOTHER host, for agent operations
-//! (`agent.message`, `agent.status`). Same handshake, wire types and checks as
+//! (`agent.message`, `agent.status`, `agent.sessions.list`). Same handshake, wire types and checks as
 //! the browser end (`conversations_core::private_channel`), with this host's
 //! agent key as the signer:
 //!
@@ -77,6 +77,15 @@ pub async fn exchange(
     prepared: &Prepared,
     transport: &TransportSettings,
 ) -> Result<(String, Option<String>)> {
+    status_only(exchange_statement(relay, dir, prepared, transport).await?)
+}
+
+pub(super) async fn exchange_statement(
+    relay: &Relay<'_>,
+    dir: &Path,
+    prepared: &Prepared,
+    transport: &TransportSettings,
+) -> Result<ReplyStatement> {
     let (turn, relay_only) = transport.native_ice()?;
     let mut owned = Owned::default();
     let result = tokio::time::timeout(
@@ -153,7 +162,7 @@ async fn run(
     turn: &[TurnServer],
     relay_only: bool,
     owned: &mut Owned,
-) -> Result<(String, Option<String>)> {
+) -> Result<ReplyStatement> {
     static CRYPTO: std::sync::Once = std::sync::Once::new();
     CRYPTO.call_once(|| str0m::crypto::from_feature_flags().install_process_default());
 
@@ -317,7 +326,7 @@ async fn run(
                                     && data.data.len() <= MAX_REPLY_MESSAGE,
                                 "unexpected data on the private channel"
                             );
-                            done = Some(read_reply(prepared, &challenge, &data.data)?);
+                            done = Some(verify_reply(prepared, &challenge, &data.data)?);
                         }
                         _ => {}
                     }
@@ -698,11 +707,7 @@ fn verify_answer(
 }
 
 /// The signed outcome of exactly our request on exactly this channel.
-fn read_reply(
-    prepared: &Prepared,
-    challenge: &str,
-    data: &[u8],
-) -> Result<(String, Option<String>)> {
+fn verify_reply(prepared: &Prepared, challenge: &str, data: &[u8]) -> Result<ReplyStatement> {
     let ChannelReply::Reply { id, statement } =
         serde_json::from_slice(data).context("unreadable reply")?
     else {
@@ -717,11 +722,24 @@ fn read_reply(
             && value.host == prepared.host_id
             && value.peer == challenge
             && value.kid == prepared.kid
-            && value.request == sha256_b64(&prepared.payload)
-            && value.body.is_none(),
+            && value.request == sha256_b64(&prepared.payload),
         "the reply is not for this request"
     );
+    Ok(value)
+}
+
+fn status_only(value: ReplyStatement) -> Result<(String, Option<String>)> {
+    ensure!(value.body.is_none(), "the reply is not for this request");
     Ok((value.status, value.detail))
+}
+
+#[cfg(test)]
+fn read_reply(
+    prepared: &Prepared,
+    challenge: &str,
+    data: &[u8],
+) -> Result<(String, Option<String>)> {
+    status_only(verify_reply(prepared, challenge, data)?)
 }
 
 fn sha256_b64(bytes: &[u8]) -> String {

@@ -90,6 +90,176 @@ async fn wrapped_private_session_cannot_list_peers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport.clone());
+    let mut c = NativeHost::new(&temp.path().join("c"), &central.url, transport);
+    a.start().await;
+    b.start().await;
+    c.start().await;
+    a.start_session(S).await;
+    c.start_session(U).await;
+    let b_id = b.id();
+    let c_id = c.id();
+    let a_id = a.id();
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let unpaired = mcp.tool("sessions_list", json!({})).await.unwrap_err();
+    assert!(unpaired.contains("is private"), "{unpaired}");
+    assert_eq!(central.recorded.relay_requests(&b_id, "peer_challenge"), 0);
+
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    let empty = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(empty["sessions"], json!([]), "{empty}");
+    assert_eq!(empty["unreachable_machines"], json!([]));
+    let empty_machine = empty["reachable_machines"][0].clone();
+
+    b.start_session(T).await;
+    let title = "private machine B title";
+    assert_eq!(
+        native::ask_host(
+            &b.runtime.join("host.sock"),
+            json!({"type":"owner_rename", "session":T, "title":title}),
+        )["type"],
+        "owner_rename_applied"
+    );
+
+    let old_challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let captured = old_challenge.clone();
+    *central.hostile.answer.lock().unwrap() = Some(Box::new(move |value| {
+        if value["type"] == "peer_challenge" {
+            *captured.lock().unwrap() = Some(value.clone());
+        }
+    }));
+    let listed = mcp.tool("sessions_list", json!({})).await.unwrap();
+    *central.hostile.answer.lock().unwrap() = None;
+    let rows = listed["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    let row = &rows[0];
+    assert_eq!(row["session_id"], T);
+    assert_eq!(row["title"], title);
+    assert_eq!(row["agent"], "claude");
+    assert_eq!(row["owner"], "you");
+    assert_eq!(row["cwd"], b.work.to_str().unwrap());
+    assert_eq!(row["connected"], true);
+    assert!(row["last_seen_at"].is_string());
+    let machine = row["machine"].clone();
+    assert_eq!(machine, empty_machine);
+    assert_eq!(listed["reachable_machines"], json!([machine]));
+    assert!(machine["label"]
+        .as_str()
+        .is_some_and(|label| !label.is_empty()));
+    assert!(machine["fingerprint"].is_string());
+    assert!(listed["central_error"]
+        .as_str()
+        .unwrap()
+        .contains("is private"));
+    assert_eq!(listed["unreachable_machines"], json!([]));
+    for private in [title, b.work.to_str().unwrap(), T] {
+        assert!(
+            central.recorded.containing(private).is_empty(),
+            "{private} reached central"
+        );
+    }
+    assert_eq!(central.recorded.relay_requests(&c_id, "peer_challenge"), 0);
+
+    let old_challenge = old_challenge.lock().unwrap().take().unwrap();
+    *central.hostile.answer.lock().unwrap() = Some(Box::new(move |value| {
+        if value["type"] == "peer_challenge" {
+            *value = old_challenge.clone();
+        }
+    }));
+    let replayed = mcp.tool("sessions_list", json!({})).await.unwrap();
+    *central.hostile.answer.lock().unwrap() = None;
+    assert_eq!(replayed["sessions"], json!([]), "{replayed}");
+    assert_eq!(
+        replayed["unreachable_machines"][0]["reason"],
+        "the challenge is not for this request"
+    );
+
+    *central.hostile.answer.lock().unwrap() = Some(Box::new(|value| {
+        if value["type"] == "peer_answer" {
+            let sdp = value["sdp"].as_str().unwrap().to_owned();
+            value["sdp"] = json!(sdp.replacen("a=", "a=x-tampered:1\r\na=", 1));
+        }
+    }));
+    let tampered = mcp.tool("sessions_list", json!({})).await.unwrap();
+    *central.hostile.answer.lock().unwrap() = None;
+    assert_eq!(tampered["sessions"], json!([]), "{tampered}");
+    assert_eq!(
+        tampered["unreachable_machines"][0]["reason"],
+        "the answer does not match what the recipient host signed"
+    );
+    assert_eq!(
+        tampered["unreachable_machines"][0]["label"],
+        machine["label"]
+    );
+
+    *central.hostile.reroute_peer.lock().unwrap() = Some((b_id.clone(), c_id.clone()));
+    let redirected = mcp.tool("sessions_list", json!({})).await.unwrap();
+    *central.hostile.reroute_peer.lock().unwrap() = None;
+    assert_eq!(redirected["sessions"], json!([]), "{redirected}");
+    assert_eq!(
+        redirected["unreachable_machines"][0]["reason"],
+        "not signed by the paired recipient host"
+    );
+    assert_eq!(
+        redirected["unreachable_machines"][0]["fingerprint"],
+        machine["fingerprint"]
+    );
+
+    // A second paired host must still be discovered while B is offline.
+    // Pairing spreads to existing peers, so add C only after the unpaired checks.
+    a.cli(&["machine", "pair", &c_id]);
+    c.cli(&["machine", "pair", &a_id]);
+    // Include archived rows and more than one wire page on C.
+    let archived: Vec<_> = (0..8).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for id in &archived {
+        c.authz_sql(&format!(
+            "INSERT INTO sessions(session_id, agent, cwd, launcher, adk_statusline, origin, created_at, updated_at)
+             SELECT '{id}', agent, cwd, launcher, adk_statusline, origin, created_at - 1, updated_at
+             FROM sessions WHERE session_id = '{U}'"
+        ));
+    }
+    b.stop().await;
+    let offline = mcp.tool("sessions_list", json!({})).await.unwrap();
+    let rows = offline["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 9, "{offline}");
+    assert_eq!(rows[0]["session_id"], U);
+    for id in archived {
+        assert!(rows
+            .iter()
+            .any(|row| row["session_id"] == id && row["connected"] == false));
+    }
+    assert_eq!(
+        offline["unreachable_machines"][0]["label"],
+        machine["label"]
+    );
+    assert_eq!(
+        offline["unreachable_machines"][0]["fingerprint"],
+        machine["fingerprint"]
+    );
+
+    b.start().await;
+    // Drop B's unpair notification so A still has its local pairing and tries
+    // B again. B must independently refuse the now-revoked requester.
+    *central.hostile.reroute_peer.lock().unwrap() = Some((a_id.clone(), c_id));
+    b.cli(&["machine", "unpair", &a_id]);
+    *central.hostile.reroute_peer.lock().unwrap() = None;
+    let revoked = mcp.tool("sessions_list", json!({})).await.unwrap();
+    let rows = revoked["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 9, "{revoked}");
+    assert_eq!(rows[0]["session_id"], U);
+    assert_eq!(
+        revoked["unreachable_machines"][0]["fingerprint"],
+        machine["fingerprint"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_agent_messages_cross_only_the_private_channel_and_are_typed_once() {
     journey(Mode::Direct, None).await;
 }
