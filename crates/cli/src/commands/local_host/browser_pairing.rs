@@ -110,6 +110,18 @@ pub(super) struct DirectoryKey {
     pub created_at: String,
 }
 
+/// Normalize a browser label for credential storage.
+pub(super) fn enrollment_label(label: &str) -> String {
+    let cleaned = conversations_core::host_relay::clean_text(label);
+    let cleaned = cleaned.trim();
+    let bounded = cleaned[..cleaned.floor_char_boundary(64)].trim_end();
+    if bounded.is_empty() {
+        EMPTY_LABEL_FALLBACK.to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
 /// Convert a server directory entry into a `Candidate` the prompt may show.
 ///
 /// Returns `None` when the entry cannot be safely approved: non-ES256 key,
@@ -128,14 +140,7 @@ pub(super) fn candidate_from_directory(entry: &DirectoryKey) -> Option<Candidate
     if !valid_key_id(&entry.kid) || local_kid != entry.kid {
         return None;
     }
-    let cleaned = conversations_core::host_relay::clean_text(&entry.label);
-    let mut cleaned_label = cleaned.trim().to_owned();
-    cleaned_label.truncate(cleaned_label.floor_char_boundary(64));
-    let label = if cleaned_label.is_empty() {
-        EMPTY_LABEL_FALLBACK.to_owned()
-    } else {
-        cleaned_label
-    };
+    let label = enrollment_label(&entry.label);
     let created_at = super::untrusted::render_timestamp(&entry.created_at).unwrap_or_default();
     Some(Candidate {
         kid: local_kid,
@@ -279,6 +284,10 @@ impl From<Answer> for Decision {
 /// startup path so the prompt loop and the audit it leaves behind are the
 /// same in both.
 pub(super) trait PromptSink {
+    fn waiting(&mut self, _candidate: &Candidate) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Enrol `candidate` as an owner browser credential on this host with the
     /// full `PROMPT_BROWSER_GRANTS` set and clear any matching refusal.
     fn approve(&mut self, candidate: &Candidate) -> Result<String>;
@@ -294,6 +303,9 @@ pub(super) fn drive<R: BufRead, W: Write, S: PromptSink>(
 ) -> Result<Vec<Decision>> {
     let mut decisions = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        if !sink.waiting(candidate)? {
+            continue;
+        }
         let answer = read_answer(reader, writer, candidate)?;
         match answer {
             Answer::Approve => {
@@ -399,6 +411,10 @@ struct LiveSink {
 }
 
 impl PromptSink for LiveSink {
+    fn waiting(&mut self, candidate: &Candidate) -> Result<bool> {
+        Store::open(&self.dir)?.browser_key_waiting(&candidate.kid)
+    }
+
     fn approve(&mut self, candidate: &Candidate) -> Result<String> {
         let grants: Vec<String> = PROMPT_BROWSER_GRANTS
             .iter()
@@ -624,6 +640,8 @@ mod tests {
         let (fresh, _public_fresh, fresh_kid) = directory_entry("Fresh");
         let (refused, _public_refused, refused_kid) = directory_entry("Refused earlier");
         let credentials = vec![AccessCredential {
+            vouched_by: Vec::new(),
+            vouch_refused: false,
             approver: None,
             kid: approved_kid.clone(),
             label: "already".into(),
@@ -660,6 +678,8 @@ mod tests {
         // The credential row survives revocation and cannot be enrolled again.
         let (fresh, _public, fresh_kid) = directory_entry("Laptop");
         let credentials = vec![AccessCredential {
+            vouched_by: Vec::new(),
+            vouch_refused: false,
             approver: None,
             kid: fresh_kid.clone(),
             label: "old".into(),
@@ -848,6 +868,62 @@ mod tests {
                 "prompt must grant {expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_vouch_arriving_after_directory_lookup_skips_the_startup_prompt() {
+        use authz::vouch::{build_statement, Applied, VouchOp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let sender = temp.path().join("sender");
+        let receiver = temp.path().join("receiver");
+        authz::ensure_dir(&sender).unwrap();
+        authz::ensure_dir(&receiver).unwrap();
+        let mut source = Store::open(&sender).unwrap();
+        let mut store = Store::open(&receiver).unwrap();
+        let target = store.host_id().unwrap();
+        let sender_id = source.host_id().unwrap();
+        let now = now_secs();
+        store
+            .pair_machine(
+                &source.host_public_key().unwrap(),
+                &source.agent_key().unwrap().1,
+                "Mac",
+                now,
+            )
+            .unwrap();
+        let pairing = store.paired_machine(&sender_id).unwrap().unwrap();
+        let (entry, public, kid) = directory_entry("Phone");
+        let prompts = candidates(&[entry], &[], &[], &mut 0);
+        assert_eq!(prompts.len(), 1);
+        let (_, payload, signature) = build_statement(
+            source.connection(),
+            &target,
+            VouchOp::Grant,
+            &kid,
+            &public,
+            "es256",
+            "Phone",
+            1,
+            now,
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .apply_vouch(&payload, &signature, &pairing, now)
+                .unwrap(),
+            Ok(Applied::Enrolled { .. })
+        ));
+        let mut sink = LiveSink { dir: receiver };
+        let mut output = Vec::new();
+        let decisions = drive(
+            &mut std::io::Cursor::new(b""),
+            &mut output,
+            &prompts,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(decisions.is_empty() && output.is_empty());
     }
 
     #[test]

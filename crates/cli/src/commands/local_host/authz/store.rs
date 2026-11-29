@@ -251,7 +251,34 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 24;
+pub(super) const SCHEMA_VERSION: i64 = 25;
+const PAIRED_START_SCHEMA_VERSION: i64 = 24;
+
+/// The per-sender watermark, approval history, and durable outbound delivery
+/// for browser vouches. Local refusals use the existing refused_browser_keys table.
+const PAIRED_VOUCH_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS vouch_rx_seq(
+  source_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vouched_browser_keys(
+  cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
+  label TEXT NOT NULL, seq INTEGER NOT NULL, applied_at INTEGER NOT NULL,
+  withdrawn_at INTEGER,
+  PRIMARY KEY(cred_id, source_host_id));
+-- An explicit local undo permits a fresh vouch after an independent
+-- approval of this key was revoked. It never restores former grants.
+CREATE TABLE IF NOT EXISTS vouch_reapproval(cred_id TEXT PRIMARY KEY);
+-- The counter survives unpairing and re-pairing with the same host key.
+CREATE TABLE IF NOT EXISTS vouch_tx_seq(
+  target_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+-- Acknowledged grants stay here so a future revocation can withdraw them.
+-- A pending withdrawal replaces a grant and stays until the peer acknowledges.
+CREATE TABLE IF NOT EXISTS vouch_outbox(
+  target_host_id TEXT NOT NULL, cred_id TEXT NOT NULL, op TEXT NOT NULL CHECK(op IN ('grant','withdraw')),
+  seq INTEGER NOT NULL, statement BLOB NOT NULL, signature BLOB NOT NULL,
+  queued_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at INTEGER, last_error TEXT, delivered_at INTEGER,
+  PRIMARY KEY(target_host_id, cred_id));
+"#;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -1320,19 +1347,25 @@ pub(super) fn credential_allows(
         return Ok(Err("this key kind cannot hold this capability"));
     }
     if !ceiling.split(',').any(|c| c == cap.as_str()) {
-        return Ok(Err("capability outside credential ceiling"));
+        let vouched = kind == Kind::Owner
+            && auth == "raw_key"
+            && super::vouch::VOUCHED_CAPS.contains(&cap)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vouched_browser_keys v JOIN paired_machines p
+                   ON p.host_id=v.source_host_id AND p.unpaired_at IS NULL
+                   WHERE v.cred_id=?1 AND v.withdrawn_at IS NULL)",
+                [cred_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if !vouched {
+            return Ok(Err("capability outside credential ceiling"));
+        }
     }
     Ok(Ok(kind))
 }
 
 /// Paired tools require every effective writer to hold host-wide owner access.
 pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
-    const OWNER: [Cap; 4] = [
-        Cap::HistoryRead,
-        Cap::SessionWrite,
-        Cap::SessionStart,
-        Cap::SessionReopen,
-    ];
     if conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_interactions WHERE session_id=?1 AND drain_pending=1)",
         [session],
@@ -1350,7 +1383,7 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
         if current_grant(conn, &kid, Cap::SessionWrite, Some(session), false, None)?.is_err() {
             continue;
         }
-        for cap in OWNER {
+        for cap in super::vouch::VOUCHED_CAPS {
             if current_grant(conn, &kid, cap, None, false, None)?.is_err() {
                 return Ok(false);
             }
@@ -1365,7 +1398,7 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
         })? {
             let (id, browser, caps) = row?;
             if delegated_parent(conn, &browser, Cap::SessionWrite, session, &id, now)?.is_ok()
-                && !OWNER
+                && !super::vouch::VOUCHED_CAPS
                     .iter()
                     .all(|cap| caps.split(',').any(|grant| grant == cap.as_str()))
             {
@@ -1400,25 +1433,9 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
-            // Schema 24 was used before paired-start admissions were added on
-            // this unreleased branch. Preserve those databases without deriving
-            // authority for old rows that lack launch evidence.
-            if !conn
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name='paired_start_admissions'")?
-                .exists([])?
-            {
-                conn.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
-            }
             return Ok(());
         }
-        // v21 only existed on unreleased branches, in two different layouts
-        // (the pre-rebase paired-start branch, and the lineage branch before
-        // its approver columns moved to v22). Neither shape is in use; refuse
-        // with a clear message rather than carrying brittle special cases.
-        ensure!(
-            version != 21,
-            "authority database schema v21 is unsupported because it was only used on unreleased branches"
-        );
+
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
@@ -1426,10 +1443,30 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
-            tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
-            tx.commit()?;
             return Ok(());
         }
+        Self::migrate_through_v24(&tx, version)?;
+        tx.execute_batch(PAIRED_VOUCH_SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn migrate_through_v24(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
+        if version == PAIRED_START_SCHEMA_VERSION {
+            // Repair the unreleased v24 layout, which lacked admissions.
+            if !tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='paired_start_admissions'")?
+                .exists([])?
+            {
+                tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
+            }
+            return Ok(());
+        }
+        // v21 only existed on unreleased branches, in two different layouts
+        // (the pre-rebase paired-start branch, and the lineage branch before
+        // its approver columns moved to v22). Neither shape is in use; refuse
+        // with a clear message rather than carrying brittle special cases.
         ensure!(
             version != 21,
             "authority database schema v21 is unsupported because it was only used on unreleased branches"
@@ -1468,8 +1505,7 @@ impl Store {
             // earlier paired-start tables which were dropped just above. The
             // remaining step to v24 is the new paired-start tables, which
             // PAIRED_START_SCHEMA has created in the v24 shape above.
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+            tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
             return Ok(());
         }
         if version >= 18 {
@@ -1487,8 +1523,7 @@ impl Store {
             )?;
             tx.execute_batch("INSERT OR IGNORE INTO legacy_grant_epochs
                 SELECT cred_id, session_id, cap, COALESCE(epoch,0) FROM grants WHERE revoked_at IS NULL")?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+            tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
             return Ok(());
         }
         tx.execute_batch(SCHEMA)?;
@@ -1635,7 +1670,7 @@ impl Store {
             };
             // Resolve both direct and delegated authority through normal admission.
             // Missing/revoked write access stays unbound and cannot poll later.
-            let epoch = super::cutover::current_epoch(&tx, &authority, now_secs())?;
+            let epoch = super::cutover::current_epoch(tx, &authority, now_secs())?;
             tx.execute(
                 "UPDATE session_pr_targets SET cap='session.write',epoch=?5
                  WHERE session_id=?1 AND owner=?2 AND repo=?3 AND number=?4",
@@ -1656,8 +1691,7 @@ impl Store {
                 params![pkcs8.as_ref(), pair.public_key().as_ref(), now_secs()],
             )?;
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
+        tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -1701,13 +1735,21 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cred_id = Self::insert_credential(&tx, kind, alg, public_key, label, grants)?;
+        let cred_id = if kind == Kind::Owner && alg == Alg::Es256 {
+            match super::vouch::approve_independently(&tx, public_key, label, grants, now_secs())? {
+                Some(kid) => kid,
+                None => Self::insert_credential(&tx, kind, alg, public_key, label, grants)?,
+            }
+        } else {
+            Self::insert_credential(&tx, kind, alg, public_key, label, grants)?
+        };
         if kind == Kind::Owner && alg == Alg::Es256 {
             tx.execute(
                 "DELETE FROM refused_browser_keys WHERE kid = ?1",
                 params![cred_id],
             )?;
         }
+        super::vouch::queue_grants(&tx, Some(&cred_id), None, now_secs())?;
         tx.commit()?;
         Ok(cred_id)
     }
@@ -2820,6 +2862,14 @@ impl Store {
                 "affected approvals changed; review the revocation again"
             );
         }
+        tx.execute(
+            "INSERT INTO refused_browser_keys(kid,label,refused_at)
+             SELECT cred_id,label,?2 FROM credentials WHERE cred_id=?1 AND EXISTS(
+                SELECT 1 FROM vouched_browser_keys WHERE cred_id=?1)
+             ON CONFLICT(kid) DO NOTHING",
+            params![cred_id, now],
+        )?;
+        tx.execute("DELETE FROM vouch_reapproval WHERE cred_id=?1", [cred_id])?;
         let result = Self::revoke_tree(&tx, cred_id, now)?;
         tx.commit()?;
         Ok(result)
@@ -2836,6 +2886,8 @@ impl Store {
             VALUES(?1)
             UNION SELECT CASE WHEN EXISTS(SELECT 1 FROM independent_pairings p WHERE p.agent_kid=c.cred_id)
                 THEN 'base:' || c.cred_id ELSE c.cred_id END FROM credentials c JOIN tree t ON c.approver=t.id OR 'base:' || c.approver=t.id
+                WHERE NOT EXISTS(SELECT 1 FROM vouched_browser_keys v
+                    WHERE v.cred_id=c.cred_id AND c.approver='pairing:' || v.source_host_id)
             UNION SELECT 'pairing:' || p.host_id FROM independent_pairings p JOIN tree t ON p.approver=t.id OR p.agent_kid=t.id OR 'base:' || p.approver=t.id
             UNION SELECT 'delegation:' || d.dlg_id FROM delegations d JOIN tree t ON d.parent_cred=t.id
         ) INSERT INTO revoked_tree SELECT id FROM tree", [cred_id])?;
@@ -2857,6 +2909,10 @@ impl Store {
                 UNION ALL SELECT 'approval ' || a.approval_id || ' from ' || COALESCE(a.approver,'local owner') || ' for ' || a.cred_id || ' ' || a.session_id || ' ' || a.cap
                     FROM grant_approvals a JOIN grants g USING(cred_id,session_id,cap)
                     WHERE a.epoch=COALESCE(g.epoch,0) AND g.revoked_at IS NULL
+                UNION ALL SELECT 'browser ' || c.label || ' (' || c.cred_id || ') vouched by ' || p.label
+                    FROM vouched_browser_keys v JOIN credentials c USING(cred_id)
+                    JOIN paired_machines p ON p.host_id=v.source_host_id
+                    WHERE v.withdrawn_at IS NULL AND p.unpaired_at IS NULL AND c.revoked_at IS NULL
                 UNION ALL SELECT 'machine ' || host_id || ' ' || label || ' (agent ' || agent_kid || ')' FROM paired_machines WHERE unpaired_at IS NULL")?;
             let rows = stmt
                 .query_map([], |row| row.get(0))?
@@ -2880,6 +2936,17 @@ impl Store {
     }
 
     fn revoke_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str, now: i64) -> Result<Revocation> {
+        let result = Self::revoke_lineage(tx, cred_id, now)?;
+        super::vouch::withdraw_unpaired(tx, now)?;
+        super::vouch::queue_withdrawals(tx, now)?;
+        Ok(result)
+    }
+
+    pub(super) fn revoke_lineage(
+        tx: &rusqlite::Transaction<'_>,
+        cred_id: &str,
+        now: i64,
+    ) -> Result<Revocation> {
         let earlier: Option<i64> = tx
             .query_row(
                 "SELECT revoked_at FROM credentials WHERE cred_id=?1
@@ -2953,6 +3020,11 @@ impl Store {
         let browser_keys = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        tx.execute(
+            "UPDATE vouched_browser_keys SET withdrawn_at=?1
+             WHERE withdrawn_at IS NULL AND cred_id IN revoked_tree",
+            [now],
+        )?;
         Ok(Revocation {
             already: earlier.is_some(),
             grants,
@@ -4471,6 +4543,16 @@ impl Store {
         Ok(())
     }
 
+    /// Recheck a startup candidate just before showing its fingerprint.
+    pub fn browser_key_waiting(&self, kid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM credentials WHERE cred_id=?1
+              UNION ALL SELECT 1 FROM refused_browser_keys WHERE kid=?1)",
+            [kid],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The browser keys permanently refused here, ordered by label.
     pub fn refused_browser_keys(&self) -> Result<Vec<RefusedBrowserKey>> {
         let mut stmt = self.conn.prepare(
@@ -5775,4 +5857,165 @@ fn paired_start_fail_reports_failure_to_retries() {
     }
     // A failed reservation does not authorize end nor expose paired origin.
     assert!(store.paired_start_by_child(child).unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn released_pre_paired_start_schemas_upgrade_to_v25() {
+    for version in [18, 19, 20, 22] {
+        assert_browser_vouch_upgrade(version);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_adds_only_vouch_tables_and_v25_reopen_is_read_only() {
+    assert_browser_vouch_upgrade(24);
+}
+
+#[cfg(test)]
+fn assert_browser_vouch_upgrade(version: i64) {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+    const VOUCH_TABLES: [&str; 5] = [
+        "vouch_outbox",
+        "vouch_reapproval",
+        "vouch_rx_seq",
+        "vouch_tx_seq",
+        "vouched_browser_keys",
+    ];
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut conn = open_private(dir.path(), "authz.db").unwrap();
+    let tx = conn.transaction().unwrap();
+    Store::migrate_through_v24(&tx, 0).unwrap();
+    let rng = ring::rand::SystemRandom::new();
+    let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let key = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+    let browser = EcdsaKeyPair::from_pkcs8(algorithm, key.as_ref(), &rng).unwrap();
+    Store::insert_credential(
+        &tx,
+        Kind::Owner,
+        Alg::Es256,
+        browser.public_key().as_ref(),
+        "Existing browser",
+        &[Grant {
+            cap: Cap::SessionWrite,
+            session: Some("3f1d2c9e-6f2a-4a53-9a0c-0c6d6f1d9b11".into()),
+            ceiling_only: false,
+        }],
+    )
+    .unwrap();
+
+    tx.commit().unwrap();
+    let mut store = Store {
+        conn,
+        dir: dir.path().to_owned(),
+    };
+    let host = store.host_id().unwrap();
+
+    if version < 22 {
+        store.install_legacy_test_schema(version);
+    }
+    let conn = store.connection();
+    if version < 24 {
+        conn.execute_batch(
+            "DROP TABLE paired_session_starts;
+             DROP TABLE paired_start_sends;
+             DROP TABLE paired_start_admissions;",
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", version).unwrap();
+
+    let browser_state = |conn: &rusqlite::Connection| {
+        let credential = conn
+            .query_row(
+                "SELECT cred_id, kind, alg, public_key, label, ceiling, approved_at, revoked_at
+                 FROM credentials WHERE alg = 'es256'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let grant = conn
+            .query_row(
+                "SELECT session_id, cap, granted_at, revoked_at, epoch
+                 FROM grants WHERE cred_id = ?1",
+                [&credential.0],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        (credential, grant)
+    };
+    let schema = |conn: &rusqlite::Connection| {
+        conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = browser_state(conn);
+    let schema_before = schema(conn);
+    drop(store);
+
+    let mut upgraded = Store::open(dir.path()).unwrap();
+    assert_eq!(upgraded.host_id().unwrap(), host, "from schema {version}");
+    let conn = upgraded.connection();
+    let pragma = |conn: &rusqlite::Connection, name| {
+        conn.pragma_query_value::<i64, _>(None, name, |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(pragma(conn, "user_version"), 25, "from schema {version}");
+    assert_eq!(browser_state(conn), before, "from schema {version}");
+    let (vouch_objects, existing_objects): (Vec<_>, Vec<_>) = schema(conn)
+        .into_iter()
+        .partition(|(name, _)| VOUCH_TABLES.contains(&name.as_str()));
+    assert_eq!(
+        vouch_objects
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        VOUCH_TABLES,
+        "from schema {version}",
+    );
+    if version == 24 {
+        assert_eq!(existing_objects, schema_before);
+    }
+    for table in [
+        "paired_session_starts",
+        "paired_start_sends",
+        "paired_start_admissions",
+    ] {
+        assert!(existing_objects.iter().any(|(name, _)| name == table));
+    }
+
+    let data_version = pragma(conn, "data_version");
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(pragma(conn, "data_version"), data_version);
+    assert_eq!(pragma(reopened.connection(), "user_version"), 25);
+    assert_eq!(browser_state(reopened.connection()), before);
+    assert_eq!(schema(reopened.connection()), schema(conn));
 }

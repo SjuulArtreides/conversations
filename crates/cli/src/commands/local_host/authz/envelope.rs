@@ -460,6 +460,25 @@ pub enum Operation {
     /// Host-scoped: the signing machine unpaired this machine; drop it here
     /// too. Affects only the signer's own pairing.
     MachineUnpair,
+    /// Host-scoped: the signing machine is vouching for ONE of its locally
+    /// approved browser keys, so this machine enrols it with host-level
+    /// trust under the pairing's lineage. The transport envelope is signed
+    /// by the sender's agent key (like every operation); the inner `payload`
+    /// carries a `VouchStatement` signed under the sender's host identity
+    /// key (`conversations-vouch/v1\n` domain) — the key the receiver
+    /// pinned at pairing. Both signatures travel in this one operation: the
+    /// receive-side dispatcher calls [`super::store::Store::apply_admitted_vouch`]
+    /// to re-check pairing-current under the write lock before any effect.
+    /// Idempotent: the inner per-sender monotone `seq` makes a replay or a
+    /// repeated resync into a no-op.
+    MachineVouch {
+        /// Bytes exactly as signed by the sender's host identity key —
+        /// `payload` for [`super::vouch::VouchStatement`]. The receiver
+        /// must not accept a canonicalized or re-serialized form.
+        payload: Vec<u8>,
+        /// Ed25519 signature over `VOUCH_DOMAIN || payload`, 64 bytes.
+        signature: Vec<u8>,
+    },
 }
 
 /// The complete, typed launch configuration a signed settings update carries.
@@ -545,7 +564,8 @@ impl Operation {
             | Self::BrowserTrustFinish { .. }
             | Self::PasskeyVouch { .. }
             | Self::MachinePair { .. }
-            | Self::MachineUnpair => HOST_SCOPE,
+            | Self::MachineUnpair
+            | Self::MachineVouch { .. } => HOST_SCOPE,
         }
     }
 
@@ -627,6 +647,13 @@ impl Operation {
             Self::PasskeyVouch { .. } => Cap::SettingsRead,
             Self::MachinePair { .. } => Cap::BrowserTrust,
             Self::MachineUnpair => Cap::SettingsRead,
+            // A vouch is a browser-trust decision carried under the
+            // existing full-control authority of a paired machine. The
+            // sender is checked here (pairing current + agent key signed
+            // the envelope + has `browser_trust.manage` host-wide); the
+            // inner signature and the pairing-current recheck happen
+            // inside [`super::store::Store::apply_admitted_vouch`].
+            Self::MachineVouch { .. } => Cap::BrowserTrust,
         }
     }
 
@@ -1163,6 +1190,7 @@ pub fn channel_only(op: &str) -> bool {
             | "passkey.vouch"
             | "machine.pair"
             | "machine.unpair"
+            | "machine.vouch"
     )
 }
 
@@ -1229,6 +1257,20 @@ struct PasskeyVouchArgs {
     for_host: String,
     challenge: String,
     cred_id: String,
+}
+
+/// `machine.vouch` operation arguments. `payload` is the exact bytes the
+/// sender signed with its host identity key over `VOUCH_DOMAIN`; it is a
+/// serialized [`super::vouch::VouchStatement`]. The transport envelope's
+/// own signature does not relax this inner check: the receiver verifies
+/// both before any local effect runs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineVouchArgs {
+    /// base64url (unpadded) of the signed `VouchStatement` payload bytes.
+    payload: String,
+    /// base64url (unpadded) of the 64-byte Ed25519 signature.
+    signature: String,
 }
 
 /// GitHub account or organization login: 1-39 of `[A-Za-z0-9-]`, no leading or
@@ -2276,6 +2318,34 @@ pub fn verify_as(
             let envelope: Envelope<NoArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
             Ok(verified(envelope, frame, |_| Operation::MachineUnpair))
+        }
+        "machine.vouch" => {
+            use super::vouch::MAX_PAYLOAD_BYTES as VOUCH_PAYLOAD_MAX;
+            let envelope: Envelope<MachineVouchArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            let args = &envelope.args;
+            // Bound decode sizes before touching the decoder: a malicious
+            // sender does not get to control the receiver's allocation.
+            let payload_max_b64 = VOUCH_PAYLOAD_MAX.div_ceil(3) * 4;
+            if args.payload.len() > payload_max_b64 || args.signature.len() > 128 {
+                return Err(Reject::Malformed("vouch payload or signature".into()));
+            }
+            let payload = B64
+                .decode(args.payload.as_bytes())
+                .map_err(|_| Reject::Malformed("vouch payload not base64url".into()))?;
+            let signature = B64
+                .decode(args.signature.as_bytes())
+                .map_err(|_| Reject::Malformed("vouch signature not base64url".into()))?;
+            if payload.len() > VOUCH_PAYLOAD_MAX {
+                return Err(Reject::Malformed("vouch payload too large".into()));
+            }
+            if signature.len() != 64 {
+                return Err(Reject::Malformed("vouch signature must be 64 bytes".into()));
+            }
+            Ok(verified(envelope, frame, |_| Operation::MachineVouch {
+                payload,
+                signature,
+            }))
         }
         "settings.update" => {
             let envelope: Envelope<SettingsUpdateArgs> = expect.envelope()?;

@@ -1185,6 +1185,7 @@ pub(in crate::commands::local_host) fn browser_trust(
                 &grants,
             )?;
             Store::set_enrollment_parent(&tx, &kid, &approver)?;
+            super::vouch::queue_grants(&tx, Some(&kid), None, now)?;
             tx.commit()?;
             Ok(serde_json::json!({ "kid": kid }))
         }

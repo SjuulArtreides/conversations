@@ -18,6 +18,13 @@ pub mod human;
 pub mod passkey;
 pub mod sessions;
 pub mod store;
+// Paired-machine browser vouch feature. Stage 1: receive-side primitive
+// (parse, verify, admit under pairing-current + per-sender monotone seq).
+// Stage 2: sender path, `machine.vouch` operation, outbox for grants,
+// start-time and at-pairing resync. Stage 3: withdrawal emission on
+// revoke and on unpair with retry across restarts, sticky local
+// refusal. Stage 4: UI and docs.
+pub mod vouch;
 
 pub use envelope::SignedFrame;
 

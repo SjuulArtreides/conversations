@@ -571,6 +571,16 @@ pub async fn run(
     // Polling reads only pull requests this host was told about by signed
     // operations (its own table), never a list the server supplies.
     jobs.spawn(pr_poll_loop(host.clone()));
+    // Drain the paired-machine vouch outbox: at start, resync the
+    // current vouchable set to every paired machine (per-key grants,
+    // never "omit equals withdraw"), then keep draining queued rows as
+    // long as the host runs. Offline peers retry on the next pass.
+    jobs.spawn(super::vouch_send::run_loop(
+        host.dir.clone(),
+        host.server.clone(),
+        host.client.clone(),
+        host.cookie.clone(),
+    ));
     // Publication of explicitly shared sessions only, to THIS host's server.
     jobs.spawn(super::publication::run_loop(
         host.dir.clone(),
@@ -3512,6 +3522,12 @@ async fn execute_signed_operation(
         authz::envelope::Operation::MachineUnpair => machine_unpair_signed(host, &op)
             .await
             .map(|label| status_detail = Some(label)),
+        authz::envelope::Operation::MachineVouch {
+            payload: vouch_payload,
+            signature: vouch_signature,
+        } => machine_vouch_signed(host, &op, vouch_payload, vouch_signature)
+            .await
+            .map(|detail| status_detail = Some(detail)),
         // Applied inside admission, handled as input-class frames above, or
         // refused before admission (private reads).
         authz::envelope::Operation::GrantAdd { .. }
@@ -4344,9 +4360,69 @@ async fn machine_pair_signed(
             for result in results {
                 eprintln!("Machine pairing: {}: {}", result.machine, result.outcome);
             }
+            // Resync vouchable browser keys to the newly paired
+            // machine: keys approved here before this pairing reach it
+            // immediately rather than at the next host start.
+            if let Err(error) = super::vouch_send::resync(&dir, Some(&card.host_id)) {
+                eprintln!("Vouch resync to new pairing: {error:#}");
+            }
         });
     }
     Ok(card.label)
+}
+
+/// One `machine.vouch` from a currently paired machine: verify the
+/// inner statement under the pairing's host identity key, re-check the
+/// pairing is current inside the write transaction, and apply the grant
+/// or withdraw under the lineage edge (`pairing:{sender_host_id}`).
+///
+/// The receive-side firewall point is [`authz::store::Store::apply_admitted_vouch`]:
+/// every refusal (`Reject::*`) is returned without touching local state.
+async fn machine_vouch_signed(
+    host: &Host,
+    op: &authz::envelope::Verified,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<String> {
+    use authz::vouch::{Applied, Reject};
+    let (dir, verified, payload, signature) = (
+        host.dir.clone(),
+        op.clone(),
+        payload.to_vec(),
+        signature.to_vec(),
+    );
+    let withdrawn = tokio::task::spawn_blocking(move || -> Result<bool> {
+        authz::dispatch::begin(&dir, &verified)?;
+        let mut store = authz::store::Store::open(&dir)?;
+        // The outer signed envelope was already verified against the
+        // sender's agent key. The pairing is looked up by that agent
+        // key, so the inner signature verifies against the host
+        // identity key of the same paired machine (both pinned at
+        // pairing); `apply_admitted_vouch` then rechecks the pairing under
+        // its own write lock before any local effect.
+        let pairing = store
+            .paired_machines()?
+            .into_iter()
+            .find(|m| m.agent_kid == verified.kid)
+            .context("the signer is not a paired machine")?;
+        let outcome = store.apply_admitted_vouch(
+            &payload,
+            &signature,
+            &pairing,
+            authz::store::now_secs(),
+            Some(&verified),
+        )?;
+        match outcome {
+            Ok(Applied::Withdrawn { .. }) => Ok(true),
+            Ok(_) | Err(Reject::StaleSequence | Reject::Refused) => Ok(false),
+            Err(error) => anyhow::bail!("browser vouch refused: {error}"),
+        }
+    })
+    .await??;
+    if withdrawn {
+        host.interrupt_revoked().await?;
+    }
+    Ok("vouch acknowledged".to_owned())
 }
 
 /// The signing machine unpaired this one: drop its pairing here too, then

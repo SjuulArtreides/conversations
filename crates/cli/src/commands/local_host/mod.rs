@@ -34,6 +34,7 @@ mod subject;
 mod test_support;
 pub(crate) mod transfers;
 mod untrusted;
+pub(crate) mod vouch_send;
 mod web;
 mod wrapper;
 pub(crate) use wrapper::peer_input;

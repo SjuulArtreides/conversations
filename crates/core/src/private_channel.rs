@@ -65,6 +65,10 @@ pub struct SessionProjectSetArgs {
 pub struct AccessCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vouched_by: Vec<BrowserVouchSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vouch_refused: bool,
     pub kid: String,
     pub label: String,
     pub alg: String,
@@ -72,6 +76,12 @@ pub struct AccessCredential {
     pub revoked: bool,
     pub grants: Vec<AccessGrant>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserVouchSource {
+    pub host_id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessGrant {
     pub cap: String,

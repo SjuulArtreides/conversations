@@ -13,8 +13,9 @@ There are three separate steps, and only the last one grants anything:
   talk to.
 - **Trusting a browser key** on the host is the only step that grants access.
   It happens on the machine itself, in the local host page or with
-  `conversations credential add`. Nothing on the server or in an
-  account can grant it.
+  `conversations credential add`. A paired machine can also vouch for a
+  browser key it fully approved. The host verifies that vouch using the
+  identity it pinned at pairing. [Browser access on paired machines](pair-your-machines.md#browser-access-on-paired-machines)
 
 A browser key belongs to one browser profile. A different browser, a new
 profile or a private window has a different key, so it needs its own approval.

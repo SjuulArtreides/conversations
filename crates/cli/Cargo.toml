@@ -20,6 +20,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 tokio-tungstenite = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Signature verification for locally enrolled keys (already in the tree via rustls).
+p256 = "0.13"
 ring = "0.17"
 # Maintained WebAuthn relying-party verifier (MPL-2.0); state serialisation is needed to persist pending ceremonies locally.
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation"] }
