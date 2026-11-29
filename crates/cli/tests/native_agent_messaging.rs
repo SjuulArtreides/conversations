@@ -523,6 +523,135 @@ async fn mixed_paired_start_and_end_with_released_080() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PRIVATE_TRANSPORT_CHROME and PRIVATE_TRANSPORT_NODE"]
+async fn paired_start_and_end_refuse_direct_and_delegated_browser_authority() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let static_dir = rtc::build_static(&rtc::required_env("PRIVATE_TRANSPORT_NODE"), &root);
+    let central = rtc::start_central(&root, &static_dir).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    a.start().await;
+    b.start().await;
+    a.start_session(S).await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let started = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "start a child for the browser authority checks",
+                "idempotency_key": "browser-authority",
+                "agent": "claude",
+                "machine": b_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let child = started["session_id"].as_str().unwrap();
+
+    let mut browser = rtc::Browser::launch(
+        &rtc::required_env("PRIVATE_TRANSPORT_CHROME"),
+        &root.join("chrome"),
+        &central.url,
+    )
+    .await;
+    let key: Vec<u8> = rusqlite::Connection::open(b.runtime.join("authz.db"))
+        .unwrap()
+        .query_row("SELECT public_key FROM host_identity WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    rtc::pin_host(&mut browser, &b_id, &URL_SAFE_NO_PAD.encode(key)).await;
+    let mut kids = Vec::new();
+    for name in ["parent", "browser"] {
+        let key = browser
+            .run(&format!("return await pt.extraKey({name:?})"))
+            .await;
+        b.cli(&[
+            "credential",
+            "add",
+            "--kind",
+            "owner",
+            "--alg",
+            "es256",
+            "--public-key",
+            key["public"].as_str().unwrap(),
+            "--label",
+            name,
+            "--grant",
+            "session.start",
+            "--grant",
+            "session.write",
+        ]);
+        kids.push(key["kid"].as_str().unwrap().to_owned());
+    }
+    let dlg = "00112233445566778899aabbccddeeff";
+    b.authz_sql(&format!(
+        "UPDATE credentials SET auth='passkey' WHERE cred_id='{parent}';
+         INSERT INTO delegations(dlg_id,parent_cred,browser_kid,browser_pub,alg,caps,issued_at,not_after)
+         SELECT '{dlg}','{parent}',cred_id,public_key,alg,'session.start,session.write',unixepoch(),unixepoch()+600
+         FROM credentials WHERE cred_id='{browser}';",
+        parent=kids[0], browser=kids[1],
+    ));
+    let new_child = uuid::Uuid::new_v4().to_string();
+    for delegation in ["null".to_owned(), format!("{dlg:?}")] {
+        assert_eq!(
+            browser
+                .run(&format!(
+                    "pt.channels.paired = await pt.channel.openPrivateChannel({{
+                    host:pt.host,key:pt.keys.browser,dlg:{delegation}
+                }}); return true"
+                ))
+                .await,
+            true
+        );
+        let start = rtc::operate(
+            &mut browser,
+            "paired",
+            "agent.paired.start",
+            &new_child,
+            &json!({"session": new_child, "source": S, "source_host": a_id,
+                    "agent": "claude", "brief": "refuse the browser", "idem": "browser-attempt"}),
+        )
+        .await;
+        let end = rtc::operate(
+            &mut browser,
+            "paired",
+            "agent.paired.end",
+            child,
+            &json!({"session": child, "source": S, "source_host": a_id}),
+        )
+        .await;
+        for outcome in [start, end] {
+            assert_eq!(rtc::status(&outcome), "refused", "{outcome}");
+            assert!(
+                outcome["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only a currently paired machine"),
+                "{outcome}"
+            );
+        }
+        rtc::close_channel(&mut browser, "paired").await;
+    }
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts"),
+        1
+    );
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM op_journal WHERE cap='session.write'"),
+        0
+    );
+    assert!(!b.stubs.join(format!("claude.done.{child}")).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_agent_messages_cross_only_the_private_channel_and_are_typed_once() {
     journey(Mode::Direct, None).await;
 }

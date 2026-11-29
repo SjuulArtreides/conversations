@@ -5341,6 +5341,50 @@ fn paired_start_reserve_is_idempotent_and_refuses_key_or_child_reuse() {
 
 #[cfg(test)]
 #[test]
+fn paired_start_send_keeps_the_first_target_child_and_envelope() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut first = Store::open(temp.path()).unwrap();
+    let mut second = Store::open(temp.path()).unwrap();
+    let row = |target: &str, child: &str, marker: u8| PairedStartSendRow {
+        source_session: "source".into(),
+        host_id: target.into(),
+        idem: "one logical request".into(),
+        request_sha256: vec![marker; 32],
+        child: child.into(),
+        payload: vec![marker],
+        sig: vec![marker; 64],
+        kid: "signer".into(),
+        exp: 120,
+        state: "prepared".into(),
+        detail: None,
+    };
+    let winner = row("first", "child-one", 1);
+    let competitor = row("second", "child-two", 2);
+    assert!(first
+        .paired_start_send_get("source", &winner.idem)
+        .unwrap()
+        .is_none());
+    assert!(second
+        .paired_start_send_get("source", &winner.idem)
+        .unwrap()
+        .is_none());
+    assert!(first.paired_start_send_put(&winner).unwrap());
+    assert!(!second.paired_start_send_put(&competitor).unwrap());
+    let stored = second
+        .paired_start_send_get("source", &winner.idem)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.host_id, winner.host_id);
+    assert_eq!(stored.child, winner.child);
+    assert_eq!(stored.payload, winner.payload);
+    assert_eq!(stored.sig, winner.sig);
+}
+
+#[cfg(test)]
+#[test]
 fn paired_start_reserve_refuses_when_child_collides_with_a_local_session() {
     use crate::commands::local_host::authz::sessions::LocalSession;
     use conversations_core::{AgentKind, AgentLauncher};
