@@ -433,6 +433,7 @@ pub enum Operation {
         source: String,
         source_host: String,
         idem: String,
+        start_sha256: [u8; 32],
     },
     /// End the session this paired machine's source session previously started
     /// here. Authority is the matching `paired_session_starts` row, re-checked
@@ -916,6 +917,7 @@ struct PairedStartOutcomeArgs {
     source: String,
     source_host: String,
     idem: String,
+    start_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -1833,12 +1835,18 @@ pub fn verify_as(
             {
                 return Err(Reject::Malformed("source or idempotency key".into()));
             }
+            let start_sha256 = B64
+                .decode(&a.start_sha256)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or_else(|| Reject::Malformed("start request digest".into()))?;
             Ok(verified(envelope, frame, |a| {
                 Operation::PairedStartOutcome {
                     session: a.session,
                     source: a.source,
                     source_host: a.source_host,
                     idem: a.idem,
+                    start_sha256,
                 }
             }))
         }

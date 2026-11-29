@@ -2151,6 +2151,7 @@ impl Store {
             source,
             source_host,
             idem,
+            ..
         }
         | Operation::PairedAgentStart {
             session,
@@ -2169,9 +2170,26 @@ impl Store {
                 )
                 .optional()?;
             if state.is_some() || matches!(op.op, Operation::PairedStartOutcome { .. }) {
-                let outcome = match state.as_deref() {
-                    Some("started") => "started",
-                    Some("failed") => "failed",
+                let outcome = match (state.as_deref(), &op.op) {
+                    (Some("started"), _) => "started",
+                    (Some("failed"), _) => "failed",
+                    (None, Operation::PairedStartOutcome { start_sha256, .. }) => {
+                        // Preflight can fail after admission but before a child
+                        // is claimed. Recover that exact refusal from the
+                        // signer's journal without creating any origin record.
+                        let failed: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM op_journal
+                             WHERE kid=?1 AND session_id=?2 AND payload_sha256=?3
+                               AND cap='session.start' AND state='failed' AND dlg IS NULL)",
+                            params![op.kid, session, start_sha256.as_slice()],
+                            |row| row.get(0),
+                        )?;
+                        if failed {
+                            "failed"
+                        } else {
+                            "uncertain"
+                        }
+                    }
                     _ => "uncertain",
                 };
                 op.admitted_under = Some(authority_rows(&tx, &parent, op)?);

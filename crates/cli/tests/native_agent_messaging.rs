@@ -1155,16 +1155,23 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     .unwrap();
     assert_eq!(starts_on_b, 1, "a replayed key must not reserve another");
 
-    for (key, expire_envelope) in [("lost-live", false), ("lost-expired", true)] {
+    for (key, expire_envelope, preflight_failure) in [
+        ("lost-live", false, false),
+        ("lost-expired", true, false),
+        ("lost-expired-before-claim", true, true),
+    ] {
         if expire_envelope {
             std::fs::write(&short_lifetime, b"short").unwrap();
         }
-        let request = json!({
+        let mut request = json!({
             "brief": "recover this child",
             "idempotency_key": key,
             "agent": "claude",
             "machine": machine_label,
         });
+        if preflight_failure {
+            request["cwd"] = json!(b.root.join("absent-project"));
+        }
         let marker = markers.join("drop");
         std::fs::write(&marker, b"once").unwrap();
         let error = mcp
@@ -1197,7 +1204,23 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
             })
             .await;
         }
-        let retry = mcp.tool("sessions_handoff", request).await.unwrap();
+        let retry = mcp.tool("sessions_handoff", request).await;
+        if preflight_failure {
+            let failure = retry.unwrap_err();
+            assert!(failure.contains("refused the start (failed:"), "{failure}");
+            assert_eq!(b.authz_count(&format!(
+                "SELECT COUNT(*) FROM op_journal WHERE session_id='{expected_child}' AND state='failed'"
+            )), 1);
+            assert_eq!(b.authz_count(&format!(
+                "SELECT COUNT(*) FROM paired_session_starts WHERE child_session_id='{expected_child}'"
+            )), 0);
+            assert!(!b
+                .stubs
+                .join(format!("claude.pid.{expected_child}"))
+                .exists());
+            continue;
+        }
+        let retry = retry.unwrap();
         assert_eq!(retry["session_id"], expected_child);
         assert_eq!(retry["status"], "started");
         wait_until(

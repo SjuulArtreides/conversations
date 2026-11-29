@@ -744,6 +744,7 @@ fn use_paired_start_send(
                 "source": row.source_session,
                 "source_host": store.host_id()?,
                 "idem": row.idem,
+                "start_sha256": B64.encode(digest::digest(&digest::SHA256, &row.payload)),
             });
             let (kid, payload, sig) = sign_op(
                 store,
