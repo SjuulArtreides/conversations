@@ -568,6 +568,33 @@ async fn unaffected_still_work(rig: &mut Rig, owner: &Signer, pid: i32, marker: 
 }
 
 #[test]
+fn headless_program_receives_sigwinch_and_the_new_pty_grid() {
+    if !isolated("write::revocation::headless_program_receives_sigwinch_and_the_new_pty_grid") {
+        return;
+    }
+    runtime().block_on(async {
+        let rig = Rig::start_with(conversations_core::AgentKind::Zsh, false, true, |dir| {
+            format!(
+                r#"trap '/bin/stty size > "$d/agent.rec"' WINCH; d='{d}'; /bin/stty size > "$d/initial"; echo $$ > "$d/agent.pid"; while [ ! -e "$d/stop" ]; do /bin/sleep 0.05; done; : > "$d/agent.stopped""#,
+                d = dir.display(),
+            )
+        })
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(rig.agent.join("initial")).unwrap().trim(),
+            "24 80"
+        );
+        assert!(!rig.host.sessions.lock().unwrap()[A].registration.local_terminal);
+        let (owner, _) = guest_and_owner(&rig);
+        let args = serde_json::json!({
+            "session": A, "ch": CH, "seq": rig.w.next_seq(), "cols": 155, "rows": 22
+        });
+        assert!(ok(&rig.send(rig.w.frame(&owner, "session.resize", A, &args.to_string(), 20)).await));
+        assert!(rig.received("22 155").await, "SIGWINCH did not report the requested PTY grid");
+    });
+}
+
+#[test]
 fn input_queued_before_a_credential_revocation_never_reaches_the_agent() {
     if !isolated(
         "write::revocation::input_queued_before_a_credential_revocation_never_reaches_the_agent",

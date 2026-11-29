@@ -1602,13 +1602,17 @@ async fn read(
 ) -> ReadOutcome {
     let cwd = host.cwd.clone();
     let dir = host.dir.clone();
-    let (running, readiness, screens) = {
+    let (running, readiness, headless, screens) = {
         let sessions = host.sessions.lock().unwrap();
         (
             sessions.keys().cloned().collect::<Vec<_>>(),
             sessions
                 .iter()
                 .map(|(id, session)| (id.clone(), *session.readiness.lock().unwrap()))
+                .collect::<std::collections::HashMap<_, _>>(),
+            sessions
+                .iter()
+                .map(|(id, session)| (id.clone(), !session.registration.local_terminal))
                 .collect::<std::collections::HashMap<_, _>>(),
             sessions
                 .iter()
@@ -1630,8 +1634,18 @@ async fn read(
         )?;
         if let Some((ReplyBody::Sessions { sessions, .. }, op)) = &mut result.2 {
             attach_readiness(sessions, op, &readiness);
+            let history = History::open(&dir)?;
+            let include_fit = matches!(
+                op.op,
+                Operation::SessionsList {
+                    terminal_fit: true,
+                    ..
+                }
+            );
             for session in sessions {
-                let history = History::open(&dir)?;
+                if include_fit {
+                    session.headless = headless.get(&session.id).copied();
+                }
                 if session.agent != "zsh"
                     || session.prs.len() >= conversations_core::terminal_prs::MAX_TERMINAL_PR_URLS
                 {
@@ -1850,6 +1864,7 @@ fn answer_read(
                 let summary = history.summary(&row.session_id)?;
                 sessions.push(SessionEntry {
                     readiness: None,
+                    headless: None,
                     can_write: if *terminal_fit {
                         Some(store.session_can_write(op, &row.session_id, now)?)
                     } else {

@@ -115,6 +115,7 @@ export interface SessionEntry {
   last_activity: string | null;
   running: boolean;
   can_write?: boolean;
+  headless?: boolean;
   readiness?: AgentReadiness;
   prs?: string[];
   /** False when native continuation data is unavailable; absent on older hosts. */
@@ -1357,6 +1358,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           resume_mode: s.resume_mode,
           readiness: s.readiness,
           can_write: s.can_write,
+          headless: s.headless,
         },
         [
           "id",
@@ -1371,6 +1373,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           "resume_mode",
           "readiness",
           "can_write",
+          "headless",
         ],
       );
       if (
@@ -1382,6 +1385,7 @@ export function checkBody(body: unknown): ReplyBody | null {
         (s.last_activity !== null && typeof s.last_activity !== "string") ||
         typeof s.running !== "boolean" ||
         (s.can_write !== undefined && typeof s.can_write !== "boolean") ||
+        (s.headless !== undefined && typeof s.headless !== "boolean") ||
         (s.readiness !== undefined &&
           ![
             "unknown",

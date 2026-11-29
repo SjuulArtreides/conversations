@@ -4118,6 +4118,11 @@ describe("LiveTerminal", () => {
   });
 });
 
+function fitSession(id: string, headless: boolean | null = true) {
+  return { id, headless: headless ?? undefined, running: true, agent: "claude", cwd: "/work",
+    title: null, messages: 1, last_activity: null };
+}
+
 describe("LiveTerminal first-open auto-fit", () => {
   // Proves the behaviour the screenshot in the bug report lacked: a session
   // the browser just opened must grow to the screen it is viewed on. Each
@@ -4143,6 +4148,7 @@ describe("LiveTerminal first-open auto-fit", () => {
               messages: 1,
               last_activity: null,
               running: true,
+              headless: true,
             },
           ]}
           id="sess-handoff"
@@ -4192,6 +4198,7 @@ describe("LiveTerminal first-open auto-fit", () => {
               messages: 1,
               last_activity: null,
               running: true,
+              headless: true,
             },
           ]}
           id="sess-readonly"
@@ -4229,6 +4236,7 @@ describe("LiveTerminal first-open auto-fit", () => {
               messages: 1,
               last_activity: null,
               running: true,
+              headless: true,
             },
           ]}
           id="sess-detached"
@@ -4253,7 +4261,7 @@ describe("LiveTerminal first-open auto-fit", () => {
   it("does not send when the private stream detaches before the scheduled fit", async () => {
     const clock = installAnimationFrameClock();
     try {
-      render(<LiveTerminal id="detached" privateHostId="host" viewerCanWrite />);
+      render(<LiveTerminal id="detached" privateHostId="host" viewerCanWrite privateSessions={[fitSession("detached")]} />);
       measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
       act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
       await waitFor(() =>
@@ -4262,6 +4270,31 @@ describe("LiveTerminal first-open auto-fit", () => {
       act(() => capturedHandlers?.onAttachment?.(false));
       for (let i = 0; i < 12; i++) act(() => clock.advance());
       expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it.each([
+    ["local pane", false, true, 0],
+    ["older host opened directly", null, false, 0],
+    ["older host browser New session", null, true, 1],
+  ] as const)("fits only when eligible: %s", async (_label, headless, newSession, requests) => {
+    const clock = installAnimationFrameClock();
+    try {
+      const id = "fit-policy";
+      render(<LiveTerminal id={id} privateHostId="host" viewerCanWrite
+        autoFitCanWrite={headless === null ? null : true}
+        privateSessions={[fitSession(id, headless)]} />, {
+        route: { pathname: "/private/fit-policy", state: newSession ? { fitNewSession: id } : null },
+      });
+      measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 12; i++) act(() => clock.advance());
+      expect(mockResizeLive).toHaveBeenCalledTimes(requests);
     } finally {
       clock.restore();
     }
@@ -4286,6 +4319,7 @@ describe("LiveTerminal first-open auto-fit", () => {
               messages: 1,
               last_activity: null,
               running: true,
+              headless: true,
             },
           ]}
           id="sess-window-resize"
@@ -4338,6 +4372,7 @@ describe("LiveTerminal first-open auto-fit", () => {
               messages: 1,
               last_activity: null,
               running: true,
+              headless: true,
             },
           ]}
           id="sess-settled"
@@ -5106,7 +5141,6 @@ describe("LiveTerminal (touch device)", () => {
         ]}
         id="sess-phone-windowed"
         viewerIsAuthor
-        autoFitCanWrite={false}
       />,
     );
 
@@ -6280,7 +6314,7 @@ describe("LiveTerminal scaling controls", () => {
     async (order) => {
       const clock = installAnimationFrameClock();
       try {
-        render(<LiveTerminal id="priority" privateHostId="host" viewerCanWrite />);
+        render(<LiveTerminal id="priority" privateHostId="host" viewerCanWrite privateSessions={[fitSession("priority")]} />);
         measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
         act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
         await waitFor(() =>
@@ -6430,10 +6464,6 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
-    // First-open auto-fit fires once; let it settle before the test's own
-    // explicit resize.
-    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
-    mockResizeLive.mockClear();
     const answer = deferResize();
 
     await fitGridFromMenu();
@@ -6477,10 +6507,6 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
-    // First-open auto-fit fires once at this grid; let it settle before the
-    // test drives its own explicit resize so the two don't race.
-    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
-    mockResizeLive.mockClear();
     const answer = deferResize();
 
     await fitGridFromMenu();
@@ -6524,10 +6550,6 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
-    // First-open auto-fit fires once; let it settle before the test's own
-    // explicit resizes.
-    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
-    mockResizeLive.mockClear();
     let failFirst: (err: Error) => void = () => {};
     mockResizeLive.mockImplementationOnce(
       () => new Promise((_resolve, reject) => (failFirst = reject)),
@@ -6572,10 +6594,6 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
-    // First-open auto-fit fires once; let it settle before the test's own
-    // explicit resizes.
-    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
-    mockResizeLive.mockClear();
     const answerFirst = deferResize();
     await fitGridFromMenu();
     await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));

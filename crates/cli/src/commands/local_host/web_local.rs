@@ -24,11 +24,17 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
     let status = match super::super::request(&state.dir, ClientMessage::Status).await {
         Ok(ServerMessage::Status { sessions, .. }) => sessions
             .into_iter()
-            .map(|s| (s.registration.launch.id, s.readiness))
+            .map(|s| {
+                (
+                    s.registration.launch.id,
+                    s.readiness,
+                    !s.registration.local_terminal,
+                )
+            })
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
-    let running: Vec<_> = status.iter().map(|(id, _)| id.clone()).collect();
+    let running: Vec<_> = status.iter().map(|(id, _, _)| id.clone()).collect();
     blocking(move || {
         let store = Store::open(&state.dir)?;
         let (rows, next) = store.owner_sessions(
@@ -47,11 +53,20 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                         .then(|| {
                             status
                                 .iter()
-                                .find(|(id, _)| id == &row.session_id)
-                                .and_then(|(_, readiness)| *readiness)
+                                .find(|(id, _, _)| id == &row.session_id)
+                                .and_then(|(_, readiness, _)| *readiness)
                         })
                         .flatten(),
                     can_write: page.terminal_fit.then_some(true),
+                    headless: page
+                        .terminal_fit
+                        .then(|| {
+                            status
+                                .iter()
+                                .find(|(id, _, _)| id == &row.session_id)
+                                .map(|(_, _, headless)| *headless)
+                        })
+                        .flatten(),
                     running: running.contains(&row.session_id),
                     reopenable: Some(store.can_reopen_import(&row.session_id)?),
                     resume_mode: store.import_resume_mode(&row.session_id)?,

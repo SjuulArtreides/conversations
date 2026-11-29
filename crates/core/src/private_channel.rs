@@ -429,6 +429,9 @@ pub struct SessionEntry {
     /// Whether the requesting credential may resize or write to this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_write: Option<bool>,
+    /// True when the current wrapper has no local terminal or cmux pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<AgentReadiness>,
     /// Explicit false means this host cannot reopen the stored history.

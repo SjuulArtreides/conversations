@@ -93,8 +93,9 @@ it("negotiates readiness and terminal fit metadata with old hosts and retries on
 });
 
 it("accepts host-reported terminal sizing metadata and checks its types", () => {
-  expect(checkBody(body({ can_write: false }))).toEqual(
-    body({ can_write: false }),
+  expect(checkBody(body({ can_write: false, headless: true }))).toEqual(
+    body({ can_write: false, headless: true }),
   );
   expect(() => checkBody(body({ can_write: "true" }))).toThrow();
+  expect(() => checkBody(body({ headless: null }))).toThrow();
 });

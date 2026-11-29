@@ -791,17 +791,19 @@ export function LiveTerminal({
     sendManual();
   }, [fullscreen, postFittedGrid, setFullscreen]);
 
+  const headless = privateSessions.find((session) => session.id === id)?.headless;
   const autoFitIdRef = React.useRef<string | null>(null);
   // A viewer who can type is also allowed to ask the host for a grid size — the
   // same gate `session.resize` is checked against on the host (see the capability
   // list in `authz/envelope.rs`). Read-only viewers never auto-fit.
   const canAutoFit =
     active && !loading && cliAttached &&
+    (headless ?? fitNewSession) &&
     (autoFitCanWrite === true || (autoFitCanWrite === null && fitNewSession));
   React.useEffect(() => {
     if (!canAutoFit || autoFitIdRef.current === id) return;
     // Wait for replay and layout, and use fullscreen before measuring on touch.
-    if (fitNewSession && isTouchDevice() && !fullscreenRef.current)
+    if (isTouchDevice() && !fullscreenRef.current)
       setFullscreen(true);
     let frame: number;
     let attempts = 0;
