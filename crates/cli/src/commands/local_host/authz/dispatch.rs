@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use conversations_core::AgentLauncher;
 
 use super::envelope::{verify_as, Operation, SignedFrame, Verified};
@@ -179,7 +179,8 @@ pub fn finish(dir: &Path, op: &Verified, outcome: &Result<()>) -> Result<()> {
                 Operation::PublicationShare { .. } => "sharing",
                 Operation::PublicationUnshare { .. } => "unsharing",
                 Operation::PublicationStatus { .. } => "status",
-                Operation::SettingsGet
+                Operation::StartupFolder
+                | Operation::SettingsGet
                 | Operation::HistoryGet { .. }
                 | Operation::PrCacheList { .. }
                 | Operation::HistoryFragment { .. }
@@ -231,7 +232,11 @@ pub fn start_command(settings: &Settings, op: &Operation) -> Result<(String, Con
         ControlCommand::StartNew {
             cwd: None,
             agent: *agent,
-            agent_args: launch.agent_args(*agent)?,
+            agent_args: launch
+                .agent_args(*agent)
+                .context(super::super::daemon::PrivateFailure(
+                    "the host launch settings for this agent are invalid; review the host settings",
+                ))?,
             launcher,
             adk_statusline: statusline,
         },
@@ -252,7 +257,9 @@ pub fn reopen_command(
             session.agent,
             conversations_core::AgentKind::Codex | conversations_core::AgentKind::OpenCode
         ) || session.resume_id.is_some(),
-        "agent has not reported its native session identity; nothing to resume"
+        super::super::daemon::PrivateFailure(
+            "agent has not reported its native session identity; nothing to resume"
+        )
     );
     Ok(ControlCommand::Reopen {
         session_id: session.session_id.clone(),

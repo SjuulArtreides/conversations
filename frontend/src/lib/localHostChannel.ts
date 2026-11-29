@@ -253,6 +253,8 @@ export const localHostChannel: PrivateChannel = {
   },
   async operation(op, session, args = {}) {
     switch (op) {
+      case "startup_folder.get":
+        return read("/api/local/startup-folder");
       case "migration.export":
         return read(
           `${path(session)}/migration?${query({ transfer: args.transfer as string, offset: args.offset as number })}`,

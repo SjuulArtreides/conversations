@@ -14,9 +14,10 @@ export class MigrationResumeError extends Error {
 }
 
 export class MigrationCopyUncertainError extends Error {
-  constructor(readonly destination: string) {
+  constructor(readonly destination: string, reason?: string) {
     super(
-      "The destination did not confirm the final copy. A copy may exist there. Check the destination before migrating again.",
+      (reason ? reason + " " : "") +
+        "The destination did not confirm the final copy. A copy may exist there. Check the destination before migrating again.",
     );
   }
 }
@@ -82,7 +83,10 @@ export async function migrateSession(input: {
       });
     } catch (error) {
       if (chunk.next === null)
-        throw new MigrationCopyUncertainError(destination);
+        throw new MigrationCopyUncertainError(
+          destination,
+          error instanceof Error ? error.message : undefined,
+        );
       throw error;
     }
     if (copied !== (chunk.next === null))

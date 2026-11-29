@@ -288,6 +288,9 @@ pub struct ReplyStatement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReplyBody {
+    StartupFolder {
+        folder: String,
+    },
     Migration {
         manifest: crate::migration::MigrationManifest,
         b64: String,

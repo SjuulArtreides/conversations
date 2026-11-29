@@ -3,6 +3,7 @@ import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "@/test/utils";
 import { migrateSession, MigrationResumeError } from "@/lib/sessionMigration";
+import { hostControl } from "@/lib/hostControl";
 import { api } from "@/lib/api";
 import { isLocalHost, localRequest } from "@/lib/localHost";
 import { MigrateSessionDialog } from "./MigrateSessionDialog";
@@ -13,6 +14,7 @@ vi.mock("@/lib/hostPairing", () => ({
     hosts: [
       { id: "source", label: "Laptop", key: "pinned" },
       { id: "target", label: "Workstation", key: "pinned" },
+      { id: "second", label: "Second", key: "pinned" },
       { id: "legacy", label: "Unverified host" },
     ],
   }),
@@ -20,6 +22,10 @@ vi.mock("@/lib/hostPairing", () => ({
 vi.mock("@/lib/sessionMigration", async (original) => ({
   ...(await original<typeof import("@/lib/sessionMigration")>()),
   migrateSession: vi.fn(),
+}));
+vi.mock("@/lib/hostControl", async (original) => ({
+  ...(await original<typeof import("@/lib/hostControl")>()),
+  hostControl: { startupFolder: vi.fn() },
 }));
 vi.mock("@/lib/api", () => ({ api: { getUserSettings: vi.fn() } }));
 vi.mock("@/lib/localHost", () => ({
@@ -29,6 +35,7 @@ vi.mock("@/lib/localHost", () => ({
 }));
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(hostControl.startupFolder).mockResolvedValue(null);
   vi.mocked(isLocalHost).mockReturnValue(false);
   vi.mocked(api.getUserSettings).mockResolvedValue({ container_paths: [] });
   vi.mocked(localRequest).mockResolvedValue({ container_paths: [] });
@@ -98,7 +105,7 @@ it("shows a link to the retained copy when resume fails and prevents another cop
   await userEvent.click(
     screen.getByRole("button", { name: "Copy and resume" }),
   );
-  expect(await screen.findByRole("alert")).toHaveTextContent("was copied");
+  expect(await screen.findByRole("alert")).toHaveTextContent("The session was copied, but could not resume: offline");
   expect(
     screen.getByRole("link", { name: "Open destination session" }),
   ).toHaveAttribute("href", "/private/saved?host=target");
@@ -252,4 +259,28 @@ it("does not overwrite an edited folder when settings arrive and locks it during
   expect(migrateSession).toHaveBeenCalledWith(
     expect.objectContaining({ cwd: "/typed/repo" }),
   );
+});
+
+it("follows the destination startup folder until the user edits the path", async () => {
+  vi.mocked(hostControl.startupFolder).mockImplementation(async id => id === "target" ? "~/arrakis" : "/srv/project");
+  renderWithProviders(<MigrateSessionDialog session={session} hostId="source" onOpenChange={vi.fn()} />);
+  const hosts = screen.getByLabelText("Destination host");
+  const folder = screen.getByLabelText("Folder path");
+  await userEvent.selectOptions(hosts, "target");
+  await waitFor(() => expect(folder).toHaveValue("~/arrakis"));
+  await userEvent.selectOptions(hosts, "second");
+  await waitFor(() => expect(folder).toHaveValue("/srv/project"));
+  await userEvent.clear(folder);
+  await userEvent.type(folder, "~/chosen");
+  await userEvent.selectOptions(hosts, "target");
+  expect(folder).toHaveValue("~/chosen");
+});
+
+it("uses the source folder with an older host and shows its signed failure in the dialog", async () => {
+  vi.mocked(migrateSession).mockRejectedValue(new Error("The destination folder does not exist."));
+  renderWithProviders(<MigrateSessionDialog session={session} hostId="source" onOpenChange={vi.fn()} />);
+  await userEvent.selectOptions(screen.getByLabelText("Destination host"), "target");
+  expect(screen.getByLabelText("Folder path")).toHaveValue(session.cwd);
+  await userEvent.click(screen.getByRole("button", { name: "Copy and resume" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The destination folder does not exist.");
 });

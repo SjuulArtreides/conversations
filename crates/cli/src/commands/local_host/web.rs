@@ -65,6 +65,7 @@ use super::authz::{
 };
 
 pub(super) struct WebState {
+    pub(super) cwd: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) server: String,
     /// The one-time bootstrap token awaiting exchange. The local owner rotates
@@ -97,13 +98,14 @@ fn owner_database(dir: &Path) -> Result<rusqlite::Connection> {
 }
 
 impl WebState {
-    fn new(dir: &Path, server: &str, port: u16) -> Result<Arc<Self>> {
+    fn new(dir: &Path, server: &str, port: u16, cwd: &Path) -> Result<Arc<Self>> {
         let db = owner_database(dir)?;
         db.execute(
             "INSERT OR IGNORE INTO browser_owner(id, cookie, setup_complete) VALUES(1, ?1, 0)",
             [random_token()?],
         )?;
         Ok(Arc::new(Self {
+            cwd: cwd.to_owned(),
             dir: dir.to_owned(),
             server: server.trim_end_matches('/').to_owned(),
             pending_token: Mutex::new(None),
@@ -168,7 +170,7 @@ impl WebState {
 
     #[cfg(test)]
     pub(super) fn for_test(dir: &Path, server: &str, port: u16, owner_cookie: &str) -> Arc<Self> {
-        let state = Self::new(dir, server, port).unwrap();
+        let state = Self::new(dir, server, port, dir).unwrap();
         owner_database(dir)
             .unwrap()
             .execute(
@@ -188,7 +190,7 @@ pub(super) struct WebServer {
 }
 
 impl WebServer {
-    pub(super) async fn bind(dir: &Path, server: &str, port: u16) -> Result<Self> {
+    pub(super) async fn bind(dir: &Path, server: &str, port: u16, cwd: &Path) -> Result<Self> {
         anyhow::ensure!(!SPA_ASSETS.is_empty(), "This CLI has no shared frontend. Run npm ci && npm run build in frontend/, then rebuild the CLI.");
         authz::ensure_dir(dir)?;
         Store::open(dir)?;
@@ -200,7 +202,7 @@ impl WebServer {
         let port = listener.local_addr()?.port();
         Ok(Self {
             listener,
-            state: WebState::new(dir, server, port)?,
+            state: WebState::new(dir, server, port, cwd)?,
         })
     }
 
@@ -262,6 +264,7 @@ pub(super) fn router(state: Arc<WebState>) -> Router {
             "/api/local/sessions/{id}/migration",
             get(local::migration_export),
         )
+        .route("/api/local/startup-folder", get(local::startup_folder))
         .route("/api/local/migration", post(local::migration_import))
         .route("/api/local/sessions/{id}/prs", get(pr::list))
         .route("/api/local/sessions/{id}/prs/sync", post(pr::sync))
@@ -963,7 +966,7 @@ mod tests {
         super::super::authz::host_id(dir.path()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = WebState::new(dir.path(), "https://example.com", port).unwrap();
+        let state = WebState::new(dir.path(), "https://example.com", port, dir.path()).unwrap();
         let bootstrap = state.rotate_bootstrap_url().unwrap();
         let token = bootstrap.rsplit("#token=").next().unwrap().to_owned();
         let app = router(state.clone());
@@ -998,10 +1001,12 @@ mod tests {
         let c = cookie(&f).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let restarted = WebState::new(f._dir.path(), "https://example.com", port).unwrap();
+        let restarted =
+            WebState::new(f._dir.path(), "https://example.com", port, f._dir.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
         std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let unrelated = WebState::new(other.path(), "https://example.com", port).unwrap();
+        let unrelated =
+            WebState::new(other.path(), "https://example.com", port, other.path()).unwrap();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_str(&c).unwrap());
         assert!(!has_owner_cookie(&unrelated, &headers));
@@ -1056,8 +1061,13 @@ mod tests {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let f = fixture().await;
         let old_cookie = cookie(&f).await;
-        let other_state =
-            WebState::new(f._dir.path(), "https://example.com", f.state.port).unwrap();
+        let other_state = WebState::new(
+            f._dir.path(),
+            "https://example.com",
+            f.state.port,
+            f._dir.path(),
+        )
+        .unwrap();
         let other_link = other_state.rotate_bootstrap_url().unwrap();
         let stale = f.state.rotate_bootstrap_url().unwrap();
         let stale = stale.rsplit("#token=").next().unwrap().to_owned();

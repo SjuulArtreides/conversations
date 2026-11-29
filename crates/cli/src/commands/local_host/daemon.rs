@@ -445,8 +445,9 @@ pub async fn run(
     // The loopback management UI starts with the host and stops with it. A
     // port already serving something else is never taken over: the host keeps
     // working without the UI and says why.
+    let cwd = std::env::current_dir()?;
     let web_server = if web_settings.enabled {
-        match super::web::WebServer::bind(dir, &global.server, web_settings.port).await {
+        match super::web::WebServer::bind(dir, &global.server, web_settings.port, &cwd).await {
             Ok(server) => {
                 eprintln!("Local web UI: http://localhost:{}/", server.port());
                 Some(server)
@@ -465,7 +466,7 @@ pub async fn run(
     std::fs::set_permissions(&guard.socket, std::fs::Permissions::from_mode(0o600))?;
     let host = Arc::new(Host {
         dir: dir.to_path_buf(),
-        cwd: std::env::current_dir()?,
+        cwd,
         server: global.server.clone(),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -845,11 +846,11 @@ impl Host {
     async fn launch(&self, launch: &Launch) -> Result<()> {
         uuid::Uuid::parse_str(&launch.id)?;
         ensure!(!launch.command.is_empty(), "missing terminal command");
-        ensure!(
-            launch.cwd.is_dir(),
-            "terminal cwd does not exist: {}",
-            launch.cwd.display()
-        );
+        if !launch.cwd.is_dir() {
+            return Err(anyhow::Error::new(PrivateFailure(
+                "the host working directory does not exist; start the Conversations host from an existing directory",
+            )).context(format!("terminal cwd does not exist: {}", launch.cwd.display())));
+        }
         ensure!(
             !self.sessions.lock().unwrap().contains_key(&launch.id),
             "terminal is already running"
@@ -1081,21 +1082,21 @@ impl Host {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions
             .get(id)
-            .context("session is not running on this host")?;
+            .context(PrivateFailure("session is not running on this host"))?;
         if !session.registration.effect_gate {
             return Err(UpgradeRequired.into());
         }
         session
             .commands
             .try_send(message)
-            .map_err(|_| anyhow::anyhow!("terminal control queue unavailable"))
+            .map_err(|_| PrivateFailure("terminal control queue unavailable").into())
     }
 
     fn effect_gated(&self, id: &str) -> Result<()> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions
             .get(id)
-            .context("session is not running on this host")?;
+            .context(PrivateFailure("session is not running on this host"))?;
         if !session.registration.effect_gate {
             return Err(UpgradeRequired.into());
         }
@@ -2921,6 +2922,30 @@ pub(super) fn replay_outcome(
     }
 }
 
+/// An explicitly reviewed message for the private caller. Never wrap an
+/// internal error's display text in this type.
+#[derive(Debug)]
+pub(super) struct PrivateFailure(pub(super) &'static str);
+
+impl std::fmt::Display for PrivateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PrivateFailure {}
+
+#[derive(Debug)]
+struct MissingAgent(conversations_core::AgentKind);
+
+impl std::fmt::Display for MissingAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{0} is not executable on the host PATH; restart the Conversations host from a shell where {0} is installed", self.0)
+    }
+}
+
+impl std::error::Error for MissingAgent {}
+
 /// Verify, admit and execute one signed operation, and say what happened in
 /// terms that are safe to send over the relay: a status and, for refusals, the
 /// verifier's generic reason. Host-side failure details (paths, native ids)
@@ -2942,10 +2967,26 @@ pub(super) async fn dispatch_signed(
     execute_signed(host, frame).await
 }
 
-/// [`dispatch_signed`] for an operation that arrived on the private channel.
+/// Execute a signed operation without exposing private failure details.
 pub(super) async fn execute_signed(
     host: &Host,
     frame: SignedFrame,
+) -> (conversations_core::host_relay::OpStatus, Option<String>) {
+    execute_signed_operation(host, frame, None).await
+}
+
+pub(super) async fn execute_signed_private(
+    host: &Host,
+    frame: SignedFrame,
+    authority: &mut Option<authz::envelope::Verified>,
+) -> (conversations_core::host_relay::OpStatus, Option<String>) {
+    execute_signed_operation(host, frame, Some(authority)).await
+}
+
+async fn execute_signed_operation(
+    host: &Host,
+    frame: SignedFrame,
+    private_authority: Option<&mut Option<authz::envelope::Verified>>,
 ) -> (conversations_core::host_relay::OpStatus, Option<String>) {
     use conversations_core::host_relay::OpStatus;
     // Reads of local content are answered by the channel's read path, never here.
@@ -3182,6 +3223,7 @@ pub(super) async fn execute_signed(
         | authz::envelope::Operation::TerminalSubscribe { .. }
         | authz::envelope::Operation::HistorySearch { .. }
         | authz::envelope::Operation::SessionsList { .. }
+        | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList
         | authz::envelope::Operation::AccessList
@@ -3218,6 +3260,9 @@ pub(super) async fn execute_signed(
         Err(error) if error.downcast_ref::<PrCacheUnavailable>().is_some() => {
             let PrCacheUnavailable(detail) = error.downcast_ref().copied().unwrap();
             eprintln!("Signed PR sync: {detail}");
+            if let Some(authority) = private_authority {
+                *authority = Some(op);
+            }
             (OpStatus::Failed, Some(detail.into()))
         }
         Err(error) if authz::dispatch::is_uncertain(&error) => {
@@ -3229,10 +3274,19 @@ pub(super) async fn execute_signed(
         }
         Err(error) => {
             eprintln!("Signed operation failed: {error:#}");
-            (
-                OpStatus::Failed,
-                Some("the host accepted the operation but could not complete it".into()),
-            )
+            let detail = private_authority.and_then(|authority| {
+                let message = error
+                    .downcast_ref::<PrivateFailure>()
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<MissingAgent>()
+                            .map(ToString::to_string)
+                    })?;
+                *authority = Some(op);
+                Some(message)
+            });
+            (OpStatus::Failed, detail)
         }
     }
 }
@@ -4057,7 +4111,10 @@ async fn reply_signed(
     text: &str,
 ) -> Result<()> {
     let text = sanitize_reply(text);
-    ensure!(!text.trim().is_empty(), "message is empty after sanitizing");
+    ensure!(
+        !text.trim().is_empty(),
+        PrivateFailure("message is empty after sanitizing")
+    );
     host.effect_gated(session)?;
     authz::dispatch::begin(&host.dir, op)?;
     let authority = authz::cutover::Authority::of(op);
@@ -4082,14 +4139,16 @@ async fn reply_signed(
 async fn end_signed(host: &Host, op: &authz::envelope::Verified, session: &str) -> Result<()> {
     ensure!(
         host.sessions.lock().unwrap().contains_key(session),
-        "session is not running on this host"
+        PrivateFailure("session is not running on this host")
     );
     authz::dispatch::begin(&host.dir, op)?;
     host.end_registered(session).await
 }
 
 async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
-    let settings = super::settings::Settings::load(&host.dir)?;
+    let settings = super::settings::Settings::load(&host.dir).context(PrivateFailure(
+        "the host settings could not be read; check the host settings",
+    ))?;
     let (id, command) = authz::dispatch::start_command(&settings, &op.op)?;
     let launch = launch_from_control_with_id(
         command.clone(),
@@ -4165,10 +4224,11 @@ async fn reopen_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()
     let store = authz::store::Store::open(&host.dir)?;
     ensure!(
         store.can_reopen_import(op.op.session_id())?,
-        "imported session is read-only"
+        PrivateFailure("imported session is read-only")
     );
     let settings = super::settings::Settings::load(&host.dir)?;
-    let session = authz::lookup(&host.dir, op.op.session_id())?.context("unknown local session")?;
+    let session = authz::lookup(&host.dir, op.op.session_id())?
+        .context(PrivateFailure("unknown local session"))?;
     authz::dispatch::begin(&host.dir, op)?;
     reopen_prepared(host, store, settings, session).await
 }
@@ -4419,7 +4479,7 @@ fn launch_from_control_with_id(
             Path::new(&invocation.program),
             &env.resolve_environment(),
         )
-        .context("adk is not executable on the host PATH; restart the Conversations host from the Arrakis DevKit dev shell, or run `conversations host configure --arrakis-home <checkout> --launcher-path <dir-with-adk>`")?;
+        .context(PrivateFailure("adk is not executable on the host PATH; restart the Conversations host from the Arrakis DevKit dev shell, or run `conversations host configure --arrakis-home <checkout> --launcher-path <dir-with-adk>`"))?;
         invocation.program = program.to_string_lossy().into_owned();
     }
     let mut command = if invocation.env.is_empty() {
@@ -4509,10 +4569,12 @@ pub(super) fn pin_native_executable(launch: &mut Launch, env: &LaunchEnv) -> Res
     } else {
         None
     };
-    let resolved = custom.as_deref().filter(|path| !path.is_empty())
+    let resolved = custom
+        .as_deref()
+        .filter(|path| !path.is_empty())
         .and_then(|path| super::opencode_bridge::executable(Path::new(path), &environment))
         .or_else(|| super::opencode_bridge::executable(Path::new(program), &environment))
-        .with_context(|| format!("{} is not executable on the host PATH; restart the Conversations host from a shell where {} is installed", launch.agent.as_str(), launch.agent.as_str()))?;
+        .ok_or(MissingAgent(launch.agent))?;
     launch.command[index] = resolved.to_string_lossy().into_owned();
     Ok(())
 }
@@ -4531,7 +4593,7 @@ pub(super) fn local_launcher_cwd(
                 Ok(home)
             } else {
                 crate::commands::live::interactive::adk_session_cwd()
-                    .context("set host_env.arrakis_home in local-host.json (e.g. `host configure --arrakis-home /path/to/devkit`) or start the host from the Arrakis DevKit dev shell")
+                    .context(PrivateFailure("set host_env.arrakis_home in local-host.json (e.g. `host configure --arrakis-home /path/to/devkit`) or start the host from the Arrakis DevKit dev shell"))
             }
         }
         conversations_core::AgentLauncher::Opencode => Ok(cwd.to_path_buf()),

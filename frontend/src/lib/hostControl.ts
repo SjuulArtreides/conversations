@@ -419,27 +419,36 @@ async function channelOperation(
     (channel) => channel.operation(op, session, args, { lifetime }),
     allowUnlock,
   );
-  return outcomeOf(hostId, result.status, result.detail);
+  return outcomeOf(hostId, result.status, result.detail, op);
 }
 
 async function outcomeOf(
   hostId: string,
   status: string,
   detailOrNull: string | null,
+  op?: OperationName,
 ): Promise<string | null> {
   if (DONE.has(status)) return detailOrNull;
-  const detail = detailOrNull ?? "";
+  const detail = detailOrNull?.trim() ?? "";
+  const displayDetail = clampUtf8(detail, 384);
   if (status === "refused") {
     if (STALE_DELEGATION.test(detail)) await forgetDelegation(hostId);
     throw new HostControlError(
-      `The host refused this: ${detail || "not authorized"}.`,
+      `The host refused this: ${displayDetail || "not authorized"}.`,
       "refused",
     );
   }
+  const action =
+    op === "session.start" ? "start the session" : "complete the request";
+  // Hosts in 0.74.x sent this placeholder in the same field as a reason.
+  const reason =
+    detail === "the host accepted the operation but could not complete it"
+      ? ""
+      : displayDetail;
   throw new HostControlError(
     status === "uncertain"
       ? "An earlier attempt was interrupted; the host will not repeat it. Check the host."
-      : `The host could not complete this${detail ? `: ${detail}` : "."}`,
+      : `The host could not ${action}${reason ? `: ${reason}` : "."}`,
     "failed",
   );
 }
@@ -1064,6 +1073,16 @@ export async function pairMachine(
 }
 
 export const hostControl = {
+  async startupFolder(hostId: string) {
+    const result = await withPrivateChannel(
+      hostId,
+      (channel) => channel.operation("startup_folder.get", HOST_SCOPE, {}),
+      true,
+    );
+    return result.status === "executed" && result.body?.kind === "startup_folder"
+      ? result.body.folder
+      : null;
+  },
   async exportSessionChunk(
     hostId: string,
     session: string,

@@ -127,6 +127,7 @@ it("reports an uncertain final receipt without retrying or resuming", async () =
     .mockRejectedValueOnce(new Error("connection lost"));
   const error = await migrateSession(args).catch((error) => error);
   expect(error).toBeInstanceOf(MigrationCopyUncertainError);
+  expect(error.message).toContain("connection lost");
   expect(error.destination).toBe(
     vi.mocked(hostControl.importSessionChunk).mock.calls[1][1].destination,
   );

@@ -366,6 +366,7 @@ pub enum Operation {
     },
     /// Host-scoped (no session): read this host's launch settings.
     SettingsGet,
+    StartupFolder,
     /// Host-scoped: replace this host's launch settings. Only the launch block is
     /// representable; origins, relying party, credentials and grants are not.
     SettingsUpdate {
@@ -488,6 +489,7 @@ impl Operation {
             | Self::AccessList
             | Self::ProjectsList
             | Self::ProjectCreate { .. }
+            | Self::StartupFolder
             | Self::SettingsGet
             | Self::SettingsUpdate { .. }
             | Self::SessionsList { .. }
@@ -523,7 +525,9 @@ impl Operation {
 
     pub fn capability(&self) -> Cap {
         match self {
-            Self::SessionStart { .. } | Self::MigrationImport { .. } => Cap::SessionStart,
+            Self::StartupFolder | Self::SessionStart { .. } | Self::MigrationImport { .. } => {
+                Cap::SessionStart
+            }
             Self::SessionReopen { .. } => Cap::SessionReopen,
             Self::GrantAdd { .. }
             | Self::GrantRemove { .. }
@@ -801,7 +805,7 @@ struct Envelope<A> {
 #[serde(deny_unknown_fields)]
 struct StartArgs {
     session: String,
-    agent: AgentKind,
+    agent: String,
     #[serde(default)]
     launcher: Option<AgentLauncher>,
 }
@@ -982,6 +986,7 @@ pub fn private_only(op: &str) -> bool {
     matches!(
         op,
         "migration.export"
+            | "startup_folder.get"
             | "communications.list"
             | "attention.recipients"
             | "notifications.list"
@@ -1368,17 +1373,20 @@ pub fn verify_as(
             let envelope: Envelope<StartArgs> = expect.envelope()?;
             check_session(&envelope.sess, &envelope.args.session)?;
             // Remote start is for coding agents only; a bare shell is not offered.
-            if envelope.args.agent == AgentKind::Zsh {
-                return Err(Reject::Malformed("agent".into()));
-            }
+            let agent = [AgentKind::Claude, AgentKind::Codex, AgentKind::OpenCode]
+                .into_iter()
+                .find(|agent| agent.as_str() == envelope.args.agent)
+                .ok_or_else(|| {
+                    Reject::Malformed("unsupported agent; choose Claude, Codex, or OpenCode".into())
+                })?;
             if let Some(launcher) = envelope.args.launcher {
-                if !launcher.supports(envelope.args.agent) {
+                if !launcher.supports(agent) {
                     return Err(Reject::Malformed("launcher".into()));
                 }
             }
             Ok(verified(envelope, frame, |a| Operation::SessionStart {
                 session: a.session,
-                agent: a.agent,
+                agent,
                 launcher: a.launcher,
             }))
         }
@@ -1943,6 +1951,11 @@ pub fn verify_as(
                 query: a.query,
                 limit: a.limit,
             }))
+        }
+        "startup_folder.get" => {
+            let envelope: Envelope<NoArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            Ok(verified(envelope, frame, |_| Operation::StartupFolder))
         }
         "settings.get" => {
             let envelope: Envelope<NoArgs> = expect.envelope()?;

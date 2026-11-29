@@ -898,10 +898,12 @@ pub(super) fn current(
     if let Some(reason) = authority_denial(tx, &parent, op, op.dlg.is_some())? {
         return Ok(Err(reason));
     }
-    if !op.op.capability().host_scoped()
+    // A failed start may already have removed its provisional session record.
+    // Reopen still requires the existing session at revalidation.
+    if op.op.capability() != Cap::SessionStart
+        && !op.op.capability().host_scoped()
         && !op.is_listing()
         && !op.op.global_owner_metadata()
-        && !matches!(op.op, Operation::MigrationImport { .. })
     {
         if let Some(reason) = unknown_session(tx, op.op.session_id())? {
             return Ok(Err(reason));
