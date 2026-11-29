@@ -494,6 +494,16 @@ On their side, the setup goes back to waiting for approval, and the
 
 ## Troubleshooting
 
+**An invitation reports a different passkey relying party.** On the inviter's
+machine, check the `webauthn` block in `local-host.json` (or the file selected
+by `CONVERSATIONS_HOST_SETTINGS_FILE`). For a host moving to a new server
+domain, the exact hostname is a suitable `rp_id`, and `origins` must include
+the hosted page's full origin, including a non-default port. For example,
+`https://conversations.example.com` uses RP ID `conversations.example.com`.
+The loopback management page is separate from the hosted registration page.
+Changing RP IDs requires fresh enrollment and approval for passkeys on the new
+domain. Once the host uses the intended settings, create a new invitation.
+
 **The host isn't running.** The hosted setup shows **Machine connected** as
 *Offline* and asks you to start `conversations host` on that machine.
 The page keeps checking while it is open. On the machine itself, `open` and

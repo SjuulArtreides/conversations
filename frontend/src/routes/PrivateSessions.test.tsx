@@ -564,7 +564,7 @@ describe("private session view", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Share…" }));
     vi.mocked(hostControl.passkeyInvite).mockResolvedValue(
-      "https://conversations.example.com/host-link#desc=chd1.demo",
+      "https://conversations.example.com/host-link#desc=chd1.demo&options=eyJwdWJsaWNLZXkiOiB7InJwIjogeyJpZCI6ICJjb252ZXJzYXRpb25zLmV4YW1wbGUuY29tIn19fQ",
     );
     // Specific people is the default; a colleague without a trusted key
     // reads only, and is offered an invite to type.
@@ -595,14 +595,14 @@ describe("private session view", () => {
 
   it("invites a pending writer and trusts their offered key in the browser (EX-03/EX-04)", async () => {
     vi.mocked(hostControl.passkeyInvite).mockResolvedValue(
-      "https://conversations.example.com/host-link#desc=chd1.demo&challenge=0123456789abcdef0123456789abcdef&options=eyJwdWJsaWNLZXkiOnt9fQ",
+      "https://conversations.example.com/host-link#desc=chd1.demo&challenge=0123456789abcdef0123456789abcdef&options=eyJwdWJsaWNLZXkiOiB7InJwIjogeyJpZCI6ICJjb252ZXJzYXRpb25zLmV4YW1wbGUuY29tIn19fQ",
     );
     let offered = false;
     vi.mocked(hostControl.passkeyInvite).mockImplementation(async () => {
       // The colleague completes the passkey against the invite after it is
       // created: from then on the host holds their key offer.
       offered = true;
-      return "https://conversations.example.com/host-link#desc=chd1.demo&challenge=0123456789abcdef0123456789abcdef&options=eyJwdWJsaWNLZXkiOnt9fQ";
+      return "https://conversations.example.com/host-link#desc=chd1.demo&challenge=0123456789abcdef0123456789abcdef&options=eyJwdWJsaWNLZXkiOiB7InJwIjogeyJpZCI6ICJjb252ZXJzYXRpb25zLmV4YW1wbGUuY29tIn19fQ";
     });
     vi.mocked(hostControl.passkeyApprove).mockImplementation(async () => {
       offered = false;

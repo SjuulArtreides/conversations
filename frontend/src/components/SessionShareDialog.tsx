@@ -8,6 +8,8 @@ import {
   type PublicationState,
   type PublicationStatus,
 } from "@/lib/hostControl";
+import { fromBase64Url } from "@/lib/hostAuth";
+import { useAuth } from "@/lib/useAuth";
 import { usePairedHosts } from "@/lib/hostPairing";
 import { pairCode } from "@/lib/pairCode";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
@@ -36,8 +38,31 @@ const STATE_LABEL: Record<PublicationState, string> = {
 
 /** What the sharer copies for a colleague: the invite link with enough
  * context to act on it without asking back. */
-export function inviteMessage(title: string, link: string): string {
-  return `I'd like to let you type into my Conversations session "${title}". Open this link and create a passkey when it asks. I'll then confirm with you that the key is really yours before I trust it.\n\n${link}`;
+export function inviteMessage(
+  title: string,
+  link: string,
+  inviter?: string,
+): string {
+  const url = new URL(link);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const options = JSON.parse(
+    new TextDecoder().decode(fromBase64Url(fragment.get("options") ?? "")),
+  );
+  const rp = options?.publicKey?.rp?.id;
+  if (typeof rp !== "string" || !rp)
+    throw new Error(
+      "The host returned an invitation without a passkey relying party.",
+    );
+  if (url.hostname !== rp && !url.hostname.endsWith(`.${rp}`))
+    throw new Error(
+      `The host uses passkey RP ID ${rp} for an invitation on ${url.hostname}. Check webauthn.rp_id and webauthn.origins on the host, then create a fresh invitation.`,
+    );
+  // Display claims only. Keep the host-issued WebAuthn options intact.
+  fragment.set("kind", "invite");
+  fragment.set("session", title);
+  if (inviter) fragment.set("inviter", inviter);
+  url.hash = fragment.toString();
+  return `I'd like to let you type into my Conversations session "${title}". Open this link and create a passkey when it asks. I'll then confirm with you that the key is really yours before I trust it.\n\n${url.href}`;
 }
 
 function hostProblem(err: unknown): string {
@@ -78,6 +103,7 @@ export function SessionShareDialog({
   open,
   onOpenChange,
 }: SessionShareDialogProps) {
+  const { user } = useAuth();
   const [visibility, setVisibility] = React.useState<Visibility>("restricted");
   const [emails, setEmails] = React.useState<string[]>([]);
   const [writePending, setWritePending] = React.useState<string[]>([]);
@@ -89,7 +115,7 @@ export function SessionShareDialog({
   // the pending offers this host is holding.
   const [invite, setInvite] = React.useState<{
     email: string;
-    link: string;
+    message: string;
   } | null>(null);
   const [inviting, setInviting] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
@@ -241,6 +267,7 @@ export function SessionShareDialog({
   const sendInvite = async (email: string) => {
     if (inviting) return;
     setInviting(email);
+    setInvite(null);
     setProblem(null);
     setCopied(false);
     // Inviting someone to type is the intent to let them write: they stay
@@ -251,7 +278,7 @@ export function SessionShareDialog({
         `session.write:${sessionId}`,
         `history.read:${sessionId}`,
       ]);
-      setInvite({ email, link });
+      setInvite({ email, message: inviteMessage(title, link, user?.email) });
     } catch (err) {
       setProblem(hostProblem(err));
     } finally {
@@ -262,7 +289,7 @@ export function SessionShareDialog({
   const copyInvite = async () => {
     if (!invite) return;
     try {
-      await navigator.clipboard.writeText(inviteMessage(title, invite.link));
+      await navigator.clipboard.writeText(invite.message);
       setCopied(true);
     } catch {
       setProblem(
@@ -500,7 +527,7 @@ export function SessionShareDialog({
             <textarea
               readOnly
               rows={4}
-              value={inviteMessage(title, invite.link)}
+              value={invite.message}
               aria-label="Invite message"
               className="w-full rounded-md border border-input bg-background p-2 text-xs"
             />

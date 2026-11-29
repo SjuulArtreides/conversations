@@ -21,6 +21,9 @@ const control = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/hostControl", () => control);
 
+import { inviteMessage } from "@/components/SessionShareDialog";
+import { creationOptions } from "@/lib/passkey";
+
 const HOST = fixture.host.id;
 const DESC = fixture.host.descriptor;
 const CHALLENGE = "ab".repeat(16);
@@ -92,6 +95,8 @@ describe("HostLink", () => {
     const button = await screen.findByRole("button", {
       name: "Create passkey",
     });
+    expect(screen.getByText(/your laptop started this request/i)).toBeVisible();
+    expect(screen.getByRole("checkbox")).toHaveAccessibleName(/my own laptop/i);
     expect(button).toBeDisabled();
     await user.click(screen.getByRole("checkbox"));
     await user.click(button);
@@ -229,5 +234,67 @@ describe("HostLink", () => {
     );
     expect(screen.queryByTestId("host-link-done")).toBeNull();
     expect(activeHost()).toBeNull();
+  });
+});
+
+describe("Invite to type", () => {
+  const origin = "https://conversations.kubemaster.com";
+  function hostLink(rp: string) {
+    const options = {
+      publicKey: {
+        rp: { id: rp, name: "Conversations" },
+        user: { id: "AQID" },
+        challenge: "BAUG",
+      },
+    };
+    return (
+      origin +
+      hash.replace(
+        /options=.*/,
+        "options=" +
+          toBase64Url(new TextEncoder().encode(JSON.stringify(options))),
+      )
+    );
+  }
+
+  it("withholds a broken invitation and preserves the configured RP and challenge after correction", async () => {
+    expect(() =>
+      inviteMessage("Fable", hostLink("conversations.arrakis.dev")),
+    ).toThrow(/conversations.arrakis.dev.*conversations.kubemaster.com/);
+    const message = inviteMessage("Fable", hostLink(new URL(origin).hostname));
+    const link = new URL(message.split("\n").at(-1)!);
+    const ceremony = await parseHostLink(link.hash);
+    const request = creationOptions(ceremony!.options).publicKey!;
+    expect(request.rp.id).toBe(link.hostname);
+    expect(new Uint8Array(request.challenge as ArrayBuffer)).toEqual(
+      new Uint8Array([4, 5, 6]),
+    );
+  });
+
+  it("shows claimed invitation details and keeps the completed offer waiting for the inviter", async () => {
+    const message = inviteMessage(
+      "Fable & friends",
+      hostLink(new URL(origin).hostname),
+      "alice@example.com",
+    );
+    window.location.hash = new URL(message.split("\n").at(-1)!).hash;
+    await pairHost(DESC, "Previously paired host");
+    control.finishEnrollment.mockResolvedValue("registered-test-key");
+    const user = userEvent.setup();
+    renderWithProviders(<HostLink />);
+    expect(await screen.findByText(/the link names/i)).toHaveTextContent(
+      "alice@example.com",
+    );
+    expect(screen.getByText(/the link names/i)).toHaveTextContent(
+      "Fable & friends",
+    );
+    expect(screen.queryByText(/your laptop started/i)).toBeNull();
+    await user.click(
+      screen.getByRole("checkbox", { name: /expected this invitation/i }),
+    );
+    await user.click(screen.getByRole("button", { name: "Create passkey" }));
+    expect(await screen.findByTestId("host-link-done")).toHaveTextContent(
+      /not trusted yet.*inviter/i,
+    );
   });
 });
