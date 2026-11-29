@@ -546,7 +546,7 @@ async fn run_with(
     // daemon and leave their existing thread writer locked in that daemon.
     let mut command = agent_command(&launch);
     let mut args = launch.command[1..].to_vec();
-    let _codex_binding = super::codex::prepare(&launch, &mut args, server)?;
+    let _codex_binding = super::codex::prepare(dir, &launch, &mut args, server)?;
     super::super::claude_channel::prepare(&launch.command[0], &mut args, server)?;
     super::readiness::prepare_claude(dir, &launch, &mut args)?;
     if let Some(endpoint) = _codex_binding

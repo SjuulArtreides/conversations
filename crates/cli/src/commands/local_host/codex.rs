@@ -57,6 +57,7 @@ impl Drop for Binding {
 
 /// Only the registered Conversations server is changed, and only for this native thread.
 pub(super) fn prepare(
+    dir: &Path,
     launch: &Launch,
     args: &mut Vec<String>,
     origin: &str,
@@ -209,7 +210,13 @@ pub(super) fn prepare(
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    if let Some(index) = options.resume_index {
+    // Imported threads need to be loaded from disk before the remote TUI
+    // attaches. Keep ordinary local resumes on their original launch path.
+    if let Some(index) = options.resume_index.filter(|_| {
+        super::authz::store::Store::open(dir)
+            .and_then(|store| store.import_resume_mode(&launch.id))
+            .is_ok_and(|mode| mode.as_deref() == Some("native"))
+    }) {
         let native = args
             .get(index + 1)
             .context("Codex resume needs a native thread ID")?;
@@ -695,9 +702,11 @@ pub(super) mod tests {
         };
         let original = launch.command.clone();
         let mut args = launch.command[1..].to_vec();
-        assert!(prepare(&launch, &mut args, "http://localhost")
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare(Path::new("/unused"), &launch, &mut args, "http://localhost")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             args,
             [
@@ -831,9 +840,11 @@ pub(super) mod tests {
             command: vec!["/missing/codex".into()],
         };
         let mut args = vec!["--remote=unix://owned.sock".into()];
-        assert!(prepare(&launch, &mut args, "http://localhost")
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare(Path::new("/unused"), &launch, &mut args, "http://localhost")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(args, vec!["--remote=unix://owned.sock"]);
     }
 
