@@ -1821,9 +1821,6 @@ fn answer_read(
             let store = Store::open(dir)?;
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
-                if paired_source.is_some() && !store.paired_tools_allowed(&row.session_id, now)? {
-                    continue;
-                }
                 let summary = history.summary(&row.session_id)?;
                 sessions.push(SessionEntry {
                     readiness: None,

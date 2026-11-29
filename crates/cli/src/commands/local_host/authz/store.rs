@@ -1708,7 +1708,17 @@ impl Store {
         };
         let mut readable = Vec::new();
         let mut next = None;
+        let paired = matches!(
+            op.op,
+            Operation::SessionsList {
+                paired_source: Some(_),
+                ..
+            }
+        );
         for row in rows {
+            if paired && !paired_tools_allowed(&tx, &row.session_id, now)? {
+                continue;
+            }
             let mut probe = op.clone();
             probe.op = Operation::HistoryGet {
                 session: row.session_id.clone(),
@@ -2934,18 +2944,6 @@ impl Store {
         Ok(id)
     }
 
-    /// The sender's authority over `session` right now (credential live, inside
-    /// its ceiling, explicit current grant). The only source of truth for whether
-    /// a queued message may still be handed to the terminal or agent.
-    fn sender_still_authorized(&mut self, kid: &str, session: &str) -> Result<bool> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let denied = holds_authority(&tx, kid, Cap::SessionWrite, Some(session), false)?;
-        tx.commit()?;
-        Ok(denied.is_none())
-    }
-
     /// Messages for `session` that may still be delivered, oldest first. Any item
     /// whose sender no longer holds a current grant is marked `revoked` and
     /// withheld; items older than a day are marked `expired`.
@@ -2956,8 +2954,11 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<InboxRow>> {
         const TTL_SECS: i64 = 24 * 3600;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows: Vec<InboxRow> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT message_id, session_id, source_session, kid, text, reply_to, admitted_at, state
                  FROM agent_inbox WHERE session_id = ?1 AND state IN ('queued','received')
                  ORDER BY admitted_at, message_id LIMIT ?2",
@@ -2978,22 +2979,25 @@ impl Store {
         };
         let mut out = Vec::new();
         for row in rows {
-            let paired: bool = self.conn.query_row(
+            let paired: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_message_audit WHERE message_id=?1 AND paired=1)",
                 [&row.message_id],
                 |r| r.get(0),
             )?;
-            let shared = paired && !self.paired_tools_allowed(session, now)?;
+            let guest_writable = paired && !paired_tools_allowed(&tx, session, now)?;
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
-            } else if shared || !self.sender_still_authorized(&row.kid, &row.session_id)? {
+            } else if guest_writable
+                || holds_authority(&tx, &row.kid, Cap::SessionWrite, Some(session), false)?
+                    .is_some()
+            {
                 Some("revoked")
             } else {
                 None
             };
             match verdict {
                 Some(state) => {
-                    self.conn.execute(
+                    tx.execute(
                         "UPDATE agent_inbox SET state = ?2, state_at = ?3 WHERE message_id = ?1",
                         params![row.message_id, state, now],
                     )?;
@@ -3001,6 +3005,7 @@ impl Store {
                 None => out.push(row),
             }
         }
+        tx.commit()?;
         Ok(out)
     }
 

@@ -177,8 +177,8 @@ paired discovery.
 
 If the calling session has a server record, the same response also includes
 the server's directory of eligible owned and communication-shared sessions.
-Sessions the target host has published to other people remain in the
-existing server directory, subject to its sharing rules. Only the paired
+Read-only publication also leaves a session eligible for paired discovery.
+Granting guest typing access hides it from paired discovery and blocks paired messages. Only the paired
 results have a verified machine identity. A server error can appear in `central_error` alongside results from paired machines.
 
 For a private recipient on a paired machine, pass its session ID to
