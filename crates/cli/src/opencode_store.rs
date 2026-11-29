@@ -159,6 +159,14 @@ fn validate_db_path(path: PathBuf) -> Result<PathBuf> {
 }
 
 pub fn discover(db_path: &Path) -> Result<Vec<SessionFileRef>> {
+    session_refs(db_path, None)
+}
+
+pub fn find_session(db_path: &Path, id: &str) -> Result<Option<SessionFileRef>> {
+    Ok(session_refs(db_path, Some(id))?.into_iter().next())
+}
+
+fn session_refs(db_path: &Path, id: Option<&str>) -> Result<Vec<SessionFileRef>> {
     let mut rows: Vec<IndexRow> = Vec::new();
     for (sessions, messages, filter) in [
         (
@@ -171,10 +179,16 @@ pub fn discover(db_path: &Path) -> Result<Vec<SessionFileRef>> {
         if !table_exists(db_path, sessions)? {
             continue;
         }
+        let predicate = id.map_or_else(String::new, |id| {
+            format!(" WHERE id = '{}'", sql_string(id))
+        });
         let sql = format!("SELECT id, COALESCE(title, '') AS title, directory, time_created, time_updated,
             (SELECT COUNT(*) FROM {messages} WHERE {messages}.session_id = {sessions}.id{filter}) AS message_count
-            FROM {sessions}");
+            FROM {sessions}{predicate}");
         rows.extend(query::<IndexRow>(db_path, &sql)?);
+        if id.is_some() && !rows.is_empty() {
+            break;
+        }
     }
     // V2 wins if a migration left the same native ID in both schemas.
     let mut seen = std::collections::HashSet::new();
@@ -531,11 +545,34 @@ mod tests {
         }
         let refs = discover(file.path()).unwrap();
         assert_eq!(refs.len(), 2);
+        assert!(find_session(file.path(), "missing'").unwrap().is_none());
+        assert_eq!(
+            find_session(file.path(), "legacy")
+                .unwrap()
+                .unwrap()
+                .session_id,
+            "legacy"
+        );
         let reference = refs
             .iter()
             .find(|r| r.session_id == "native")
             .expect("V2 native binding must resolve");
         assert_eq!(reference.summary.as_ref().unwrap().message_count, 2);
+        assert_eq!(
+            find_session(file.path(), "native")
+                .unwrap()
+                .unwrap()
+                .summary
+                .unwrap()
+                .message_count,
+            2
+        );
+        // An unrelated corrupt index row must never be read by a migration lookup.
+        connection
+            .execute("UPDATE session SET directory=NULL WHERE id='legacy'", [])
+            .unwrap();
+        assert!(discover(file.path()).is_err());
+        assert!(find_session(file.path(), "native").unwrap().is_some());
         let session = parse_session(reference).unwrap();
         assert_eq!(session.title, "Timeout investigation");
         assert_eq!(session.messages.len(), 2);

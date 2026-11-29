@@ -613,6 +613,14 @@ impl History {
             params![session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        Ok(Summary {
+            messages: messages as u64,
+            title: self.session_title(session_id)?,
+            last_updated: last,
+        })
+    }
+
+    pub(super) fn session_title(&self, session_id: &str) -> Result<Option<String>> {
         let web = self.local_title_with_updated_at(session_id)?;
         let host = self.host_title_with_updated_at(session_id)?;
         let mut title = match (web, host) {
@@ -656,11 +664,7 @@ impl History {
                 }
             }
         }
-        Ok(Summary {
-            messages: messages as u64,
-            title,
-            last_updated: last,
-        })
+        Ok(title)
     }
 
     pub(super) fn local_title_with_updated_at(

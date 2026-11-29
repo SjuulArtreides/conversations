@@ -269,6 +269,9 @@ it("reports an offline destination during a partial copy and allows a fresh atte
 });
 
 it.each([
+  [1_000, 1, 2],
+  [50_000, 9, 3],
+  [199_000, 33, 3],
   [220_000, 36, 3],
   [20 * 1024 * 1024, 3414, 74],
 ])("copies %i bytes in a bounded number of relay round trips", async (size, chunks, trips) => {
@@ -307,14 +310,22 @@ it.each([
       await delay();
       return complete;
     });
-    vi.mocked(hostControl.reopenSession).mockResolvedValue({ delivered: true });
+    let startReceivedAt: number | undefined;
+    vi.mocked(hostControl.reopenSession).mockImplementation(async () => {
+      await delay();
+      startReceivedAt = Date.now();
+      await delay();
+      return { delivered: true };
+    });
     const migration = migrateSession(args);
     await vi.runAllTimersAsync();
     await migration;
     expect(seen.size).toBe(chunks);
     expect(hostControl.exportSessionChunk).toHaveBeenCalledTimes(chunks);
     expect(hostControl.importSessionChunk).toHaveBeenCalledTimes(chunks);
-    expect(Date.now() - began).toBe(trips * 160);
+    expect(hostControl.reopenSession).toHaveBeenCalledTimes(1);
+    expect(startReceivedAt).toBe(began + trips * 160 + 80);
+    expect(Date.now() - began).toBe((trips + 1) * 160);
   } finally {
     vi.useRealTimers();
   }

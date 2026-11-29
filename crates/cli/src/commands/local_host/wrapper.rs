@@ -820,9 +820,9 @@ async fn run_with(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
-    let mut migration_observation = (headless
-        && std::env::var_os(super::migration::START_DIAGNOSTIC).is_some())
-    .then(std::time::Instant::now);
+    let mut migration_observation = std::env::var_os(super::migration::START_DIAGNOSTIC)
+        .is_some()
+        .then(std::time::Instant::now);
     let mut remote_input_lagged = false;
     let mut paired_hangup = false;
     let (code, interrupted) = loop {
@@ -914,7 +914,7 @@ async fn run_with(
             }
         }
     };
-    if headless {
+    if migration_observation.is_some() {
         super::migration::report_start_diagnostic(Err(&super::migration::StartFailure::new(
             &format!("the agent exited during migration startup (exit status {code})"),
         )));

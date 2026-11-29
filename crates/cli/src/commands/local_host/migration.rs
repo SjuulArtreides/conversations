@@ -454,8 +454,7 @@ fn export_at(
             .context("unknown local session")?;
         let bytes = export_native(dir, roots, &local)?;
         let title = History::open(dir)?
-            .summary(session)?
-            .title
+            .session_title(session)?
             .unwrap_or_else(|| "Migrated session".into());
         let manifest = MigrationManifest {
             agent: local.agent,
@@ -663,15 +662,8 @@ fn install(
     if m.agent == AgentKind::OpenCode {
         // Refuse a native collision before invoking a CLI importer that may upsert.
         let db = opencode_db(dir)?;
-        let existing = if db.is_file() {
-            crate::opencode_store::discover(&db)?
-                .into_iter()
-                .find(|r| r.session_id == m.native_id)
-        } else {
-            None
-        };
         ensure!(
-            existing.is_none(),
+            !db.is_file() || crate::opencode_store::find_session(&db, &m.native_id)?.is_none(),
             "OpenCode session already exists on the destination"
         );
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -700,12 +692,9 @@ fn install(
         before_install()?;
         opencode(dir, &args, Some(&cwd))?;
         // Do not launch an unrelated session if an importer assigned a different native identity.
-        let found = crate::opencode_store::discover(&db)?
-            .into_iter()
-            .find(|r| r.session_id == m.native_id)
-            .context(PrivateFailure(
-                "OpenCode did not preserve the imported native identity",
-            ))?;
+        let found = crate::opencode_store::find_session(&db, &m.native_id)?.context(
+            PrivateFailure("OpenCode did not preserve the imported native identity"),
+        )?;
         parsed = crate::opencode_store::parse_session(&found)?;
     } else {
         before_install()?;

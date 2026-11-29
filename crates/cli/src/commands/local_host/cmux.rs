@@ -299,7 +299,11 @@ impl Cmux {
     ) -> Result<Value> {
         let window = self
             .workspace_order()
-            .await?
+            .await
+            .context(NotStarted)
+            .context(super::daemon::PrivateFailure(
+                "cmux could not list workspaces; check the destination host log",
+            ))?
             .into_iter()
             .find(|window| {
                 window
@@ -586,14 +590,20 @@ impl Cmux {
         Ok(())
     }
 
-    pub async fn launch(&self, runtime_dir: &Path, launch: &Launch) -> Result<()> {
-        self.launch_with_authority(runtime_dir, launch, None).await
+    pub async fn launch(
+        &self,
+        runtime_dir: &Path,
+        launch: &Launch,
+        diagnostic: Option<&Path>,
+    ) -> Result<()> {
+        self.launch_with_authority(runtime_dir, launch, diagnostic, None).await
     }
 
     pub(super) async fn launch_with_authority(
         &self,
         runtime_dir: &Path,
         launch: &Launch,
+        diagnostic: Option<&Path>,
         paired: Option<(&super::authz::envelope::Verified, &str)>,
     ) -> Result<()> {
         // Nothing has been sent to cmux until the workspace RPC below: a failure
@@ -619,6 +629,15 @@ impl Cmux {
             "--".into(),
         ];
         argv.extend(launch.command.clone());
+        if let Some(path) = diagnostic {
+            argv.splice(
+                ..0,
+                [
+                    "env".into(),
+                    format!("{}={}", super::migration::START_DIAGNOSTIC, path.display()),
+                ],
+            );
+        }
         if let Some((_, token)) = paired {
             argv.splice(
                 ..0,
@@ -855,7 +874,7 @@ esac
         save_window_tree(dir.path(), Some("host-window"));
         launch.agent = conversations_core::AgentKind::Zsh;
         launch.command = vec!["/bin/zsh".into(), "-ilc".into(), "exit".into()];
-        cmux.launch(dir.path(), &launch).await.unwrap();
+        cmux.launch(dir.path(), &launch, None).await.unwrap();
         let created: Value = serde_json::from_str(
             std::fs::read_to_string(dir.path().join("creates"))
                 .unwrap()
@@ -908,10 +927,33 @@ esac
         let (cmux, launch) = launch_fixture(dir.path());
         for owner in ["restored-window", "moved-window"] {
             save_window_tree(dir.path(), Some(owner));
-            cmux.launch(dir.path(), &launch).await.unwrap();
+            cmux.launch(dir.path(), &launch, None).await.unwrap();
         }
         let creates = std::fs::read_to_string(dir.path().join("creates")).unwrap();
         assert_eq!(creates.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn migration_diagnostic_is_passed_to_the_cmux_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmux, launch) = launch_fixture(dir.path());
+        save_window_tree(dir.path(), Some("host-window"));
+        let diagnostic = dir.path().join("migration 'startup' status");
+        cmux.launch(dir.path(), &launch, Some(&diagnostic))
+            .await
+            .unwrap();
+        let created: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("creates")).unwrap())
+                .unwrap();
+        let assignment = format!(
+            "{}={}",
+            super::super::migration::START_DIAGNOSTIC,
+            diagnostic.display()
+        );
+        assert!(created["initial_command"]
+            .as_str()
+            .unwrap()
+            .contains(&shell_quote(&assignment)));
     }
 
     #[tokio::test]
@@ -919,7 +961,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let (cmux, launch) = launch_fixture(dir.path());
         save_window_tree(dir.path(), None);
-        let error = cmux.launch(dir.path(), &launch).await.unwrap_err();
+        let error = cmux.launch(dir.path(), &launch, None).await.unwrap_err();
         assert!(error.to_string().contains("host workspace"), "{error:#}");
         assert!(!dir.path().join("creates").exists());
     }
@@ -930,7 +972,7 @@ esac
         let (cmux, launch) = launch_fixture(dir.path());
         save_window_tree(dir.path(), Some("host-window"));
         std::fs::write(dir.path().join("disconnect"), "").unwrap();
-        let error = cmux.launch(dir.path(), &launch).await.unwrap_err();
+        let error = cmux.launch(dir.path(), &launch, None).await.unwrap_err();
         assert!(
             error.to_string().contains("creation outcome unknown"),
             "{error:#}"

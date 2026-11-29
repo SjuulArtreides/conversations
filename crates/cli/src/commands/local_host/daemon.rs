@@ -899,7 +899,7 @@ impl Host {
             }
         }
         let _pending = Pending(self, launch.id.clone());
-        let diagnostic = if migration_pending && self.cmux.is_none() {
+        let diagnostic = if migration_pending {
             Some(tempfile::NamedTempFile::new_in(&self.dir)?)
         } else {
             None
@@ -921,10 +921,10 @@ impl Host {
             }
             let result = match paired {
                 Some(paired) => {
-                    cmux.launch_with_authority(&self.dir, &managed_launch, Some(paired))
+                    cmux.launch_with_authority(&self.dir, &managed_launch, None, Some(paired))
                         .await
                 }
-                None => cmux.launch(&self.dir, &managed_launch).await,
+                None => cmux.launch(&self.dir, &managed_launch, diagnostic.as_ref().map(tempfile::NamedTempFile::path)).await,
             };
             if let Err(error) = result {
                 // An RPC that failed may still have created the workspace.
@@ -995,21 +995,42 @@ impl Host {
                 .as_ref()
                 .and_then(|file| super::migration::read_start_diagnostic(file.path()))
         };
+        let wait_for_diagnostic = || async {
+            loop {
+                if let Some(outcome) = start_diagnostic() {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
         let registration = async {
+            tokio::pin!(registration);
             match child.as_mut() {
                 Some(child) => tokio::select! {
                     biased;
-                    registered = registration => Ok(registered),
+                    registered = &mut registration => Ok(registered),
                     exit = child.wait() => {
-                        eprintln!("Terminal wrapper exited before registering: {:?}", exit?);
+                        let status = exit?;
+                        eprintln!("Terminal wrapper session={} exited before registering: {status}", launch.id);
                         if paired.is_some() {
                             return Err(authz::dispatch::EffectUncertain("the terminal wrapper exited before registration was confirmed".into()).into());
                         }
                         Err(match start_diagnostic() {
                             Some(Err(reason)) => reason.into(),
+                            _ if migration_pending => super::migration::StartFailure::new(
+                                &format!("wrapper exited ({status}); see the destination host log")
+                            ).into(),
                             _ => PrivateFailure("the agent exited before the terminal started; check the destination host log").into(),
                         })
                     }
+                },
+                None if diagnostic.is_some() => tokio::select! {
+                    biased;
+                    registered = &mut registration => Ok(registered),
+                    outcome = wait_for_diagnostic() => match outcome {
+                        Err(reason) => Err(reason.into()),
+                        Ok(()) => Ok(registration.await),
+                    },
                 },
                 None => Ok(registration.await),
             }
@@ -1045,38 +1066,20 @@ impl Host {
                     false
                 }
             };
-            if diagnostic.is_some() {
-                // The wrapper checks the real child before affirming startup.
-                // Waiting on our own timer could race a delayed exit report.
-                let verdict = async {
-                    loop {
-                        if let Some(outcome) = start_diagnostic() {
-                            break outcome;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                };
-                match tokio::time::timeout(self.tuning.registration_deadline, verdict).await {
-                    Ok(Ok(())) if self.sessions.lock().unwrap().contains_key(&launch.id) => {}
-                    Ok(Err(reason)) => {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), wait_for_exit).await;
-                        result = Ok(Err(reason.into()));
-                    }
-                    _ => {
-                        result = Ok(Err(uncertain(
-                            "the wrapper did not confirm migration startup",
-                        )))
-                    }
-                }
-            } else if let Ok(reaped) =
-                tokio::time::timeout(super::migration::START_OBSERVATION, wait_for_exit).await
+            // The wrapper checks the child before confirming startup.
+            match tokio::time::timeout(self.tuning.registration_deadline, wait_for_diagnostic())
+                .await
             {
-                let error = if reaped {
-                    PrivateFailure("the agent exited during migration startup").into()
-                } else {
-                    uncertain("the migration terminal disconnected before startup was confirmed")
-                };
-                result = Ok(Err(error));
+                Ok(Ok(())) if self.sessions.lock().unwrap().contains_key(&launch.id) => {}
+                Ok(Err(reason)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), wait_for_exit).await;
+                    result = Ok(Err(reason.into()));
+                }
+                _ => {
+                    result = Ok(Err(uncertain(
+                        "the wrapper did not confirm migration startup",
+                    )))
+                }
             }
         }
         if let Some(mut child) = child {
