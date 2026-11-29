@@ -163,7 +163,7 @@ fn interrupted(error: &anyhow::Error) -> bool {
 
 fn run(dir: &Path, server: &str) -> Result<()> {
     let theme = ColorfulTheme::default();
-    let link = link_available(dir, server);
+    let link = super::authz::passkey::relying_party(server).is_ok();
     loop {
         let mut items = Vec::new();
         if link {
@@ -196,22 +196,6 @@ fn run(dir: &Path, server: &str) -> Result<()> {
     }
 }
 
-/// The passkey setup link works with an HTTPS server, configuring the host's
-/// relying party for it on first use, or with an already configured origin.
-fn link_available(dir: &Path, server: &str) -> bool {
-    let Ok(settings) = super::settings::Settings::load(dir) else {
-        return false;
-    };
-    let Ok(url) = reqwest::Url::parse(server) else {
-        return false;
-    };
-    let origin = url.origin().ascii_serialization();
-    settings.webauthn.origins.contains(&origin)
-        || (url.scheme() == "https"
-            && settings.webauthn.rp_id.is_none()
-            && settings.webauthn.origins.is_empty())
-}
-
 /// The code `/host-link` shows next to a freshly registered device.
 fn device_code(cred_id: &str) -> &str {
     &cred_id[cred_id.len().saturating_sub(12)..]
@@ -219,10 +203,6 @@ fn device_code(cred_id: &str) -> &str {
 
 /// `Ok(true)` once a browser is approved; `Ok(false)` to return to the menu.
 fn setup_link_flow(dir: &Path, server: &str, theme: &ColorfulTheme) -> Result<bool> {
-    let settings = super::settings::Settings::load(dir)?;
-    if settings.webauthn.rp_id.is_none() && settings.webauthn.origins.is_empty() {
-        super::settings::configure_device_passkeys(dir, server)?;
-    }
     let before: Vec<String> = web::pending_devices(dir)?
         .into_iter()
         .map(|p| p.cred_id)

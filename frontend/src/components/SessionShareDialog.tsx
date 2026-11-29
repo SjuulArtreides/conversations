@@ -55,7 +55,7 @@ export function inviteMessage(
     );
   if (url.hostname !== rp && !url.hostname.endsWith(`.${rp}`))
     throw new Error(
-      `The host uses passkey RP ID ${rp} for an invitation on ${url.hostname}. Check webauthn.rp_id and webauthn.origins on the host, then create a fresh invitation.`,
+      `The host uses passkey RP ID ${rp} for an invitation on ${url.hostname}. Update the host and make sure it is connected to this server, then create a fresh invitation.`,
     );
   // Display claims only. Keep the host-issued WebAuthn options intact.
   fragment.set("kind", "invite");

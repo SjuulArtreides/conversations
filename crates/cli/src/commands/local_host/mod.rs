@@ -1017,6 +1017,7 @@ pub fn passkey(global: &GlobalOpts, args: &PasskeyArgs) -> Result<()> {
         match self::request(&dir, ClientMessage::Passkey { request }).await? {
             ServerMessage::Passkey {
                 response: Some(response),
+                server,
                 ..
             } => {
                 println!("{}", serde_json::to_string_pretty(&response)?);
@@ -1028,7 +1029,7 @@ pub fn passkey(global: &GlobalOpts, args: &PasskeyArgs) -> Result<()> {
                     println!(
                             "\nOpen this link in the browser where you want the passkey. Everything after the\n# stays in that browser and is never sent to the server:\n\n  {}\n\nThen approve the registration here: `passkey pending`, `passkey approve <id>`.",
                             authz::passkey::enrollment_link(
-                                &global.server,
+                                server.as_deref().unwrap_or(&global.server),
                                 &authz::attest::descriptor(&dir)?,
                                 challenge,
                                 options,

@@ -260,9 +260,8 @@ export function HostPairing() {
         <ol className="mt-2 list-decimal space-y-1 pl-5">
           <li>
             Run <code>conversations credential descriptor</code> to
-            print the host descriptor, and set <code>webauthn.rp_id</code> and{" "}
-            <code>webauthn.origins</code> in the host settings to include this
-            page ({window.location.origin}).
+            print the host descriptor. The host must be connected to this server
+            ({window.location.origin}).
           </li>
           <li>
             Run <code>conversations host</code>, then{" "}

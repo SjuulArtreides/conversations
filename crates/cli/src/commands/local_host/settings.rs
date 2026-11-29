@@ -311,10 +311,10 @@ fn turn_udp_address(url: &str) -> Result<String> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebauthnSettings {
-    /// Relying party id (a registrable domain such as `conversations.example`).
+    /// Legacy relying party ID, retained for startup diagnostics.
     #[serde(default)]
     pub rp_id: Option<String>,
-    /// Exact origins allowed to run ceremonies, e.g. `https://conversations.example`.
+    /// Legacy allowed origins, retained for startup diagnostics.
     #[serde(default)]
     pub origins: Vec<String>,
 }
@@ -431,31 +431,6 @@ impl Default for LocalPreferences {
         }
     }
 }
-/// Set up the host's first passkey origin only after a local-owner action.
-/// Existing or partially configured policy is never changed here.
-pub(super) fn configure_device_passkeys(dir: &Path, server: &str) -> Result<()> {
-    let url = reqwest::Url::parse(server)?;
-    anyhow::ensure!(
-        url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
-        "Phone setup needs an HTTPS Conversations server."
-    );
-    let host = url
-        .domain()
-        .context("Phone setup needs a server domain.")?
-        .to_owned();
-    let origin = url.origin().ascii_serialization();
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut settings = Settings::load(dir)?;
-    anyhow::ensure!(
-        settings.webauthn.rp_id.is_none() && settings.webauthn.origins.is_empty(),
-        "Passkey settings already exist. Use the configured host and origin."
-    );
-    settings.webauthn.rp_id = Some(host);
-    settings.webauthn.origins = vec![origin];
-    super::authz::passkey::relying_party(&settings)?;
-    settings.save()
-}
-
 pub fn replace_preferences(dir: &Path, preferences: LocalPreferences) -> Result<()> {
     if let Some(colors) = &preferences.inline_code_colors {
         anyhow::ensure!(

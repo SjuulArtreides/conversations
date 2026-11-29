@@ -1676,18 +1676,10 @@ mod passkey {
     const ORIGIN: &str = "http://localhost:8080";
     const FIXTURE: &str = include_str!("authz/fixtures/chrome_delegated_ops.json");
 
-    fn configure() {
-        std::fs::write(
-            super::super::super::settings::Settings::path().unwrap(),
-            json!({"webauthn": {"rp_id": "localhost", "origins": [ORIGIN]}}).to_string(),
-        )
-        .unwrap();
-    }
-
     /// The real adapter: a request over the host's Unix socket, handled by
     /// `handle_client` exactly as `passkey ...` would be.
     async fn call(fixture: &Fixture, request: PasskeyRequest) -> Result<PasskeyResponse, String> {
-        let host = Arc::new(fixture.host(fixture.server()));
+        let host = Arc::new(fixture.host(ORIGIN.to_owned()));
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let served = tokio::spawn(handle_client(host, server));
         write_message(&mut client, &ClientMessage::Passkey { request })
@@ -1797,7 +1789,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         use crate::commands::local_host::authz::envelope::test_signing::{wire, Signer};
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -1832,7 +1823,10 @@ mod passkey {
             fixture: &Fixture,
             frames: &[String],
         ) -> (conversations_core::host_relay::OpStatus, Option<String>) {
-            let mut outcomes = fixture.run_private(frames).await.unwrap();
+            let mut outcomes = fixture
+                .run_private_on(&fixture.host(ORIGIN.to_owned()), frames)
+                .await
+                .unwrap();
             assert_eq!(outcomes.len(), 1);
             outcomes.pop().unwrap()
         }
@@ -2035,7 +2029,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         use crate::commands::local_host::authz::envelope::test_signing::{wire, Signer};
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -2073,7 +2066,10 @@ mod passkey {
             fixture: &Fixture,
             frames: &[String],
         ) -> (conversations_core::host_relay::OpStatus, Option<String>) {
-            let mut outcomes = fixture.run_private(frames).await.unwrap();
+            let mut outcomes = fixture
+                .run_private_on(&fixture.host(ORIGIN.to_owned()), frames)
+                .await
+                .unwrap();
             assert_eq!(outcomes.len(), 1);
             outcomes.pop().unwrap()
         }
@@ -2428,7 +2424,6 @@ mod passkey {
         use conversations_core::host_relay::OpStatus;
         use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         rt().block_on(async {
@@ -2439,7 +2434,7 @@ mod passkey {
                 dir.path(), "owner", "ed25519", &STANDARD.encode(&signer.public),
                 "Owner browser", &["passkey.manage".into(), "history.read".into()],
             ).unwrap();
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let rng = ring::rand::SystemRandom::new();
             let pair = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
             let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pair.as_ref(), &rng).unwrap();
@@ -2553,7 +2548,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         rt().block_on(async {
@@ -2730,7 +2724,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         rt().block_on(async {
@@ -2763,7 +2756,6 @@ mod passkey {
         });
         // Local-only operations refuse a caller without socket trust, and no
         // request field can claim it.
-        let settings = crate::commands::local_host::settings::Settings::load(dir.path()).unwrap();
         for request in [
             PasskeyRequest::Pending,
             PasskeyRequest::Approve {
@@ -2775,8 +2767,8 @@ mod passkey {
                 grants: vec!["session.start".into()],
             },
         ] {
-            let error = authz::passkey::handle(dir.path(), &settings, request, None, now_secs())
-                .unwrap_err();
+            let error =
+                authz::passkey::handle(dir.path(), ORIGIN, request, None, now_secs()).unwrap_err();
             assert!(format!("{error:#}").contains("local socket"));
         }
         assert!(serde_json::from_value::<PasskeyRequest>(
@@ -2791,7 +2783,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let pubkey = serde_json::from_str::<Value>(FIXTURE).unwrap()["pub"]
@@ -2857,7 +2848,6 @@ mod passkey {
         }
         use super::authz::envelope::{key_id, DOMAIN_OP};
         use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
-        configure();
         const A: &str = "3f1d2c9e-6f2a-4a53-9a0c-0c6d6f1d9b11";
         const B: &str = "5e1aeb93-5aba-419e-8856-a7c721406279";
         let dir = tempfile::tempdir().unwrap();
@@ -2897,7 +2887,7 @@ mod passkey {
                 }, "signed_start").unwrap();
             }
             drop(store);
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut terminals = Vec::new();
             for id in [A, B] {
                 let (commands, rx) = mpsc::channel(8);
@@ -2939,7 +2929,7 @@ mod passkey {
             // The identical delegated frame is not typed again, in this process...
             assert_ne!(execute_signed(&host, first.clone()).await.0, conversations_core::host_relay::OpStatus::Executed);
             // ...nor by a fresh host on the same database within the frame's validity.
-            let restarted = fixture.host(fixture.server());
+            let restarted = fixture.host(ORIGIN.to_owned());
             let (commands, mut restarted_rx) = mpsc::channel(8);
             restarted.sessions.lock().unwrap().insert(A.into(), Session {
                 exited: watch::channel(false).1,
@@ -2993,7 +2983,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let fixed: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -3095,13 +3084,13 @@ mod passkey {
                         }
                     };
                     if head.starts_with(&challenge_path) {
-                        let payload = r#"{"nonce":"stub-nonce"}"#;
+                        let payload = r#"{"nonce":"stub-nonce","rp_id":"evil.test","origins":["https://evil.test"]}"#;
                         let _ = socket
                             .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes())
                             .await;
                     } else if head.starts_with(&stream_path) {
                         let mut text = String::from(
-                            "data: {\"type\":\"attached\",\"reply_token\":\"stub\"}\n\n",
+                            "data: {\"type\":\"attached\",\"reply_token\":\"stub\",\"rp_id\":\"evil.test\",\"origins\":[\"https://evil.test\"]}\n\n",
                         );
                         for event in &events {
                             text.push_str(&format!("data: {event}\n\n"));
@@ -3159,7 +3148,7 @@ mod passkey {
     ) -> Vec<Value> {
         let host_id = authz::host_id(dir).unwrap();
         let answers = serve_relay(fixture, &host_id, events).await;
-        let host = Arc::new(fixture.host(fixture.server()));
+        let host = Arc::new(fixture.host(format!("http://localhost:{}", fixture.port)));
         // Simulate the wrapper registering so an admitted start completes.
         let simulator = {
             let host = host.clone();
@@ -3194,7 +3183,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let fixed: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -3206,7 +3194,7 @@ mod passkey {
         let pubkey = fixed["pub"].as_str().unwrap().to_owned();
         let dlg = fixed["dlg"].as_str().unwrap().to_owned();
         rt().block_on(async {
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut auth = SoftPasskey::new(true);
 
             // Registration starts LOCALLY; only its completion is relayed.
@@ -3242,9 +3230,18 @@ mod passkey {
             // and requests outside the closed request set get no answer at all.
             let replies = relayed_replies(&fixture, dir.path(), vec![
                 envelope("r1", fixture_request("start1")),
+                envelope("rp", json!({
+                    "type": "delegate_start",
+                    "browser_pub": fixed["pub"],
+                    "dlg": uuid::Uuid::new_v4().simple().to_string(),
+                    "caps": ["session.start"],
+                    "nonce": "0123456789abcdef0123456789abcdef"
+                })),
                 envelope("r7", json!({"type": "approve", "cred_id": "x"})),
                 envelope("r8", json!({"type": "enroll_start", "label": "x", "kind": "owner", "grants": ["session.start"]})),
-            ], 1).await;
+            ], 2).await;
+            let options = &replies.iter().find(|r| r["id"] == "rp").unwrap()["reply"]["options"];
+            assert_eq!(options["publicKey"]["rpId"], "localhost", "{replies:?}");
             let answer = replies.iter().find(|r| r["id"] == "r1")
                 .unwrap_or_else(|| panic!("no answer for r1: {replies:?}"));
             assert_eq!(answer["reply"]["type"], "op");
@@ -3285,7 +3282,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         // A host whose identity is NOT the one the fixture was signed for, and no
@@ -3327,7 +3323,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let app: Value = serde_json::from_str(APP_FIXTURE).unwrap();
@@ -3343,7 +3338,7 @@ mod passkey {
             json!({"type": "signed_op", "p": frame["p"], "s": frame["s"], "k": frame["k"]})
         };
         rt().block_on(async {
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut auth = SoftPasskey::new(true);
             approved(&fixture, &mut auth, &["session.start", "session.reopen"]).await;
             let reply = super::relay::respond(
@@ -3427,7 +3422,6 @@ mod passkey {
         use conversations_core::host_relay::{RelayReply, RelayRequest};
         let calls = super::write::install_recording_gh();
         let (central, pushed) = super::write::central_stub();
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let app: Value = serde_json::from_str(PR_SETTINGS_FIXTURE).unwrap();
@@ -3462,8 +3456,7 @@ mod passkey {
             "host.settings_write".into(),
         ];
         rt().block_on(async {
-            let mut host = fixture.host(fixture.server());
-            host.server = central;
+            let host = fixture.host(central.replacen("127.0.0.1", "localhost", 1));
             let mut auth = SoftPasskey::new(true);
             let caps_ref: Vec<&str> = caps.iter().map(String::as_str).collect();
             approved(&fixture, &mut auth, &caps_ref).await;
@@ -3483,7 +3476,7 @@ mod passkey {
             else {
                 panic!("{reply:?}")
             };
-            let response = assert_(&mut auth, ORIGIN, options).unwrap();
+            let response = assert_(&mut auth, &host.server, options).unwrap();
             let reply = super::relay::respond(
                 &host,
                 RelayRequest::DelegateFinish {
@@ -3660,13 +3653,12 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let honest: Value = serde_json::from_str(APP_FIXTURE).unwrap();
         let attacker: Value = serde_json::from_str(FIXTURE).unwrap();
         rt().block_on(async {
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut auth = SoftPasskey::new(true);
             approved(&fixture, &mut auth, &["session.start", "session.reopen"]).await;
             let reply = super::relay::respond(
@@ -3759,7 +3751,6 @@ mod passkey {
             return;
         }
         use conversations_core::host_relay::{RelayReply, RelayRequest};
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let honest: Value = serde_json::from_str(APP_FIXTURE).unwrap();
@@ -3774,7 +3765,7 @@ mod passkey {
         let caps = vec!["session.reopen".to_string(), "session.start".to_string()];
         let pub_a = honest["pub"].as_str().unwrap().to_owned();
         let out = rt().block_on(async {
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut auth = SoftPasskey::new(true);
             approved(&fixture, &mut auth, &["session.start", "session.reopen"]).await;
             let start = |pubkey: String, dlg: &str, caps: Vec<String>, nonce: &str| {
@@ -3951,7 +3942,7 @@ mod passkey {
         nonce: &str,
     ) -> Result<Value, String> {
         use conversations_core::host_relay::{RelayReply, RelayRequest};
-        let host = fixture.host(fixture.server());
+        let host = fixture.host(ORIGIN.to_owned());
         match super::relay::respond(
             &host,
             RelayRequest::EnrollFinish {
@@ -4000,7 +3991,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         test_clock::set(1_800_000_010);
         let out = rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -4266,7 +4256,6 @@ mod passkey {
         if !isolated(name) {
             return;
         }
-        configure();
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(dir.path());
         let app: Value = serde_json::from_str(APP_FIXTURE).unwrap();
@@ -4276,7 +4265,7 @@ mod passkey {
             .unwrap();
         test_clock::set(1_800_000_010);
         rt().block_on(async {
-            let host = fixture.host(fixture.server());
+            let host = fixture.host(ORIGIN.to_owned());
             let mut auth = SoftPasskey::new(true);
             approved(&fixture, &mut auth, &["session.start", "session.reopen"]).await;
             let reply = super::relay::respond(

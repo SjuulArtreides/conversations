@@ -163,45 +163,66 @@ pub fn enrollment_link(
     ))
 }
 
-/// Local relying-party policy. Fails closed when unset or malformed.
-pub fn relying_party(settings: &Settings) -> Result<(Webauthn, String)> {
-    let config = &settings.webauthn;
-    let rp_id = config
-        .rp_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .context("passkeys are not configured: set webauthn.rp_id in the local host settings")?;
-    ensure!(
-        !config.origins.is_empty() && config.origins.len() <= 8,
-        "set 1-8 webauthn.origins in the local host settings"
-    );
-    let origins = config
-        .origins
-        .iter()
-        .map(|origin| {
-            let url = Url::parse(origin).with_context(|| format!("invalid origin `{origin}`"))?;
-            let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
-            ensure!(
-                url.scheme() == "https" || (url.scheme() == "http" && local),
-                "origin `{origin}` must be https (or http on localhost)"
-            );
-            ensure!(
-                url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
-                "origin `{origin}` must be a bare origin"
-            );
-            Ok(url)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut builder = WebauthnBuilder::new(rp_id, &origins[0])
+/// The host's locally selected central server is the sole WebAuthn authority.
+pub fn relying_party(server: &str) -> Result<(Webauthn, String)> {
+    super::super::validate_server(server)?;
+    let origin = Url::parse(server)?;
+    let rp_id = origin
+        .domain()
+        .context("Passkeys need a server hostname.")?;
+    let webauthn = WebauthnBuilder::new(rp_id, &origin)
         .map_err(|error| anyhow::anyhow!("invalid relying party: {error}"))?
-        .rp_name("Conversations");
-    for origin in &origins[1..] {
-        builder = builder.append_allowed_origin(origin);
-    }
-    let webauthn = builder
+        .rp_name("Conversations")
         .build()
         .map_err(|error| anyhow::anyhow!("invalid relying party: {error}"))?;
     Ok((webauthn, rp_id.to_owned()))
+}
+
+/// Called once under the runtime lock, before accepting any browser requests.
+pub(in crate::commands::local_host) fn startup(
+    store: &Store,
+    server: &str,
+    settings: Option<&Settings>,
+    mut notices: impl std::io::Write,
+) -> Result<()> {
+    let policy = relying_party(server).ok();
+    let rp_id = policy.as_ref().map(|(_, rp_id)| rp_id.as_str());
+    let origin = policy
+        .as_ref()
+        .map(|(web, _)| web.get_allowed_origins()[0].origin().ascii_serialization());
+    if let Some(settings) = settings {
+        let legacy = &settings.webauthn;
+        if (legacy.rp_id.is_some() || !legacy.origins.is_empty())
+            && (legacy.rp_id.as_deref() != rp_id
+                || legacy.origins.first() != origin.as_ref()
+                || legacy.origins.len() != 1)
+        {
+            let scope = origin.as_deref().unwrap_or("no supported server origin");
+            writeln!(notices, "Ignoring legacy WebAuthn settings. Passkey scope follows the connected server ({scope}).")?;
+        }
+    }
+
+    // A browser already unlocked under a different RP must unlock again.
+    // Keep its passkey, grants and delegation records for the owner.
+    store.conn.execute(
+        "UPDATE delegations SET revoked_at = ?2 WHERE revoked_at IS NULL AND not_after >= ?2
+         AND parent_cred IN (
+            SELECT cred_id FROM credentials WHERE auth = 'passkey'
+            AND (?1 IS NULL OR rp_id IS NOT ?1)
+         )",
+        params![rp_id, super::store::now_secs()],
+    )?;
+    let count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM credentials WHERE auth = 'passkey' AND revoked_at IS NULL
+         AND (?1 IS NULL OR rp_id IS NOT ?1)",
+        [rp_id],
+        |row| row.get(0),
+    )?;
+    if count > 0 {
+        let keys = if count == 1 { "passkey" } else { "passkeys" };
+        writeln!(notices, "{count} approved {keys} do not match this server domain. Enroll and approve new passkeys on the current server. The old credentials are still saved.")?;
+    }
+    Ok(())
 }
 
 /// `base64url(SHA-256(credential id))`: the host's id for a passkey.
@@ -894,12 +915,11 @@ pub fn delegate_finish(
 /// everything else. Blocking SQLite work: call from `spawn_blocking`.
 pub fn handle(
     dir: &Path,
-    settings: &Settings,
+    server: &str,
     request: PasskeyRequest,
     local: Option<&LocalSocket>,
     now: i64,
 ) -> Result<PasskeyResponse> {
-    let (webauthn, rp_id) = relying_party(settings)?;
     let mut store = Store::open(dir)?;
     let require_local = || {
         local
@@ -913,13 +933,17 @@ pub fn handle(
             grants,
         } => {
             require_local()?;
+            let (webauthn, rp_id) = relying_party(server)?;
             enroll_start(&mut store, &webauthn, &rp_id, &label, &kind, &grants, now)
         }
         PasskeyRequest::EnrollFinish {
             challenge,
             response,
             vouch,
-        } => enroll_finish(&mut store, &webauthn, &challenge, &response, vouch, now),
+        } => {
+            let (webauthn, _) = relying_party(server)?;
+            enroll_finish(&mut store, &webauthn, &challenge, &response, vouch, now)
+        }
         PasskeyRequest::Pending => {
             require_local()?;
             pending(&store)
@@ -933,20 +957,26 @@ pub fn handle(
             dlg,
             caps,
             nonce,
-        } => delegate_start(
-            &mut store,
-            &webauthn,
-            &rp_id,
-            &browser_pub,
-            &dlg,
-            &caps,
-            &nonce,
-            now,
-        ),
+        } => {
+            let (webauthn, rp_id) = relying_party(server)?;
+            delegate_start(
+                &mut store,
+                &webauthn,
+                &rp_id,
+                &browser_pub,
+                &dlg,
+                &caps,
+                &nonce,
+                now,
+            )
+        }
         PasskeyRequest::DelegateFinish {
             challenge,
             response,
-        } => delegate_finish(&mut store, &webauthn, &rp_id, &challenge, &response, now),
+        } => {
+            let (webauthn, rp_id) = relying_party(server)?;
+            delegate_finish(&mut store, &webauthn, &rp_id, &challenge, &response, now)
+        }
     }
 }
 
@@ -994,13 +1024,13 @@ fn browser_trust_grants(request: &super::envelope::BrowserTrust) -> Result<(Vec<
 
 pub(in crate::commands::local_host) fn browser_trust(
     dir: &Path,
-    settings: &Settings,
+    server: &str,
     op: &super::envelope::Verified,
 ) -> Result<Value> {
     use super::envelope::{Cap, Operation, HOST_SCOPE};
     use super::store::{current_grant, delegated_parent, same_authority};
 
-    let (webauthn, rp_id) = relying_party(settings)?;
+    let (webauthn, rp_id) = relying_party(server)?;
     let mut store = Store::open(dir)?;
     let now = super::store::now_secs();
     let parent = op
@@ -1168,11 +1198,10 @@ pub(in crate::commands::local_host) fn browser_trust(
 /// narrowed to what the parent holds.
 pub(in crate::commands::local_host) fn handle_channel(
     dir: &Path,
-    settings: &Settings,
+    server: &str,
     request: PasskeyRequest,
     now: i64,
 ) -> Result<PasskeyResponse> {
-    let (webauthn, rp_id) = relying_party(settings)?;
     let mut store = Store::open(dir)?;
     match request {
         PasskeyRequest::EnrollStart {
@@ -1197,6 +1226,7 @@ pub(in crate::commands::local_host) fn handle_channel(
                     parsed.cap.as_str()
                 );
             }
+            let (webauthn, rp_id) = relying_party(server)?;
             enroll_start(&mut store, &webauthn, &rp_id, &label, &kind, &grants, now)
         }
         PasskeyRequest::Pending => pending(&store),

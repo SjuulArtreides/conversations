@@ -423,7 +423,14 @@ pub async fn run(
     // `LaunchUpdate` cannot race it (a signed op may replace the launch block
     // on disk, but the host.env block is separate and never written by the
     // signed path). The web block rides the same read.
-    let (launch_env, web_settings) = match super::settings::Settings::load(dir) {
+    let settings = super::settings::Settings::load(dir);
+    authz::passkey::startup(
+        &authz::store::Store::open(dir)?,
+        &global.server,
+        settings.as_ref().ok(),
+        std::io::stderr().lock(),
+    )?;
+    let (launch_env, web_settings) = match settings {
         Ok(settings) => (LaunchEnv::from_settings(&settings.host_env), settings.web),
         Err(error) => {
             eprintln!(
@@ -1249,11 +1256,11 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
             // owner-only Unix socket. No field of the request can assert it.
             let local = authz::passkey::LocalSocket::from_unix_socket(&socket);
             let dir = host.dir.clone();
+            let server = host.server.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                let settings = super::settings::Settings::load(&dir)?;
                 authz::passkey::handle(
                     &dir,
-                    &settings,
+                    &server,
                     request,
                     Some(&local),
                     authz::store::now_secs(),
@@ -1264,10 +1271,12 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                 Ok(response) => ServerMessage::Passkey {
                     response: Some(response),
                     error: None,
+                    server: Some(host.server.clone()),
                 },
                 Err(error) => ServerMessage::Passkey {
                     response: None,
                     error: Some(format!("{error:#}")),
+                    server: None,
                 },
             };
             return write_message(&mut socket, &reply).await;
@@ -3126,10 +3135,10 @@ pub(super) async fn execute_signed(
         | authz::envelope::Operation::BrowserTrustFinish { .. } => {
             let dir = host.dir.clone();
             let op = op.clone();
+            let server = host.server.clone();
             tokio::task::spawn_blocking(move || {
                 authz::dispatch::begin(&dir, &op)?;
-                let settings = super::settings::Settings::load(&dir)?;
-                let value = authz::passkey::browser_trust(&dir, &settings, &op)?;
+                let value = authz::passkey::browser_trust(&dir, &server, &op)?;
                 Ok(serde_json::to_string(&value)?)
             })
             .await
@@ -3781,9 +3790,9 @@ async fn passkey_channel(
 ) -> Result<authz::passkey::PasskeyResponse> {
     authz::dispatch::begin(&host.dir, op)?;
     let dir = host.dir.clone();
+    let server = host.server.clone();
     tokio::task::spawn_blocking(move || {
-        let settings = super::settings::Settings::load(&dir)?;
-        authz::passkey::handle_channel(&dir, &settings, request, authz::store::now_secs())
+        authz::passkey::handle_channel(&dir, &server, request, authz::store::now_secs())
     })
     .await?
 }
