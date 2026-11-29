@@ -402,6 +402,34 @@ fn export_native(dir: &Path, roots: &NativeRoots, session: &LocalSession) -> Res
     }
 }
 
+fn snapshot(
+    dir: &Path,
+    roots: &NativeRoots,
+    session: &str,
+) -> Result<(MigrationManifest, Vec<u8>)> {
+    let local = Store::open(dir)?
+        .session(session)?
+        .context("unknown local session")?;
+    let bytes = export_native(dir, roots, &local)?;
+    let title = History::open(dir)?
+        .session_title(session)?
+        .unwrap_or_else(|| "Migrated session".into());
+    let manifest = MigrationManifest {
+        agent: local.agent,
+        native_id: local
+            .resume_id
+            .context(PrivateFailure("missing native identity"))?,
+        title: title.chars().take(240).collect(),
+        size: bytes.len() as u64,
+        sha256: digest(&bytes),
+    };
+    ensure!(
+        valid_manifest(&manifest),
+        PrivateFailure("unsupported native snapshot")
+    );
+    Ok((manifest, bytes))
+}
+
 pub(super) fn export(
     dir: &Path,
     kid: &str,
@@ -449,26 +477,7 @@ fn export_at(
             count < MAX_TRANSFERS,
             PrivateFailure("too many migration snapshots; retry after they expire")
         );
-        let local = Store::open(dir)?
-            .session(session)?
-            .context("unknown local session")?;
-        let bytes = export_native(dir, roots, &local)?;
-        let title = History::open(dir)?
-            .session_title(session)?
-            .unwrap_or_else(|| "Migrated session".into());
-        let manifest = MigrationManifest {
-            agent: local.agent,
-            native_id: local
-                .resume_id
-                .context(PrivateFailure("missing native identity"))?,
-            title: title.chars().take(240).collect(),
-            size: bytes.len() as u64,
-            sha256: digest(&bytes),
-        };
-        ensure!(
-            valid_manifest(&manifest),
-            PrivateFailure("unsupported native snapshot")
-        );
+        let (manifest, bytes) = snapshot(dir, roots, session)?;
         tx.execute(
             "INSERT INTO exports(kid,id,session,manifest,data,created) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -641,6 +650,14 @@ fn install(
     before_install: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let m = &input.manifest;
+    ensure!(
+        bytes.len() as u64 == m.size,
+        PrivateFailure("migration length mismatch")
+    );
+    ensure!(
+        digest(bytes) == m.sha256,
+        PrivateFailure("migration checksum mismatch")
+    );
     let cwd = destination_folder(&input.cwd, dirs::home_dir().as_deref())?.canonicalize()?;
     let mut parsed = validate_native(m.agent, &m.native_id, bytes)?;
     let mut store = Store::open(dir)?;
@@ -871,11 +888,6 @@ fn import_at(
         for chunk in stmt.query_map(params![kid, input.transfer], |r| r.get::<_, Vec<u8>>(0))? {
             data.extend(chunk?);
         }
-    }
-    if digest(&data) != input.manifest.sha256 {
-        let error = anyhow::Error::new(PrivateFailure("migration checksum mismatch"));
-        log_import_failure(input, &error);
-        return Err(error);
     }
     if let Err(error) = install(dir, roots, input, &data, before_install) {
         log_import_failure(input, &error);
@@ -1125,6 +1137,17 @@ mod tests {
             offset: 1,
             b64: B64.encode(&bytes[..10]),
         };
+        let target_roots = roots(target.path());
+        for (bad_bytes, expected) in [
+            (&bytes[..bytes.len() - 1], "migration length mismatch"),
+            (&vec![b'x'; bytes.len()][..], "migration checksum mismatch"),
+        ] {
+            let error = install(target.path(), &target_roots, &input, bad_bytes, || {
+                panic!("invalid snapshot reached the install effect")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
         assert!(!import_at(
             target.path(),
             &roots(target.path()),
@@ -1180,7 +1203,6 @@ mod tests {
             .session(&input.destination)
             .unwrap()
             .is_none());
-        let target_roots = roots(target.path());
         let cwd = target.path().canonicalize().unwrap();
         let relocated = relocated(AgentKind::Claude, &bytes, &cwd).unwrap();
         install_jsonl(&target_roots, &input.manifest, &relocated, &cwd).unwrap();
