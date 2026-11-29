@@ -114,6 +114,8 @@ export interface SessionEntry {
   messages: number;
   last_activity: string | null;
   running: boolean;
+  can_write?: boolean;
+  headless?: boolean;
   readiness?: AgentReadiness;
   paired_source?: { host_id: string; session_id: string } | null;
   prs?: string[];
@@ -1217,33 +1219,40 @@ export function sessionListing(
 ): PrivateChannel["sessionsList"] {
   let listOp: OperationName = "sessions.list.with_origin";
   let readiness = true;
+  let terminalFit = true;
   return async (after = null, limit = 50, running_only = false) => {
     const args = { after, limit, ...(running_only ? { running_only } : {}) };
-    const read = () =>
-      operation(listOp, HOST_SCOPE, {
+    for (;;) {
+      const answer = await operation(listOp, HOST_SCOPE, {
         ...args,
         ...(readiness ? { readiness: true } : {}),
+        ...(terminalFit ? { terminal_fit: true } : {}),
       });
-    let answer = await read();
-    if (
-      listOp === "sessions.list.with_origin" &&
-      answer.status === "refused" &&
-      answer.detail === "unknown operation"
-    ) {
-      listOp = "sessions.list";
-      answer = await read();
+      if (answer.status === "refused") {
+        if (
+          listOp === "sessions.list.with_origin" &&
+          answer.detail === "unknown operation"
+        ) {
+          listOp = "sessions.list";
+          continue;
+        }
+        if (
+          terminalFit &&
+          answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")
+        ) {
+          terminalFit = false;
+          continue;
+        }
+        if (
+          readiness &&
+          answer.detail?.startsWith("malformed operation: unknown field `readiness`")
+        ) {
+          readiness = false;
+          continue;
+        }
+      }
+      return answer;
     }
-    if (
-      readiness &&
-      answer.status === "refused" &&
-      answer.detail?.startsWith(
-        "malformed operation: unknown field `readiness`",
-      )
-    ) {
-      readiness = false;
-      return read();
-    }
-    return answer;
   };
 }
 
@@ -1364,6 +1373,8 @@ export function checkBody(body: unknown): ReplyBody | null {
           resume_mode: s.resume_mode,
           readiness: s.readiness,
           paired_source: s.paired_source,
+          can_write: s.can_write,
+          headless: s.headless,
         },
         [
           "id",
@@ -1378,6 +1389,8 @@ export function checkBody(body: unknown): ReplyBody | null {
           "resume_mode",
           "readiness",
           "paired_source",
+          "can_write",
+          "headless",
         ],
       );
       if (s.paired_source != null) {
@@ -1398,6 +1411,8 @@ export function checkBody(body: unknown): ReplyBody | null {
         !count(s.messages) ||
         (s.last_activity !== null && typeof s.last_activity !== "string") ||
         typeof s.running !== "boolean" ||
+        (s.can_write !== undefined && typeof s.can_write !== "boolean") ||
+        (s.headless !== undefined && typeof s.headless !== "boolean") ||
         (s.readiness !== undefined &&
           ![
             "unknown",

@@ -9,7 +9,8 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useLocation } from "react-router-dom";
+import { Route, Routes, useLocation } from "react-router-dom";
+import { PrivateSessionView } from "@/routes/PrivateSessions";
 import { renderWithProviders } from "@/test/utils";
 import { api } from "@/lib/api";
 import { HostControlError } from "@/lib/hostControl";
@@ -264,6 +265,8 @@ const {
   mockCtrlClose,
   mockRepaintLive,
   mockResizeLive,
+  mockFitInteraction,
+  mockPrivateSessionListing,
   mockPasteImage,
   mockSendFiles,
   mockUnlockAgain,
@@ -282,6 +285,8 @@ const {
   mockCtrlClose: vi.fn(),
   mockRepaintLive: vi.fn().mockResolvedValue({ delivered: true }),
   mockResizeLive: vi.fn().mockResolvedValue({ delivered: true }),
+  mockFitInteraction: vi.fn(),
+  mockPrivateSessionListing: vi.fn().mockResolvedValue([]),
   mockPasteImage: vi.fn().mockResolvedValue(undefined),
   // The fullscreen Linear rail reads this; default empty so it renders nothing
   // (every other test). The rail-specific test overrides it per-case.
@@ -340,6 +345,8 @@ vi.mock("@/lib/hostControl", async () => {
       // The signed path has no `{delivered:false}`: a host that cannot act
       // rejects, and the component reports that.
       resizeSession: async (...args: unknown[]) => {
+        const fit = args[4] as { interaction_ms?: number } | undefined;
+        if (fit?.interaction_ms !== undefined) mockFitInteraction(fit.interaction_ms);
         const result = await mockResizeLive(...args.slice(0, 3));
         if (result?.delivered === false)
           throw new Error("No CLI host attached");
@@ -347,11 +354,11 @@ vi.mock("@/lib/hostControl", async () => {
       repaintSession: (...args: unknown[]) => mockRepaintLive(...args),
       pasteImage: (...args: unknown[]) => mockPasteImage(...args),
       sendFiles: (...args: unknown[]) => mockSendFiles(...args),
-      // Private metadata reads: only Linear lists are exercised here; they
-      // are served from the same fixture mock as the old central list.
+      // The private route and rails read these from the host channel.
       privateRead: async (
         _hostId: string,
         read: (channel: {
+          sessionsList: () => Promise<unknown>;
           operation: (
             op: string,
             session: string,
@@ -360,7 +367,14 @@ vi.mock("@/lib/hostControl", async () => {
         }) => Promise<unknown>,
       ) =>
         read({
+          sessionsList: async () => ({
+            status: "executed",
+            body: { kind: "sessions", sessions: await mockPrivateSessionListing(), next: null },
+          }),
           operation: async (op: string, session: string, _args: unknown) => {
+            if (op === "session.project.get") {
+              return { status: "executed", body: { kind: "project_membership", project_id: null } };
+            }
             if (op === "linear.list") {
               return {
                 status: "executed",
@@ -448,6 +462,7 @@ const mockOpenPrivatePty = vi.fn(
     capturedHandlers = handlers;
     capturedSignal = signal ?? null;
     // Private subscribe success is the replay boundary — see `openPrivatePty`.
+    handlers.onAttachment?.(true);
     handlers.onOpen?.();
     handlers.onReplayComplete?.();
     return makeController(neverClosed());
@@ -473,6 +488,7 @@ function holdReplay() {
   mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers, signal) => {
     capturedHandlers = handlers;
     capturedSignal = signal ?? null;
+    handlers.onAttachment?.(true);
     handlers.onOpen?.();
     return makeController(neverClosed());
   });
@@ -514,12 +530,12 @@ function measureTerminal({
   renderedWidth?: number;
   renderedHeight?: number;
   contentHeight?: number;
-}) {
+}, scope: Pick<typeof screen, "getByTestId"> = screen) {
   const term = vi.mocked(XtermTerminal).mock.results.at(-1)?.value as {
     element?: HTMLElement;
   };
-  const grid = screen.getByTestId("live-terminal-grid");
-  const box = screen.getByTestId("live-terminal-screen");
+  const grid = scope.getByTestId("live-terminal-grid");
+  const box = scope.getByTestId("live-terminal-screen");
   const define = (el: object, prop: string, value: number) =>
     Object.defineProperty(el, prop, { configurable: true, value });
   Object.defineProperty(term, "element", { configurable: true, value: grid });
@@ -609,10 +625,13 @@ it("the animation clock honors cancellation during the current frame", () => {
 });
 
 beforeEach(() => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   vi.clearAllMocks();
   // clearAllMocks wipes call history but keeps implementations, so restore the
   // empty-rail defaults a per-case override may have left behind.
   mockListSessionLinearDocs.mockResolvedValue([]);
+  mockResizeLive.mockReset().mockResolvedValue({ delivered: true });
+  mockPrivateSessionListing.mockResolvedValue([]);
   mockListSessionPrs.mockResolvedValue([]);
   mockListPrComments.mockResolvedValue([]);
   mockLoadTerminalSnapshot.mockResolvedValue(null);
@@ -1406,7 +1425,8 @@ describe("LiveTerminal", () => {
 
   it("calls onEnded when the PTY stream ends with eof", async () => {
     mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers) => {
-      handlers.onOpen?.();
+      handlers.onAttachment?.(true);
+    handlers.onOpen?.();
       return makeController(Promise.resolve({ reason: "eof" }));
     });
     const onEnded = vi.fn();
@@ -1441,7 +1461,8 @@ describe("LiveTerminal", () => {
       // A clean close (`closed` resolves eof) means the host ended the stream
       // (the agent exited / channel closed) — terminal, so do not reconnect.
       mockOpenPrivatePty.mockImplementationOnce((_host, _id, handlers) => {
-        handlers.onOpen?.();
+        handlers.onAttachment?.(true);
+    handlers.onOpen?.();
         return makeController(Promise.resolve({ reason: "eof" }));
       });
 
@@ -4113,6 +4134,247 @@ describe("LiveTerminal", () => {
   });
 });
 
+function fitSession(id: string, headless: boolean | null = true) {
+  return { id, headless: headless ?? undefined, running: true, agent: "claude", cwd: "/work",
+    title: null, messages: 1, last_activity: null };
+}
+
+describe("LiveTerminal automatic grid fitting", () => {
+  function openViewer(id: string, width: number, options: {
+    height?: number;
+    headless?: boolean | null;
+    writable?: boolean | null;
+    newSession?: boolean;
+    top?: number;
+    fullscreen?: boolean;
+  } = {}) {
+    const hostWrite = options.writable === undefined ? true : options.writable;
+    const result = render(
+      <LiveTerminal id={id} privateHostId="host" viewerCanWrite={hostWrite !== false}
+        autoFitCanWrite={hostWrite} privateSessions={[fitSession(id, options.headless)]} />,
+      {
+        route: options.fullscreen
+          ? `/private/${id}?fullscreen=1`
+          : { pathname: `/private/${id}`, state: options.newSession ? { fitNewSession: id } : null },
+      },
+    );
+    const scope = within(result.container);
+    const { box, grid } = measureTerminal({
+      viewportWidth: width, viewportHeight: options.height ?? 600,
+    }, scope);
+    vi.spyOn(box, "getBoundingClientRect").mockReturnValue({ left: 0, top: options.top ?? 0 } as DOMRect);
+    const handlers = capturedHandlers!;
+    const source = (cols: number, rows: number) => {
+      Object.defineProperty(grid, "offsetWidth", { configurable: true, value: cols * 8 });
+      Object.defineProperty(grid, "offsetHeight", { configurable: true, value: rows * 16 });
+      act(() => handlers.onFrame(cols, rows, makeBytes([65])));
+    };
+    source(80, 24);
+    return { box, handlers, source };
+  }
+
+  async function waitForScheduledFit() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+    });
+  }
+
+  it("uses all 1240 available pixels even when the handoff needs fewer rows", async () => {
+    vi.stubGlobal("innerHeight", 444);
+    try {
+      const viewer = openViewer("handoff", 1240, { top: 80 });
+      await waitFor(() => expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("handoff", 155, 22));
+      viewer.source(155, 22);
+      await waitFor(() => expect(mockResize).toHaveBeenLastCalledWith(155, 22));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([false, true])("uses the private route's effective write grant (%s)", async (can_write) => {
+    const id = "granted";
+    mockPrivateSessionListing.mockResolvedValue([{ ...fitSession(id), reopenable: true, can_write }]);
+    render(
+      <Routes><Route path="/private/:id" element={<PrivateSessionView />} /></Routes>,
+      { route: `/private/${id}?host=host` },
+    );
+    await screen.findByTestId("live-terminal-screen");
+    measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
+    act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
+    await waitForScheduledFit();
+    if (can_write) {
+      expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith(id, 125, 47);
+    } else {
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    }
+  });
+
+  it("stops the scheduled fit on terminal disconnect", async () => {
+    const viewer = openViewer("detached", 1000);
+    await waitFor(() => expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument());
+    act(() => viewer.handlers.onAttachment?.(false));
+    await waitForScheduledFit();
+    expect(mockResizeLive).not.toHaveBeenCalled();
+    act(() => viewer.handlers.onAttachment?.(true));
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("detached", 125, 47));
+  });
+
+  it.each([
+    ["local pane", false, true, 0],
+    ["older host opened directly", null, false, 0],
+    ["older host browser New session", null, true, 1],
+  ] as const)("fits only when eligible: %s", async (_label, headless, newSession, requests) => {
+    openViewer("fit-policy", 1000, { headless, newSession, writable: headless === null ? null : true });
+    await waitForScheduledFit();
+    expect(mockResizeLive).toHaveBeenCalledTimes(requests);
+    expect(mockFitInteraction).not.toHaveBeenCalled();
+  });
+
+  it("does not claim or resize from a background tab", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      openViewer("background", 1000);
+      await waitForScheduledFit();
+      expect(mockResizeLive).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("background", 125, 47));
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("follows the width left by the pull request rail when it opens and closes", async () => {
+    let layoutChanged: ResizeObserverCallback | undefined;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { layoutChanged = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const collapsed = "Expand pull requests";
+    localStorage.setItem("conversations.prRailCollapsed", "true");
+    mockPrivatePrCacheRead.mockResolvedValue({
+      prs: [{
+        url: "https://github.com/acme/widgets/pull/757",
+        owner: "acme",
+        repo: "widgets",
+        number: 757,
+        status: null,
+      }],
+      comments: [],
+    });
+    try {
+      const viewer = openViewer("rail", 1240);
+      const toggle = await screen.findByRole("button", { name: collapsed });
+      const rail = toggle.closest("aside");
+      // jsdom does not resolve Tailwind layout. Project the rail's actual width
+      // classes into the viewport metrics a browser layout would expose.
+      Object.defineProperty(viewer.box, "clientWidth", {
+        configurable: true,
+        get: () => 1288 - (rail?.classList.contains("w-60") ? 252 : 48),
+      });
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("rail", 155, 47));
+      viewer.source(155, 47);
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      act(() => layoutChanged?.([], {} as ResizeObserver));
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("rail", 129, 47));
+      viewer.source(129, 47);
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      act(() => layoutChanged?.([], {} as ResizeObserver));
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("rail", 155, 47));
+      expect(mockResizeLive).toHaveBeenCalledTimes(3);
+    } finally {
+      localStorage.removeItem("conversations.prRailCollapsed");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("coalesces a resize burst, caps the send rate and keeps only one request in flight", async () => {
+    const sends: number[] = [];
+    let release: (() => void) | undefined;
+    mockResizeLive.mockImplementation((_id, _cols, _rows) => {
+      sends.push(performance.now());
+      if (sends.length === 2) {
+        return new Promise<{ delivered: boolean }>((resolve) => {
+          release = () => resolve({ delivered: true });
+        });
+      }
+      return Promise.resolve({ delivered: true });
+    });
+    const viewer = openViewer("burst", 800);
+    const resize = (width: number) => {
+      Object.defineProperty(viewer.box, "clientWidth", { configurable: true, value: width });
+      act(() => window.dispatchEvent(new Event("resize")));
+    };
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+    for (let width = 808; width <= 960; width += 8) resize(width);
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(2));
+    expect(mockResizeLive).toHaveBeenLastCalledWith("burst", 120, 47);
+    for (let width = 968; width <= 1240; width += 8) resize(width);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+    expect(mockResizeLive).toHaveBeenCalledTimes(2);
+    await act(async () => release?.());
+    await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("burst", 155, 47));
+    expect(mockResizeLive).toHaveBeenCalledTimes(3);
+    for (const time of sends) {
+      expect(sends.filter((send) => send >= time && send < time + 1000).length).toBeLessThanOrEqual(4);
+    }
+    expect(sends[1] - sends[0]).toBeGreaterThanOrEqual(245);
+  });
+
+  it("follows a keyboard and browser zoom shrinking the visual viewport", async () => {
+    const visual = Object.assign(new EventTarget(), {
+      width: 1200, height: 800, offsetLeft: 0, offsetTop: 0,
+    });
+    vi.stubGlobal("visualViewport", visual);
+    try {
+      const viewer = openViewer("keyboard", 800, { fullscreen: true, height: 720 });
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("keyboard", 100, 45));
+      viewer.source(100, 45);
+      Object.assign(visual, { width: 640, height: 320 });
+      act(() => visual.dispatchEvent(new Event("resize")));
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("keyboard", 80, 20));
+      viewer.source(80, 20);
+      Object.assign(visual, { width: 1200, height: 800 });
+      act(() => visual.dispatchEvent(new Event("resize")));
+      await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("keyboard", 100, 45));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("fits phone first, then desktop, then the phone when it is used again", async () => {
+    const phone = openViewer("two", 400);
+    await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("two", 50, 47));
+    phone.source(50, 47);
+    const desktop = openViewer("two", 1240);
+    desktop.source(50, 47);
+    await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("two", 155, 47));
+    desktop.source(155, 47);
+    phone.source(155, 47);
+    fireEvent.pointerDown(phone.box);
+    await waitFor(() => expect(mockResizeLive).toHaveBeenLastCalledWith("two", 50, 47));
+    const interactions = mockFitInteraction.mock.calls.map(([time]) => time);
+    expect(interactions).toHaveLength(3);
+    expect(interactions[0]).toBeLessThan(interactions[1]);
+    expect(interactions[1]).toBeLessThan(interactions[2]);
+  });
+
+  it("records the last interaction when two viewers open together", async () => {
+    const phone = openViewer("together", 400);
+    openViewer("together", 1240);
+    fireEvent.pointerDown(phone.box);
+    await waitFor(() => expect(mockFitInteraction).toHaveBeenCalledTimes(2));
+    const requests = mockFitInteraction.mock.calls.map(([time], index) => ({
+      time, cols: mockResizeLive.mock.calls[index][1],
+    }));
+    expect(requests.sort((a, b) => b.time - a.time)[0].cols).toBe(50);
+  });
+
+});
+
 // Touch-device behaviour is gated on `navigator.maxTouchPoints`; drive it here.
 describe("LiveTerminal (touch device)", () => {
   let original: PropertyDescriptor | undefined;
@@ -6019,6 +6281,59 @@ describe("LiveTerminal scaling controls", () => {
         await Promise.resolve();
       });
   }
+
+  it.each(["manual first", "automatic first"])(
+    "keeps the explicit resize and its confirmation when %s",
+    async (order) => {
+      const automaticFirst = order === "automatic first";
+      function Viewer() {
+        const [canFit, setCanFit] = React.useState(automaticFirst);
+        return (
+          <>
+            <button onClick={() => setCanFit(true)}>Report write access</button>
+            <LiveTerminal
+              id="priority"
+              privateHostId="host"
+              viewerCanWrite
+              autoFitCanWrite={canFit}
+              privateSessions={[fitSession("priority")]}
+            />
+          </>
+        );
+      }
+
+      render(<Viewer />);
+      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, makeBytes([65])));
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      const answer = deferResize();
+      if (automaticFirst) {
+        await waitFor(() =>
+          expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("priority", 100, 47),
+        );
+      }
+
+      measureTerminal({ viewportWidth: 1000, viewportHeight: 600 });
+      await fitGridFromMenu();
+      if (!automaticFirst) {
+        expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("priority", 125, 47);
+        fireEvent.click(screen.getByRole("button", { name: "Report write access" }));
+      }
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      });
+      expect(mockResizeLive).toHaveBeenCalledTimes(1);
+      await answer(true);
+      await waitFor(() =>
+        expect(mockResizeLive).toHaveBeenLastCalledWith("priority", 125, 47),
+      );
+      act(() => capturedHandlers?.onFrame(125, 47, makeBytes([66])));
+      expect(await screen.findByText("Terminal is now 125×47.")).toBeInTheDocument();
+      expect(mockResizeLive).toHaveBeenCalledTimes(automaticFirst ? 2 : 1);
+    },
+  );
 
   it("changes the grid without switching zoom on", async () => {
     render(

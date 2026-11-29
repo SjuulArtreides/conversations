@@ -2014,6 +2014,24 @@ impl Store {
         Ok(Some(delivered))
     }
 
+    pub(in crate::commands::local_host) fn session_can_write(
+        &mut self,
+        op: &Verified,
+        session: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let mut probe = op.clone();
+        probe.op = Operation::SessionResize {
+            session: session.to_owned(),
+            ch: String::new(),
+            seq: 0,
+            cols: 80,
+            rows: 24,
+            interaction_ms: None,
+        };
+        Ok(current(&self.conn.transaction()?, &probe, now)?.is_ok())
+    }
+
     /// The local sessions `op` (a listing) may read now, newest first, after the
     /// keyset cursor `after` (`<created_at>:<session id>`), at most `limit`, and
     /// the cursor of the last one when more follow. Each session is authorized

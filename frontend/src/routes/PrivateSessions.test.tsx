@@ -273,6 +273,23 @@ const view = () =>
     { route: `/private/${SESSION}` },
   );
 
+it.each([false, true])("uses effective session write access (%s) for terminal fitting", async (can_write) => {
+  listed = [{
+    id: SESSION,
+    agent: "claude",
+    cwd: "/work",
+    title: null,
+    messages: 1,
+    last_activity: null,
+    running: true,
+    reopenable: true,
+    can_write,
+  }];
+  view();
+  await screen.findByTestId("live-terminal");
+  expect(terminalProps.at(-1)?.autoFitCanWrite).toBe(can_write);
+});
+
 describe("private session list", () => {
   it("lists what the host says this browser may read", async () => {
     renderWithProviders(<PrivateSessionList />);

@@ -1602,13 +1602,17 @@ async fn read(
 ) -> ReadOutcome {
     let cwd = host.cwd.clone();
     let dir = host.dir.clone();
-    let (running, readiness, screens) = {
+    let (running, readiness, headless, screens) = {
         let sessions = host.sessions.lock().unwrap();
         (
             sessions.keys().cloned().collect::<Vec<_>>(),
             sessions
                 .iter()
                 .map(|(id, session)| (id.clone(), *session.readiness.lock().unwrap()))
+                .collect::<std::collections::HashMap<_, _>>(),
+            sessions
+                .iter()
+                .map(|(id, session)| (id.clone(), !session.registration.local_terminal))
                 .collect::<std::collections::HashMap<_, _>>(),
             sessions
                 .iter()
@@ -1631,7 +1635,17 @@ async fn read(
         if let Some((ReplyBody::Sessions { sessions, .. }, op)) = &mut result.2 {
             attach_readiness(sessions, op, &readiness);
             let history = History::open(&dir)?;
+            let include_fit = matches!(
+                op.op,
+                Operation::SessionsList {
+                    terminal_fit: true,
+                    ..
+                }
+            );
             for session in sessions {
+                if include_fit {
+                    session.headless = headless.get(&session.id).copied();
+                }
                 if session.agent != "zsh"
                     || session.prs.len() >= conversations_core::terminal_prs::MAX_TERMINAL_PR_URLS
                 {
@@ -1834,6 +1848,7 @@ fn answer_read(
             running_only,
             paired_source,
             include_paired_origin,
+            terminal_fit,
             ..
         } => {
             let (listed, next) = Store::open(dir)?.readable_sessions(
@@ -1844,7 +1859,7 @@ fn answer_read(
                 running_only.then_some(running),
             )?;
             let history = History::open(dir)?;
-            let store = Store::open(dir)?;
+            let mut store = Store::open(dir)?;
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
@@ -1860,6 +1875,12 @@ fn answer_read(
                 };
                 sessions.push(SessionEntry {
                     readiness: None,
+                    headless: None,
+                    can_write: if *terminal_fit {
+                        Some(store.session_can_write(op, &row.session_id, now)?)
+                    } else {
+                        None
+                    },
                     running: running.contains(&row.session_id),
                     reopenable: if paired_source.is_none() {
                         Some(store.can_reopen_import(&row.session_id)?)
@@ -4140,6 +4161,35 @@ mod tests {
                 wire.get("readiness").and_then(serde_json::Value::as_str),
                 include.then_some("working")
             );
+        }
+    }
+
+    #[test]
+    fn private_listing_reports_effective_session_write() {
+        let now = authz::store::now_secs();
+        let signer = Signer::new();
+        let write = format!("session.write:{SESSION}");
+        for (grants, want) in [
+            (vec!["history.read"], false),
+            (vec!["history.read", write.as_str()], true),
+        ] {
+            let dir = host(&signer, &grants);
+            let request = op(
+                dir.path(),
+                &signer,
+                "sessions.list",
+                "host",
+                r#"{"after":null,"limit":50,"terminal_fit":true}"#,
+                now,
+            );
+            let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) =
+                read_now(dir.path(), &request, &[SESSION.to_owned()], now).unwrap()
+            else {
+                panic!("expected private session list");
+            };
+            let entry = sessions.iter().find(|entry| entry.id == SESSION).unwrap();
+            assert_eq!(entry.reopenable, Some(true));
+            assert_eq!(entry.can_write, Some(want));
         }
     }
 

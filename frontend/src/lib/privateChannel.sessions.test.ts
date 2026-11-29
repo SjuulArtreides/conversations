@@ -57,34 +57,39 @@ it.each([null, false, 3, "finished", {}, ["ready"]])(
 );
 
 it("validates the opted-in origin fields", () => {
-  expect(() => checkBody(body({ paired_source: { host_id: "host" } }))).toThrow();
-  expect(() => checkBody(body({ paired_source: { host_id: 1, session_id: "s" } }))).toThrow();
+  expect(() =>
+    checkBody(body({ paired_source: { host_id: "host" } })),
+  ).toThrow();
+  expect(() =>
+    checkBody(body({ paired_source: { host_id: 1, session_id: "s" } })),
+  ).toThrow();
 });
 
-it("negotiates origin and readiness with old hosts", async () => {
+it("negotiates origin, readiness and terminal fit with old hosts", async () => {
   const calls: unknown[] = [];
   const operation: PrivateChannel["operation"] = async (op, _session, args) => {
     calls.push([op, args]);
-    if (op === "sessions.list.with_origin") {
-      return { status: "refused", detail: "unknown operation", body: null };
-    }
-    if (args?.readiness) {
-      return {
-        status: "refused",
-        detail: "malformed operation: unknown field `readiness`",
-        body: null,
-      };
-    }
-    return { status: "executed", detail: null, body: null };
+    const detail =
+      op === "sessions.list.with_origin"
+        ? "unknown operation"
+        : args?.readiness
+          ? "malformed operation: unknown field `readiness`"
+          : args?.terminal_fit
+            ? "malformed operation: unknown field `terminal_fit`"
+            : null;
+    return { status: detail ? "refused" : "executed", detail, body: null };
   };
   const list = sessionListing(operation);
   await list(null, 50, true);
   await list("next", 50, true);
+  const args = { after: null, limit: 50, running_only: true };
+  const all = { ...args, readiness: true, terminal_fit: true };
   expect(calls).toEqual([
-    ["sessions.list.with_origin", { after: null, limit: 50, running_only: true, readiness: true }],
-    ["sessions.list", { after: null, limit: 50, running_only: true, readiness: true }],
-    ["sessions.list", { after: null, limit: 50, running_only: true }],
-    ["sessions.list", { after: "next", limit: 50, running_only: true }],
+    ["sessions.list.with_origin", all],
+    ["sessions.list", all],
+    ["sessions.list", { ...args, terminal_fit: true }],
+    ["sessions.list", args],
+    ["sessions.list", { ...args, after: "next" }],
   ]);
 });
 
@@ -96,4 +101,12 @@ it("requests negotiated origin and does not retry a denial", async () => {
   });
   expect((await denied()).status).toBe("refused");
   expect(calls).toEqual(["sessions.list.with_origin"]);
+});
+
+it("accepts host-reported terminal sizing metadata and checks its types", () => {
+  expect(checkBody(body({ can_write: false, headless: true }))).toEqual(
+    body({ can_write: false, headless: true }),
+  );
+  expect(() => checkBody(body({ can_write: "true" }))).toThrow();
+  expect(() => checkBody(body({ headless: null }))).toThrow();
 });

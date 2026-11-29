@@ -512,8 +512,19 @@ pub enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LocalTerminalInput {
     Repaint,
-    Input { b64: String },
-    Resize { cols: u16, rows: u16 },
+    Input {
+        b64: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Fit {
+        ch: String,
+        interaction_ms: u64,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,6 +710,7 @@ pub struct Screen {
     parser: vt100::Parser,
     history: conversations_core::terminal_history::PtyEraseTracker,
     output: broadcast::Sender<Frame>,
+    pub(super) fit_driver: Option<(u64, String)>,
 }
 
 pub type SharedScreen = Arc<Mutex<Screen>>;
@@ -709,6 +721,7 @@ impl Screen {
             parser: vt100::Parser::new(rows, cols, 2000),
             history: Default::default(),
             output: broadcast::channel(128).0,
+            fit_driver: None,
         }))
     }
 

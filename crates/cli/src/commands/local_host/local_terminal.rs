@@ -22,13 +22,17 @@ pub(super) async fn attach(
         )
         .await;
     };
-    follow(socket, commands, screen).await
+    follow(socket, commands.clone(), screen, |ch, time, cols, rows| {
+        let _ = host.deliver_fit(&id, Some(&commands), ch, time, cols, rows);
+    })
+    .await
 }
 
 async fn follow(
     socket: tokio::net::UnixStream,
     commands: mpsc::Sender<ServerMessage>,
     screen: Weak<std::sync::Mutex<super::super::protocol::Screen>>,
+    fit: impl Fn(&str, u64, u16, u16),
 ) -> Result<()> {
     let subscribe = || screen.upgrade().map(|s| s.lock().unwrap().subscribe());
     let Some((first, mut frames)) = subscribe() else {
@@ -56,6 +60,13 @@ async fn follow(
                             ensure!(b64.len() <= 128 * 1024, "terminal input too large");
                             STANDARD.decode(&b64)?;
                             ServerMessage::Input { b64, authority: None }
+                        }
+                        LocalTerminalInput::Fit { ch, interaction_ms, cols, rows } => {
+                            ensure!(cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000, "invalid terminal dimensions");
+                            ensure!(authz::envelope::valid_channel(&ch), "invalid terminal viewer");
+                            // A superseded viewer still receives the shared screen.
+                            fit(&ch, interaction_ms, cols, rows);
+                            continue;
                         }
                         LocalTerminalInput::Resize { cols, rows } => {
                             ensure!(cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000, "invalid terminal dimensions");
@@ -175,7 +186,12 @@ mod tests {
         screen.lock().unwrap().output(b"initial prompt");
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let (commands, mut received) = mpsc::channel(4);
-        let task = tokio::spawn(follow(server, commands, Arc::downgrade(&screen)));
+        let task = tokio::spawn(follow(
+            server,
+            commands,
+            Arc::downgrade(&screen),
+            |_, _, _, _| {},
+        ));
         let first: ServerMessage = read_message(&mut client).await.unwrap();
         let ServerMessage::TerminalFrame { frame } = first else {
             panic!("missing snapshot")

@@ -14,6 +14,7 @@ export interface LivePtyHandlers {
    * BEFORE the subscription exists is lost.
    */
   onOpen?: () => void;
+  onAttachment?: (attached: boolean) => void;
   /**
    * Called after the initial replay has been sent in full: the boundary
    * between the replayed snapshot and live PTY output.
@@ -131,6 +132,12 @@ export function openPrivatePty(
     // Each subscription's frames and end are only its own: a late end from a
     // replaced one must not stop the fresh one.
     let current = true;
+    let attached = false;
+    const markAttached = () => {
+      if (attached) return;
+      attached = true;
+      handlers.onAttachment?.(true);
+    };
     hostControl
       .subscribeTerminal(hostId, sessionId, {
         onFrame({ kind, cols, rows, data }) {
@@ -140,6 +147,7 @@ export function openPrivatePty(
             bytes.set(CLEAR);
             bytes.set(data, CLEAR.length);
             opened = true;
+            markAttached();
             handlers.onFrame(cols, rows, bytes);
             if (!signaled) {
               signaled = true;
@@ -154,11 +162,13 @@ export function openPrivatePty(
         onEnd(end: TerminalEnd) {
           if (settled || !current) return;
           current = false;
+          handlers.onAttachment?.(false);
           subscription = null;
           if (end.reason === "closed" || end.reason === "gone") {
             settle({ reason: "eof" });
           } else if (end.reason === "expired" && !resubscribed) {
             resubscribed = true;
+            opened = false;
             subscribe();
           } else {
             settle(
@@ -178,6 +188,7 @@ export function openPrivatePty(
             return;
           }
           subscription = sub;
+          markAttached();
           // Tell the viewer the terminal is live as soon as the host admits
           // the subscription, so the UI can stop showing "Loading terminal…"
           // while waiting for the first snapshot. A snapshot that arrives

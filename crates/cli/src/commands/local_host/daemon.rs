@@ -1187,6 +1187,57 @@ impl Host {
             .map_err(|_| PrivateFailure("terminal control queue unavailable").into())
     }
 
+    /// Order automatic fits by viewer interaction, independently of per-channel
+    /// frame ordering. Holding the screen lock through enqueue makes the
+    /// authority change and resize one operation for both browser transports.
+    fn deliver_fit(
+        &self,
+        id: &str,
+        expected: Option<&mpsc::Sender<ServerMessage>>,
+        ch: &str,
+        interaction_ms: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<()> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(id)
+            .context(PrivateFailure("session is not running on this host"))?;
+        if session.registration.local_terminal {
+            return Err(
+                PrivateFailure("an attached local terminal controls automatic size").into(),
+            );
+        }
+        if expected.is_some_and(|commands| !session.commands.same_channel(commands)) {
+            return Err(PrivateFailure("the terminal connection was replaced").into());
+        }
+        if !session.registration.effect_gate && expected.is_none() {
+            return Err(UpgradeRequired.into());
+        }
+        let latest = (authz::store::now_secs() as u64 + 30) * 1000;
+        if interaction_ms == 0 || interaction_ms > latest {
+            return Err(PrivateFailure("terminal interaction time is out of range").into());
+        }
+        let screen = session
+            .screen
+            .as_ref()
+            .context(PrivateFailure("the terminal is not attached"))?;
+        let mut screen = screen.lock().unwrap();
+        if screen
+            .fit_driver
+            .as_ref()
+            .is_some_and(|(time, channel)| (*time, channel.as_str()) > (interaction_ms, ch))
+        {
+            return Err(PrivateFailure("another viewer controls automatic terminal size").into());
+        }
+        session
+            .commands
+            .try_send(ServerMessage::Resize { cols, rows })
+            .map_err(|_| PrivateFailure("terminal control queue unavailable"))?;
+        screen.fit_driver = Some((interaction_ms, ch.to_owned()));
+        Ok(())
+    }
+
     fn effect_gated(&self, id: &str) -> Result<()> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions
@@ -3514,6 +3565,16 @@ async fn stream_signed(
     let deliver = || {
         if matches!(op.op, Operation::SessionInput { .. }) {
             host.attribute(op.op.session_id(), &authz::cutover::Authority::of(op))?;
+        }
+        if let Operation::SessionResize {
+            ch,
+            interaction_ms: Some(time),
+            cols,
+            rows,
+            ..
+        } = &op.op
+        {
+            return host.deliver_fit(op.op.session_id(), None, ch, *time, *cols, *rows);
         }
         host.deliver_effect(op.op.session_id(), message)
     };
