@@ -761,11 +761,11 @@ describe("private session view", () => {
     await user.type(input, "dave@example.com{Enter}");
     expect(
       within(await screen.findByTestId("person-alice@example.com")).getByText(
-        "Can type",
+        /This key only/,
       ),
     ).toBeInTheDocument();
     const carol = screen.getByTestId("person-carol@example.com");
-    expect(within(carol).queryByText("Can type")).toBeNull();
+    expect(within(carol).queryByText(/This key only/)).toBeNull();
     expect(
       within(carol).getByRole("button", {
         name: "Invite carol@example.com to type",

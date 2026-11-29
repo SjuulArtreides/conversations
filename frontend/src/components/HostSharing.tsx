@@ -142,6 +142,41 @@ export function HostSharing({
       )}
       {credentials.data && (
         <>
+          {credentials.data
+            .filter((credential) => !credential.revoked)
+            .map((credential) =>
+              credential.grants
+                .filter(
+                  (grant) =>
+                    grant.cap === "session.write" &&
+                    (grant.session === session.trim() || grant.session === "*"),
+                )
+                .map((grant) =>
+                  grant.session === "*" ? (
+                    <p
+                      key={credential.kid + grant.session}
+                      className="break-all text-xs"
+                    >
+                      This key only · All sessions · {credential.kid}
+                    </p>
+                  ) : (
+                    <Button
+                      key={credential.kid + grant.session}
+                      type="button"
+                      variant="outline"
+                      disabled={busy}
+                      className="h-auto whitespace-normal break-all text-left"
+                      onClick={() => {
+                        setRecipient(credential.kid);
+                        setRead(false);
+                        setWrite(true);
+                      }}
+                    >
+                      This key only · Session {grant.session} · {credential.kid}
+                    </Button>
+                  ),
+                ),
+            )}
           <label className="block text-sm">
             Approved key
             <select

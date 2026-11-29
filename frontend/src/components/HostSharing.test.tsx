@@ -200,3 +200,32 @@ it("does not offer manual credentials after a transport failure", async () => {
     screen.getByRole("button", { name: "Allow selected access" }),
   ).toBeDisabled();
 });
+
+it("lists the host's session typing grant and selects only typing for removal", async () => {
+  const unrelated = "U".repeat(43);
+  control.listAccess.mockResolvedValue([
+    {
+      kid: CREDENTIAL,
+      label: "Alice",
+      grants: [{ session: SESSION, cap: "session.write" }],
+    },
+    {
+      kid: unrelated,
+      label: "Alice",
+      grants: [{ session: SESSION, cap: "history.read" }],
+    },
+  ]);
+  renderWithProviders(<HostSharing session={SESSION} hostId="host-a" />);
+  const row = await screen.findByRole("button", { name: /This key only/ });
+  expect(row).toHaveTextContent(SESSION);
+  expect(row).toHaveTextContent(CREDENTIAL);
+  expect(screen.getAllByText(/This key only/)).toHaveLength(1);
+  await userEvent.click(row);
+  await userEvent.click(screen.getByRole("button", { name: "Remove access" }));
+  expect(control.removeGrant).toHaveBeenCalledWith(
+    SESSION,
+    CREDENTIAL,
+    ["session.write"],
+    "host-a",
+  );
+});
