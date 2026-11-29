@@ -251,7 +251,36 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 24;
+pub(super) const SCHEMA_VERSION: i64 = 25;
+const PAIRED_START_SCHEMA_VERSION: i64 = 24;
+
+/// Schema additions for paired-machine browser vouches (stage 1).
+///
+/// Three tables kept together so a renumber is one edit:
+/// * `vouch_rx_seq` — the highest sender sequence applied from each
+///   paired sender, so a replayed older statement cannot add access.
+/// * `vouched_browser_keys` — bookkeeping on which browser keys this
+///   host currently trusts because a paired machine vouched for them,
+///   and which sender vouched. The approver edge that carries revocation
+///   is the existing `credentials.approver = 'pairing:' || host_id` edge,
+///   so unpairing cascades through the lineage code already in place.
+/// * `refused_vouched_keys` — a per-(key, sender) sticky refusal. When
+///   the owner removes a vouched key locally, the sender re-asserting
+///   at next start must not revive it (stage 4 reads this; stage 1 just
+///   records it).
+const PAIRED_VOUCH_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS vouch_rx_seq(
+  source_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vouched_browser_keys(
+  cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
+  label TEXT NOT NULL, seq INTEGER NOT NULL, applied_at INTEGER NOT NULL,
+  withdrawn_at INTEGER,
+  PRIMARY KEY(cred_id, source_host_id));
+CREATE TABLE IF NOT EXISTS refused_vouched_keys(
+  cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
+  label TEXT NOT NULL, refused_at INTEGER NOT NULL,
+  PRIMARY KEY(cred_id, source_host_id));
+"#;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -1400,25 +1429,9 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
-            // Schema 24 was used before paired-start admissions were added on
-            // this unreleased branch. Preserve those databases without deriving
-            // authority for old rows that lack launch evidence.
-            if !conn
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name='paired_start_admissions'")?
-                .exists([])?
-            {
-                conn.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
-            }
             return Ok(());
         }
-        // v21 only existed on unreleased branches, in two different layouts
-        // (the pre-rebase paired-start branch, and the lineage branch before
-        // its approver columns moved to v22). Neither shape is in use; refuse
-        // with a clear message rather than carrying brittle special cases.
-        ensure!(
-            version != 21,
-            "authority database schema v21 is unsupported because it was only used on unreleased branches"
-        );
+
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
@@ -1426,10 +1439,30 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
-            tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
-            tx.commit()?;
             return Ok(());
         }
+        Self::migrate_through_v24(&tx, version)?;
+        tx.execute_batch(PAIRED_VOUCH_SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn migrate_through_v24(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
+        if version == PAIRED_START_SCHEMA_VERSION {
+            // Repair the unreleased v24 layout, which lacked admissions.
+            if !tx
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='paired_start_admissions'")?
+                .exists([])?
+            {
+                tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
+            }
+            return Ok(());
+        }
+        // v21 only existed on unreleased branches, in two different layouts
+        // (the pre-rebase paired-start branch, and the lineage branch before
+        // its approver columns moved to v22). Neither shape is in use; refuse
+        // with a clear message rather than carrying brittle special cases.
         ensure!(
             version != 21,
             "authority database schema v21 is unsupported because it was only used on unreleased branches"
@@ -1468,8 +1501,7 @@ impl Store {
             // earlier paired-start tables which were dropped just above. The
             // remaining step to v24 is the new paired-start tables, which
             // PAIRED_START_SCHEMA has created in the v24 shape above.
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+            tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
             return Ok(());
         }
         if version >= 18 {
@@ -1487,8 +1519,7 @@ impl Store {
             )?;
             tx.execute_batch("INSERT OR IGNORE INTO legacy_grant_epochs
                 SELECT cred_id, session_id, cap, COALESCE(epoch,0) FROM grants WHERE revoked_at IS NULL")?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+            tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
             return Ok(());
         }
         tx.execute_batch(SCHEMA)?;
@@ -1656,8 +1687,7 @@ impl Store {
                 params![pkcs8.as_ref(), pair.public_key().as_ref(), now_secs()],
             )?;
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
+        tx.pragma_update(None, "user_version", PAIRED_START_SCHEMA_VERSION)?;
         Ok(())
     }
 
