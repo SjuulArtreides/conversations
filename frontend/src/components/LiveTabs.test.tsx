@@ -9,6 +9,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { QueryClient, useQuery } from "@tanstack/react-query";
 import { renderWithProviders } from "@/test/utils";
+import { filterClosing, privateScope } from "@/lib/pendingClose";
 import { api } from "@/lib/api";
 import {
   LIVE_SESSIONS_QUERY_KEY,
@@ -892,6 +893,138 @@ describe("private active-session tabs", () => {
     expect(
       await screen.findByRole("tab", { name: /private one/i }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps a private tab closed when an invalidate refetch still returns it as running", async () => {
+    // Regression: `hostControl.endSession` returns the moment the host accepts
+    // the signed op — the agent process is still being reaped, so the private
+    // channel's `listSessions(runningOnly: true)` triggered by the post-end
+    // invalidation can still carry the just-closed id. If the pending-close
+    // guard is cleared before that refetch lands, the tab flickers back.
+    const { PrivateSessionTabs } = await import("./LiveTabs");
+    const sessions = [
+      {
+        id: "one",
+        title: "Private one",
+        agent: "codex",
+        cwd: "/work",
+        messages: 2,
+        running: true,
+        last_activity: null,
+      },
+      {
+        id: "two",
+        title: "Private two",
+        agent: "codex",
+        cwd: "/work",
+        messages: 2,
+        running: true,
+        last_activity: null,
+      },
+    ];
+    vi.spyOn(hostControl, "endSession").mockResolvedValue();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(["private", "host", "sessions"], sessions);
+    queryClient.setQueryData(["private", "host", "active-sessions"], sessions);
+    function Bar() {
+      // Mirror useHostSessions: the real queryFn drops closing ids via
+      // filterClosing, so a refetch that still carries the just-closed id
+      // (because the host hasn't finished reaping the agent yet) is filtered
+      // here before it reaches the tab bar.
+      const { data = [] } = useQuery<typeof sessions>({
+        queryKey: ["private", "host", "active-sessions"],
+        queryFn: () => Promise.resolve(filterClosing(privateScope("host"), sessions)),
+        staleTime: 0,
+      });
+      return (
+        <PrivateSessionTabs sessions={data} hostId="host" currentId="one" />
+      );
+    }
+    const user = userEvent.setup();
+    renderWithProviders(<Bar />, { route: "/private/one", queryClient });
+
+    await user.click(screen.getByRole("button", { name: "End Private one" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: /private one/i })).toBeNull(),
+    );
+    // Give invalidation + refetch a chance to race the clearClosing step.
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ["private", "host", "active-sessions"],
+      });
+    });
+    expect(
+      screen.queryByRole("tab", { name: /private one/i }),
+    ).toBeNull();
+  });
+
+  it("drops the tab immediately when ending from the Actions menu, not only from the ✕", async () => {
+    // Regression: the context-menu "End session" used to await the signed end
+    // and the follow-up refresh before updating the tab bar, so the tab
+    // lingered for the whole host round-trip.
+    const { PrivateSessionTabs } = await import("./LiveTabs");
+    let settle: () => void = () => {};
+    vi.spyOn(hostControl, "endSession").mockImplementation(
+      () => new Promise<void>((resolve) => (settle = resolve)),
+    );
+    const sessions = [
+      {
+        id: "one",
+        title: "Private one",
+        agent: "codex",
+        cwd: "/work",
+        messages: 2,
+        running: true,
+        last_activity: null,
+      },
+      {
+        id: "two",
+        title: "Private two",
+        agent: "codex",
+        cwd: "/work",
+        messages: 2,
+        running: true,
+        last_activity: null,
+      },
+    ];
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(["private", "host", "sessions"], sessions);
+    queryClient.setQueryData(["private", "host", "active-sessions"], sessions);
+    function Bar() {
+      const { data = [] } = useQuery<typeof sessions>({
+        queryKey: ["private", "host", "active-sessions"],
+        queryFn: () => Promise.resolve(sessions),
+        staleTime: Infinity,
+      });
+      return (
+        <PrivateSessionTabs sessions={data} hostId="host" currentId="one" />
+      );
+    }
+    const user = userEvent.setup();
+    renderWithProviders(<Bar />, { route: "/private/one", queryClient });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /private one/i }), {
+      clientX: 10,
+      clientY: 10,
+    });
+    await user.click(screen.getByRole("menuitem", { name: "End session" }));
+
+    // The tab goes away before the host answers the signed end.
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: /private one/i })).toBeNull(),
+    );
+    expect(hostControl.endSession).toHaveBeenCalledWith("one", "host");
+    settle();
   });
 
   it("marks a private tab with an accessible lock icon, not an emoji", async () => {

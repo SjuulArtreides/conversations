@@ -4,7 +4,8 @@ import { hostControl } from "@/lib/hostControl";
 import { useToast } from "./ui/toast";
 import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { clearClosing, markClosing, privateScope } from "@/lib/pendingClose";
+import { endPrivateSession } from "@/lib/privateSessionLifecycle";
+import { privateScope } from "@/lib/pendingClose";
 import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import * as React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -607,39 +608,19 @@ export function PrivateSessionTabs({
     const nativeId = entry.nativeId;
     setEndingId(id);
 
-    // Hide the live tab while the host stops it. Keep its history cached.
-    const scope = privateScope(hostId);
-    markClosing(scope, nativeId);
-    const activeKey = ["private", hostId, "active-sessions"] as const;
-    await queryClient.cancelQueries({ queryKey: activeKey });
-    const previous = queryClient
-      .getQueryData<SessionEntry[]>(activeKey)
-      ?.find((session) => session.id === nativeId);
-    queryClient.setQueryData<SessionEntry[]>(activeKey, (sessions) =>
-      sessions?.filter((session) => session.id !== nativeId),
-    );
+    // The viewer can hop off the current tab before the host answers.
     if (id === currentKey) {
       const next = running.find((entry) => entry.id !== id);
       if (next) select(next.id);
     }
 
     try {
-      await hostControl.endSession(nativeId, hostId);
+      await endPrivateSession(queryClient, hostId, nativeId);
     } catch (error) {
-      if (previous) {
-        queryClient.setQueryData<SessionEntry[]>(activeKey, (sessions = []) =>
-          sessions.some((session) => session.id === nativeId)
-            ? sessions
-            : [...sessions, previous],
-        );
-      }
       toast((error as Error).message, "error");
-      return;
     } finally {
-      clearClosing(scope, nativeId);
       setEndingId(null);
     }
-    await queryClient.invalidateQueries({ queryKey: ["private", hostId] });
   }
   const [searchParams] = useSearchParams();
   const storageKey = multiHost

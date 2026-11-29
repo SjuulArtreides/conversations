@@ -2,6 +2,7 @@ import { MigrateSessionDialog } from "./MigrateSessionDialog";
 import { AttentionDialog } from "./AttentionDialog";
 import { ProjectAssignDialog } from "./ProjectAssignDialog";
 import {
+  endPrivateSession,
   restartPrivateSession,
   privateTerminalGenerationKey,
 } from "@/lib/privateSessionLifecycle";
@@ -61,10 +62,16 @@ export function PrivateSessionActionsMenu({
           privateTerminalGenerationKey(hostId, session.id),
           (previous = 0) => previous + 1,
         );
-      } else if (session.running)
-        await hostControl.endSession(session.id, hostId);
-      else await hostControl.reopenSession(session.id, hostId);
-      await refresh();
+        await refresh();
+      } else if (session.running) {
+        // Optimistic: drop the tab now so the menu's "End session" feels as
+        // instant as the tab's ✕. endPrivateSession also invalidates on
+        // success, so no separate refresh is needed.
+        await endPrivateSession(queryClient, hostId, session.id);
+      } else {
+        await hostControl.reopenSession(session.id, hostId);
+        await refresh();
+      }
       onContextClose?.();
     } catch (error) {
       toast((error as Error).message, "error");
