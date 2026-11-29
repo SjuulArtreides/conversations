@@ -3685,10 +3685,7 @@ async fn agent_status_signed(
     source: Option<&str>,
 ) -> Result<String> {
     if source.is_some() {
-        ensure!(
-            !super::publication::externally_shared_sessions(&host.dir)?.contains(session),
-            "recipient is shared with other people"
-        );
+        authz::store::Store::open(&host.dir)?.require_paired_tools(session)?;
     }
     let source = source.map(str::to_owned);
     authz::dispatch::begin(&host.dir, op)?;
@@ -3719,11 +3716,7 @@ async fn agent_message_signed(
         op.op,
         authz::envelope::Operation::AgentMessage { paired: true, .. }
     ) {
-        ensure!(
-            !super::publication::externally_shared_sessions(&host.dir)?
-                .contains(op.op.session_id()),
-            "recipient is shared with other people"
-        );
+        authz::store::Store::open(&host.dir)?.require_paired_tools(op.op.session_id())?;
     }
     authz::dispatch::begin(&host.dir, op)?;
     let (dir, op, source, source_host, text, reply_to) = (

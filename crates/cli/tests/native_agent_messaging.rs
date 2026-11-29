@@ -199,25 +199,94 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
         assert!(central.recorded.containing(private).is_empty());
     }
     assert!(mcp.send_message(U, SECRET, "unpaired", None).await.is_err());
-    // A local publication change between admission and receipt withholds the
-    // queued text. The shared source also loses its private outbound route.
-    mcp.send_message(T, SECRET, "before-share", None)
+    // A read-only publication and a second fully approved device leave the
+    // paired route available in both directions.
+    b.cli(&["history", "status", T]);
+    let history = rusqlite::Connection::open(b.runtime.join("history.db")).unwrap();
+    history.execute(r#"INSERT INTO publications(session_id,phase,rev,server,updated_at,audience) VALUES(?1,'publishing',1,'fixture',1,'{"visibility":"organization"}')"#, [T]).unwrap();
+    use base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine,
+    };
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let browser =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let public = browser.public_key().as_ref();
+    let kid = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, public));
+    let key = STANDARD.encode(public);
+    b.cli(&[
+        "credential",
+        "add",
+        "--kind",
+        "owner",
+        "--alg",
+        "es256",
+        "--public-key",
+        &key,
+        "--label",
+        "second account",
+        "--grant",
+        "history.read",
+        "--grant",
+        "session.write",
+        "--grant",
+        "session.start",
+        "--grant",
+        "session.reopen",
+    ]);
+    assert_eq!(
+        recipient.tool("sessions_list", json!({})).await.unwrap()["sessions"][0]["session_id"],
+        S
+    );
+    mcp.send_message(T, SECRET, "before-grant", None)
         .await
         .unwrap();
-    let history = rusqlite::Connection::open(b.runtime.join("history.db")).unwrap();
-    history.execute("INSERT INTO publications(session_id,phase,rev,server,updated_at) VALUES(?1,'error',1,'fixture',1)", [T]).unwrap();
-    assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
+    let db = rusqlite::Connection::open(b.runtime.join("authz.db")).unwrap();
+    db.execute(
+        "UPDATE grants SET revoked_at=1 WHERE cred_id=?1 AND cap='session.start'",
+        [&kid],
+    )
+    .unwrap();
+    let refusal = "Other people can type into this session";
     assert!(recipient
-        .send_message(S, REPLY, "shared-source", None)
+        .tool("sessions_list", json!({}))
         .await
         .unwrap_err()
-        .contains("shared session"));
+        .contains(refusal));
+    db.execute(
+        "UPDATE grants SET session_id=?1 WHERE cred_id=?2 AND cap='session.write'",
+        [T, &kid],
+    )
+    .unwrap();
+    assert!(recipient
+        .tool("sessions_list", json!({}))
+        .await
+        .unwrap_err()
+        .contains(refusal));
+    assert!(recipient
+        .send_message(S, REPLY, "guest-source", None)
+        .await
+        .unwrap_err()
+        .contains(refusal));
+    assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
+    assert_eq!(
+        mcp.tool("sessions_list", json!({})).await.unwrap()["sessions"],
+        json!([])
+    );
     assert!(mcp
-        .send_message(T, SECRET, "shared-target", None)
+        .send_message(T, SECRET, "guest-target", None)
         .await
         .is_err());
-    history
-        .execute("DELETE FROM publications WHERE session_id=?1", [T])
+    b.revoke(&kid);
+    assert_eq!(
+        recipient.tool("sessions_list", json!({})).await.unwrap()["sessions"][0]["session_id"],
+        S
+    );
+    recipient
+        .send_message(S, REPLY, "after-revoke", None)
+        .await
         .unwrap();
 
     recipient.close().await;

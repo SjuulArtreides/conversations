@@ -643,7 +643,6 @@ pub struct HandoffRow {
 }
 
 pub struct Store {
-    dir: std::path::PathBuf,
     pub(super) conn: Connection,
 }
 
@@ -843,6 +842,7 @@ fn authority_denial(
     cred_id: &str,
     op: &Verified,
     via_delegation: bool,
+    now: i64,
 ) -> Result<Option<&'static str>> {
     let paired_host = match &op.op {
         Operation::AgentMessage {
@@ -856,6 +856,9 @@ fn authority_denial(
         _ => None,
     };
     if let Some(host) = paired_host {
+        if !paired_tools_allowed(tx, op.op.session_id(), now)? {
+            return Ok(Some("recipient session allows guest typing"));
+        }
         let paired: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid=?1 AND unpaired_at IS NULL AND (?2 IS NULL OR host_id=?2))",
             params![cred_id, host], |row| row.get(0))?;
@@ -924,7 +927,7 @@ pub(super) fn current(
             Err(reason) => return Ok(Err(reason)),
         },
     };
-    if let Some(reason) = authority_denial(tx, &parent, op, op.dlg.is_some())? {
+    if let Some(reason) = authority_denial(tx, &parent, op, op.dlg.is_some(), now)? {
         return Ok(Err(reason));
     }
     // A failed start may already have removed its provisional session record.
@@ -1108,6 +1111,50 @@ pub(super) fn credential_allows(
     Ok(Ok(kind))
 }
 
+/// Paired tools require every effective writer to hold host-wide owner access.
+fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
+    const OWNER: [Cap; 4] = [
+        Cap::HistoryRead,
+        Cap::SessionWrite,
+        Cap::SessionStart,
+        Cap::SessionReopen,
+    ];
+    let mut candidates = conn.prepare(
+        "SELECT DISTINCT c.cred_id FROM credentials c JOIN grants g USING(cred_id)
+         WHERE c.revoked_at IS NULL AND g.revoked_at IS NULL AND g.cap='session.write'
+           AND g.session_id IN ('*', ?1)",
+    )?;
+    for kid in candidates.query_map([session], |row| row.get::<_, String>(0))? {
+        let kid = kid?;
+        if current_grant(conn, &kid, Cap::SessionWrite, Some(session), false, None)?.is_err() {
+            continue;
+        }
+        for cap in OWNER {
+            if current_grant(conn, &kid, cap, None, false, None)?.is_err() {
+                return Ok(false);
+            }
+        }
+        let mut delegations = conn.prepare("SELECT dlg_id, browser_kid, caps FROM delegations WHERE parent_cred=?1 AND revoked_at IS NULL AND not_after>=?2")?;
+        for row in delegations.query_map(params![kid, now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, browser, caps) = row?;
+            if delegated_parent(conn, &browser, Cap::SessionWrite, session, &id, now)?.is_ok()
+                && !OWNER
+                    .iter()
+                    .all(|cap| caps.split(',').any(|grant| grant == cap.as_str()))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 impl Store {
     /// Open (creating if needed) `<dir>/authz.db`. The parent must already be
     /// an owner-only directory; the database and its WAL/SHM files are 0600.
@@ -1116,10 +1163,7 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut conn = open_private(dir, "authz.db")?;
         Self::initialize(&mut conn)?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            conn,
-        })
+        Ok(Self { conn })
     }
 
     /// Migration and identity creation share one writer transaction. Re-read
@@ -1605,6 +1649,7 @@ impl Store {
         &mut self,
         op: &Verified,
         now: i64,
+        paired_sessions: &[String],
         deliver: impl FnOnce() -> R,
     ) -> Result<Option<R>> {
         let tx = self
@@ -1612,6 +1657,11 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !same_authority(&tx, op, now)? {
             return Ok(None);
+        }
+        for session in paired_sessions {
+            if !paired_tools_allowed(&tx, session, now)? {
+                return Ok(None);
+            }
         }
         let delivered = deliver();
         tx.commit()?;
@@ -1750,7 +1800,7 @@ impl Store {
                 Err(reason) => return Ok(Admission::Denied(reason)),
             },
         };
-        if let Some(reason) = authority_denial(&tx, &parent, op, op.dlg.is_some())? {
+        if let Some(reason) = authority_denial(&tx, &parent, op, op.dlg.is_some(), now)? {
             return Ok(Admission::Denied(reason));
         }
         // A start names the session it creates. Another start for the same id
@@ -2926,7 +2976,6 @@ impl Store {
             })?;
             iter.collect::<std::result::Result<_, _>>()?
         };
-        let mut shared_sessions = None;
         let mut out = Vec::new();
         for row in rows {
             let paired: bool = self.conn.query_row(
@@ -2934,15 +2983,7 @@ impl Store {
                 [&row.message_id],
                 |r| r.get(0),
             )?;
-            if paired && shared_sessions.is_none() {
-                shared_sessions = Some(super::super::publication::externally_shared_sessions(
-                    &self.dir,
-                )?);
-            }
-            let shared = paired
-                && shared_sessions
-                    .as_ref()
-                    .is_some_and(|sessions| sessions.contains(session));
+            let shared = paired && !self.paired_tools_allowed(session, now)?;
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
             } else if shared || !self.sender_still_authorized(&row.kid, &row.session_id)? {
@@ -3554,6 +3595,35 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn paired_tools_allowed(&self, session: &str, now: i64) -> Result<bool> {
+        paired_tools_allowed(&self.conn, session, now)
+    }
+
+    /// Serialize the last source and pairing check with the encrypted channel write.
+    pub fn with_paired_source<R>(
+        &self,
+        session: &str,
+        host: &str,
+        key: &[u8],
+        deliver: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.require_paired_tools(session)?;
+        ensure!(
+            self.paired_machine(host)?
+                .is_some_and(|m| m.host_key == key),
+            "machine pairing changed during the exchange"
+        );
+        let result = deliver()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn require_paired_tools(&self, session: &str) -> Result<()> {
+        ensure!(self.paired_tools_allowed(session, now_secs())?, "Other people can type into this session, so it cannot act on the owner's other machines. Tell the human.");
+        Ok(())
     }
 
     /// Whether `kid` holds every [`FULL_CONTROL`] capability here, host-wide,

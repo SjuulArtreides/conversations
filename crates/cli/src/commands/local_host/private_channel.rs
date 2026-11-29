@@ -935,9 +935,10 @@ fn forward_to(
         transfer: done.transfer.clone(),
         content,
     };
-    let handed = store.with_current_authority(&done.admitted, authz::store::now_secs(), || {
-        deliver(message)
-    });
+    let handed =
+        store.with_current_authority(&done.admitted, authz::store::now_secs(), &[], || {
+            deliver(message)
+        });
     let failed = match handed {
         Ok(Some(Ok(()))) => return Ok(receipt),
         Ok(None) => TransferStatus::Refused,
@@ -1169,6 +1170,7 @@ fn drain(
 /// grant removed and given again does not release a reply read before.
 struct Pending {
     text: String,
+    paired_sessions: Vec<String>,
     admitted: Option<Verified>,
     /// An executed transfer: its bytes are expected on this channel.
     transfer: Option<Verified>,
@@ -1180,6 +1182,15 @@ struct Pending {
         Verified,
         std::sync::Weak<std::sync::Mutex<Screen>>,
     )>,
+}
+
+fn directory_session_ids(body: Option<&ReplyBody>) -> Vec<String> {
+    match body {
+        Some(ReplyBody::PairedSessions { sessions, .. }) => {
+            sessions.iter().map(|s| s.id.clone()).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Hand `reply` to `deliver`, or withhold it. A reply with private content is
@@ -1205,7 +1216,9 @@ fn release_at<R>(
 ) -> anyhow::Result<Option<R>> {
     match &reply.admitted {
         None => Ok(Some(deliver(&reply.text))),
-        Some(op) => store.with_current_authority(op, now, || deliver(&reply.text)),
+        Some(op) => {
+            store.with_current_authority(op, now, &reply.paired_sessions, || deliver(&reply.text))
+        }
     }
 }
 
@@ -1241,6 +1254,7 @@ where
         let text = front.0.clone();
         let admitted = front.1.clone();
         let reply = Pending {
+            paired_sessions: Vec::new(),
             text,
             admitted: Some(admitted.clone()),
             transfer: None,
@@ -1415,6 +1429,7 @@ async fn answer(
             }
         }
     }
+    let paired_sessions = directory_session_ids(body.as_ref());
     let admitted = admitted.filter(|_| body.is_some()).or(failure_authority);
     let dir = host.dir.clone();
     let (kid, peer) = (binding.kid.clone(), binding.peer.clone());
@@ -1437,6 +1452,7 @@ async fn answer(
         transfer = None;
     }
     Pending {
+        paired_sessions,
         text,
         admitted,
         transfer,
@@ -1803,14 +1819,9 @@ fn answer_read(
             )?;
             let history = History::open(dir)?;
             let store = Store::open(dir)?;
-            let externally_shared = if paired_source.is_some() {
-                super::super::publication::externally_shared_sessions(dir)?
-            } else {
-                Default::default()
-            };
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
-                if externally_shared.contains(&row.session_id) {
+                if paired_source.is_some() && !store.paired_tools_allowed(&row.session_id, now)? {
                     continue;
                 }
                 let summary = history.summary(&row.session_id)?;
@@ -2553,6 +2564,7 @@ mod tests {
     fn pending(outcome: &ReadOutcome) -> Pending {
         let (body, op) = outcome.2.clone().expect("a body");
         Pending {
+            paired_sessions: directory_session_ids(Some(&body)),
             text: serde_json::to_string(&body).unwrap(),
             admitted: Some(op),
             transfer: None,
@@ -2705,6 +2717,7 @@ mod tests {
             .unwrap();
         assert_eq!(deliver(dir.path(), pending(&outcome)), None);
         let control = Pending {
+            paired_sessions: Vec::new(),
             text: "no private content".into(),
             admitted: None,
             transfer: None,
@@ -3317,7 +3330,7 @@ mod tests {
             .unwrap();
         assert!(Store::open(dir.path())
             .unwrap()
-            .with_current_authority(&admitted, now, || ())
+            .with_current_authority(&admitted, now, &[], || ())
             .unwrap()
             .is_none());
         let other = serde_json::json!({"session":OTHER,"after":null,"limit":32}).to_string();
@@ -3426,6 +3439,35 @@ mod tests {
     }
 
     #[test]
+    fn paired_policy_checks_live_delegation_scope() {
+        let owner = Signer::new();
+        let caps = [
+            "session.write",
+            "history.read",
+            "session.start",
+            "session.reopen",
+        ];
+        let dir = host(&owner, &caps);
+        let now = authz::store::now_secs();
+        delegate_caps(dir.path(), &owner, &format!("session.write:{SESSION}"), now);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.paired_tools_allowed(SESSION, now).unwrap());
+        assert!(store.paired_tools_allowed(OTHER, now).unwrap());
+        assert!(store.paired_tools_allowed(SESSION, now + 601).unwrap());
+        db(dir.path())
+            .execute("UPDATE delegations SET caps=?1", [caps.join(",")])
+            .unwrap();
+        assert!(store.paired_tools_allowed(SESSION, now).unwrap());
+        db(dir.path())
+            .execute(
+                "UPDATE delegations SET caps='session.write',revoked_at=?1",
+                [now],
+            )
+            .unwrap();
+        assert!(store.paired_tools_allowed(SESSION, now).unwrap());
+    }
+
+    #[test]
     fn paired_directory_requires_a_live_direct_pair_and_fresh_signed_request() {
         let agent = Signer::new();
         let dir = host(&agent, &["history.read"]);
@@ -3487,8 +3529,24 @@ mod tests {
         assert!(matches!(
             response.2,
             Some((ReplyBody::PairedSessions { sessions, .. }, _))
-                if sessions.len() == 1 && sessions[0].id == SESSION
+                if sessions.len() == 2
         ));
+
+        let held = pending(&read(dir.path(), &frame()));
+        let guest = Signer::new();
+        authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&guest.public),
+            "peer agent",
+            &[format!("session.write:{OTHER}")],
+        )
+        .unwrap();
+        assert!(deliver(dir.path(), held).is_none());
+        assert!(
+            matches!(read(dir.path(), &frame()).2, Some((ReplyBody::PairedSessions { sessions, .. }, _)) if sessions.len() == 1 && sessions[0].id == SESSION)
+        );
 
         let mut tampered = frame();
         let mut payload: serde_json::Value = serde_json::from_slice(&tampered.payload).unwrap();
@@ -3520,7 +3578,7 @@ mod tests {
             .unwrap();
         assert_eq!(read(dir.path(), &frame()).0, OpStatus::Refused);
         assert!(store
-            .with_current_authority(&admitted, now, || ())
+            .with_current_authority(&admitted, now, &[], || ())
             .unwrap()
             .is_none());
     }
@@ -3556,7 +3614,7 @@ mod tests {
             .unwrap();
         assert!(Store::open(dir.path())
             .unwrap()
-            .with_current_authority(&admitted, now, || ())
+            .with_current_authority(&admitted, now, &[], || ())
             .unwrap()
             .is_none());
         for grants in [
@@ -4553,6 +4611,7 @@ mod tests {
 
         let (_, admitted) = held.2.clone().unwrap();
         let frame = |seq| Pending {
+            paired_sessions: Vec::new(),
             text: format!("terminal frame {seq}"),
             admitted: Some(admitted.clone()),
             transfer: None,

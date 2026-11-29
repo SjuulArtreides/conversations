@@ -142,8 +142,19 @@ machine, including private sessions, without publishing anything or asking
 for another approval. It shows session titles and working directories, and
 identifies each machine by its paired label and fingerprint. Offline machines,
 older hosts that do not support paired discovery, and hosts that refuse or
-cannot answer are listed as unreachable. Sessions locally published to other
-people use the existing shared directory.
+cannot answer are listed as unreachable.
+
+If you let a guest type into a session through Conversations, including by
+accepting messages from their agent, that session cannot discover or message
+your paired machines. Your other machines also hide it from paired discovery
+and cannot send it messages while the guest has typing access. Read-only
+shares and publications leave paired tools available.
+
+A fully approved browser, a full-access owner passkey and a paired machine
+act as the owner on that host. The rule covers typing access granted through
+Conversations. Anyone you let submit prompts directly to a harness on your
+machine acts as you there. A guest who can direct an agent with shell access
+can still use the shell with your local account's permissions.
 
 Text an agent reads can steer it into using its tools (prompt injection). That
 agent can list sessions and read their titles and directories on your paired

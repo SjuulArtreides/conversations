@@ -210,8 +210,6 @@ impl MessagingClient {
         let paired =
             tokio::task::spawn_blocking(move || Store::open(&dir)?.paired_machines()).await??;
         if paired.is_empty()
-            || super::local_host::publication::externally_shared_sessions(&self.local_dir)?
-                .contains(&self.session)
             || !agent_link::source_registered(&self.local_dir, &self.session)
                 .await
                 .unwrap_or(false)
@@ -223,6 +221,7 @@ impl MessagingClient {
             origin: &self.origin,
             cookie: self.cookie.as_deref(),
         };
+        Store::open(&self.local_dir)?.require_paired_tools(&self.session)?;
         let results = futures::future::join_all(paired.iter().map(|machine| {
             machines::discover_sessions(&relay, &self.local_dir, machine, &self.session)
         }));
@@ -235,6 +234,7 @@ impl MessagingClient {
             Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
         };
+        Store::open(&self.local_dir)?.require_paired_tools(&self.session)?;
         let current = Store::open(&self.local_dir)?.paired_machines()?;
         let mut reachable = Vec::new();
         let mut unreachable = Vec::new();
@@ -376,7 +376,7 @@ impl MessagingClient {
         &self,
         target: &str,
     ) -> Result<Option<super::local_host::authz::store::PairedMachine>> {
-        use super::local_host::{authz::store::Store, machines, private_peer, publication};
+        use super::local_host::{authz::store::Store, machines, private_peer};
         let store = Store::open(&self.local_dir)?;
         let paired = store.paired_machines()?;
         let pin = store.target(target)?;
@@ -392,10 +392,7 @@ impl MessagingClient {
         if paired.is_empty() {
             return Ok(None);
         }
-        anyhow::ensure!(
-            !publication::externally_shared_sessions(&self.local_dir)?.contains(&self.session),
-            "a shared session cannot use paired-machine messaging"
-        );
+        store.require_paired_tools(&self.session)?;
         let relay = private_peer::Relay {
             http: &self.http,
             origin: &self.origin,
@@ -444,9 +441,13 @@ impl MessagingClient {
     ) -> Result<(String, Option<String>)> {
         use super::local_host::{private_peer, settings::Settings};
         if prepared.is_paired_message() {
-            anyhow::ensure!(super::local_host::agent_link::source_registered(&self.local_dir, &self.session).await?
-                && !super::local_host::publication::externally_shared_sessions(&self.local_dir)?.contains(&self.session),
-                "paired messaging requires a registered source session that is not externally shared");
+            super::local_host::authz::store::Store::open(&self.local_dir)?
+                .require_paired_tools(&self.session)?;
+            anyhow::ensure!(
+                super::local_host::agent_link::source_registered(&self.local_dir, &self.session)
+                    .await?,
+                "paired messaging requires a registered source session"
+            );
         }
         let transport = Settings::load(&self.local_dir)?.transport;
         let relay = private_peer::Relay {
