@@ -1194,8 +1194,10 @@ impl Store {
         if version >= 18 {
             // These schemas already contain the authority tables. NULL preserves
             // legacy approvals whose signer was never durably recorded.
-            tx.execute_batch("ALTER TABLE credentials ADD COLUMN approver TEXT;
-                              ALTER TABLE grants ADD COLUMN approver TEXT;")?;
+            tx.execute_batch(
+                "ALTER TABLE credentials ADD COLUMN approver TEXT;
+                              ALTER TABLE grants ADD COLUMN approver TEXT;",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
