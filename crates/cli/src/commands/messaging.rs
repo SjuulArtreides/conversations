@@ -191,6 +191,7 @@ impl MessagingClient {
             ("GET", ["messages", id]) => return self.message_status(id).await,
             ("POST", ["end"]) => return self.local_end(body).await,
             ("POST", ["handoffs"]) => return self.local_handoff(body).await,
+            ("POST", ["paired-handoffs"]) => return self.remote_handoff(body).await,
             (_, ["handoffs", ..]) => {
                 bail!("handoffs are local to this machine and no longer use the server")
             }
@@ -552,6 +553,201 @@ impl MessagingClient {
         .await
     }
 
+    /// Ask a paired machine to start a handoff child. The source stays
+    /// here; the child's working directory and launcher are validated on the
+    /// target. A retry with the same idempotency key reuses the signed bytes
+    /// and the recorded child session id, so no second child can be started.
+    async fn remote_handoff(&self, body: Option<Value>) -> Result<Value> {
+        use super::local_host::{
+            agent_link::{self as link, BeginPairedStart},
+            authz::store::{now_secs, Store},
+            machines, private_peer,
+            settings::Settings,
+        };
+        let body = body.context("missing handoff body")?;
+        let get = |k: &str| body[k].as_str().map(str::to_owned);
+        let needle = get("machine")
+            .context("machine is required: pass a paired machine label or fingerprint")?;
+        let brief = get("brief").context("brief is required")?;
+        let idem = get("idempotency_key").context("idempotency_key is required")?;
+        let agent_name = get("agent").context("agent is required for paired-machine handoffs; sessions_handoff on a paired target cannot infer it yet")?;
+        let agent = match serde_json::from_value::<conversations_core::AgentKind>(json!(agent_name))
+        {
+            Ok(kind) => kind,
+            Err(_) => bail!("unknown agent: choose claude, codex, or opencode"),
+        };
+        anyhow::ensure!(
+            matches!(
+                agent,
+                conversations_core::AgentKind::Claude
+                    | conversations_core::AgentKind::Codex
+                    | conversations_core::AgentKind::OpenCode
+            ),
+            "paired-machine handoffs cannot start a bare shell"
+        );
+        let cwd = get("cwd");
+        let model = conversations_core::messaging::validate_handoff_model(
+            agent,
+            body["model"].as_str(),
+            body["variant"].as_str(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(
+            link::source_registered(&self.local_dir, &self.session).await?,
+            "this session is not registered with the local host; paired-machine starts sign only for managed sessions"
+        );
+        // The guest-typing rule lives in one function. Called here before
+        // signing so a source that lets a guest type cannot steer a start, and
+        // again below (see note) when the signed bytes reach the channel.
+        tokio::task::spawn_blocking({
+            let dir = self.local_dir.clone();
+            let source = self.session.clone();
+            move || Store::open(&dir)?.require_paired_tools(&source)
+        })
+        .await??;
+        let machine = {
+            let dir = self.local_dir.clone();
+            tokio::task::spawn_blocking(move || machines::resolve_paired_machine(&dir, &needle))
+                .await??
+        };
+        let model_json = model
+            .as_ref()
+            .map(|m| serde_json::to_value(m).expect("serialisable"));
+        let begin = {
+            let dir = self.local_dir.clone();
+            let source = self.session.clone();
+            let machine = machine.clone();
+            let idem = idem.clone();
+            let brief = brief.clone();
+            let cwd = cwd.clone();
+            let model_json = model_json.clone();
+            let agent_str = agent.as_str().to_owned();
+            tokio::task::spawn_blocking(move || {
+                link::begin_paired_start(
+                    &dir,
+                    &source,
+                    &machine,
+                    &agent_str,
+                    cwd.as_deref(),
+                    &brief,
+                    None,
+                    &idem,
+                    model_json.as_ref(),
+                    now_secs(),
+                )
+            })
+            .await??
+        };
+        match begin {
+            BeginPairedStart::Done {
+                child,
+                host_id,
+                label,
+                state,
+            } => Ok(json!({
+                "session_id": child,
+                "source_session_id": self.session,
+                "host_id": host_id,
+                "machine": label,
+                "status": paired_status(&state),
+                "dispatched": true,
+                "agent": agent.as_str(),
+                "model": body.get("model"),
+                "variant": body.get("variant"),
+                "note": paired_note(&state),
+            })),
+            BeginPairedStart::Post {
+                prepared,
+                child,
+                label,
+            } => {
+                // Guest-typing rule is re-checked immediately before the
+                // signed bytes are written to the channel: a guest grant
+                // added between `begin_paired_start` and now must not slip
+                // through.
+                {
+                    let dir = self.local_dir.clone();
+                    let source = self.session.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Store::open(&dir)?.require_paired_tools(&source)
+                    })
+                    .await??;
+                }
+                let transport = Settings::load(&self.local_dir)?.transport;
+                let relay = private_peer::Relay {
+                    http: &self.http,
+                    origin: &self.origin,
+                    cookie: self.cookie.as_deref(),
+                };
+                let (status, detail) = private_peer::exchange(
+                    &relay,
+                    &self.local_dir,
+                    &prepared,
+                    &transport,
+                )
+                .await
+                .context(
+                    "no signed answer: the paired start may or may not have been admitted; retry with the same idempotency_key",
+                )?;
+                let host_id = prepared.host_id.clone();
+                match status.as_str() {
+                    "executed" | "replayed" => {
+                        let state = match status.as_str() {
+                            "executed" => "started",
+                            _ => "replayed",
+                        };
+                        let dir = self.local_dir.clone();
+                        let source = self.session.clone();
+                        let host = host_id.clone();
+                        let idem_c = idem.clone();
+                        tokio::task::spawn_blocking(move || {
+                            link::mark_paired_started(&dir, &source, &host, &idem_c, state, None)
+                        })
+                        .await??;
+                        Ok(json!({
+                            "session_id": child,
+                            "source_session_id": self.session,
+                            "host_id": host_id,
+                            "machine": label,
+                            "status": paired_status(state),
+                            "dispatched": true,
+                            "agent": agent.as_str(),
+                            "model": body.get("model"),
+                            "variant": body.get("variant"),
+                            "note": paired_note(state),
+                        }))
+                    }
+                    "refused" if detail.as_deref() == Some("unknown operation") => {
+                        bail!("the paired target does not support paired-machine session start; update its Conversations host")
+                    }
+                    other => {
+                        let reason = detail
+                            .as_deref()
+                            .map(|d| format!("{other}: {d}"))
+                            .unwrap_or_else(|| other.to_owned());
+                        let dir = self.local_dir.clone();
+                        let source = self.session.clone();
+                        let host = host_id.clone();
+                        let idem_c = idem.clone();
+                        let reason_for_store = reason.clone();
+                        tokio::task::spawn_blocking(move || {
+                            link::mark_paired_started(
+                                &dir,
+                                &source,
+                                &host,
+                                &idem_c,
+                                "failed",
+                                Some(&reason_for_store),
+                            )
+                        })
+                        .await??;
+                        bail!("the paired target refused the start ({reason})")
+                    }
+                }
+            }
+        }
+    }
+
     async fn local_end(&self, body: Option<Value>) -> Result<Value> {
         use super::local_host::protocol::{ClientMessage, ServerMessage};
         let body = body.context("missing end body")?;
@@ -648,6 +844,31 @@ fn state_note(state: &str) -> &'static str {
         "acknowledged" => "The recipient host reports the message was acknowledged by its agent or answered by a reply. Not proof of completion.",
         "absent" => "The recipient host holds no such message from this machine. Retry messages_send with the same idempotency_key.",
         "unconfirmed" => "The recipient host never confirmed admission. Retry messages_send with the same idempotency_key.",
+        _ => "",
+    }
+}
+
+fn paired_status(state: &str) -> &'static str {
+    match state {
+        "started" | "replayed" => "started",
+        other => other_static(other),
+    }
+}
+
+fn other_static(state: &str) -> &'static str {
+    match state {
+        "failed" => "failed",
+        "uncertain" => "uncertain",
+        _ => "started",
+    }
+}
+
+fn paired_note(state: &str) -> &'static str {
+    match state {
+        "started" => "The paired target reports the child session has started on that machine. Follow it in that host's UI; ending it from here is not available yet.",
+        "replayed" => "The paired target already held this request and replayed its earlier result; no second child was started.",
+        "failed" => "The paired target refused the start. See the error in the response for details.",
+        "uncertain" => "The paired target did not confirm the start in time. Retry with the same idempotency key.",
         _ => "",
     }
 }

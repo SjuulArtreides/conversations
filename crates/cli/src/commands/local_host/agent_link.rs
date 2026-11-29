@@ -18,8 +18,11 @@ use ring::{digest, signature};
 
 use super::authz::{
     self,
-    envelope::{agent_message_id, key_id, valid_session_id, DOMAIN_OP, MAX_REPLY_TEXT_BYTES},
-    store::{PairedMachine, SendRow, Store},
+    envelope::{
+        agent_message_id, key_id, valid_session_id, DOMAIN_OP, MAX_PAIRED_BRIEF_BYTES,
+        MAX_PAIRED_CWD_BYTES, MAX_PAIRED_IDEM_BYTES, MAX_REPLY_TEXT_BYTES,
+    },
+    store::{PairedMachine, PairedStartSendRow, SendRow, Store},
 };
 
 pub const HOST_DESCRIPTOR_PREFIX: &str = authz::attest::DESCRIPTOR_PREFIX;
@@ -457,6 +460,241 @@ pub fn mark_queued(
         .context("the send is no longer recorded")?;
     row.message_id = message_id.to_owned();
     Ok(shown(record(&mut store, &row, "queued", now)?.state))
+}
+
+/// What a request for a paired-machine session start should do next.
+pub enum BeginPairedStart {
+    /// The target host already vouched for this request; the recorded outcome
+    /// is reported without a new network attempt.
+    Done {
+        child: String,
+        host_id: String,
+        label: String,
+        state: String,
+    },
+    /// Post exactly these stored bytes to the target.
+    Post {
+        prepared: Prepared,
+        child: String,
+        label: String,
+    },
+}
+
+/// Bind a semantic paired-start request to its signed envelope. Any mismatch
+/// in brief, cwd, agent or (target) child UUID under the same source session
+/// and idempotency key is refused rather than signed again.
+#[allow(clippy::too_many_arguments)]
+fn paired_start_digest(
+    source: &str,
+    host_id: &str,
+    child: &str,
+    agent: &str,
+    cwd: Option<&str>,
+    brief: &str,
+    launcher: Option<&str>,
+    model: Option<&str>,
+) -> Vec<u8> {
+    let mut input = b"conversations-paired-start/v1\n".to_vec();
+    for part in [
+        source,
+        host_id,
+        child,
+        agent,
+        cwd.unwrap_or(""),
+        brief,
+        launcher.unwrap_or(""),
+        model.unwrap_or(""),
+    ] {
+        input.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        input.extend_from_slice(part.as_bytes());
+    }
+    digest::digest(&digest::SHA256, &input).as_ref().to_vec()
+}
+
+/// Sign a fresh paired-start envelope and store it before the first exchange.
+#[allow(clippy::too_many_arguments)]
+fn sign_paired_start(
+    store: &mut Store,
+    machine: &PairedMachine,
+    source: &str,
+    child: &str,
+    agent: &str,
+    cwd: Option<&str>,
+    brief: &str,
+    launcher: Option<&str>,
+    idem: &str,
+    model_json: Option<&serde_json::Value>,
+    now: i64,
+) -> Result<Prepared> {
+    let mut args = serde_json::json!({
+        "session": child,
+        "source": source,
+        "source_host": store.host_id()?,
+        "agent": agent,
+        "brief": brief,
+        "idem": idem,
+    });
+    if let Some(cwd) = cwd {
+        args["cwd"] = serde_json::Value::String(cwd.into());
+    }
+    if let Some(launcher) = launcher {
+        args["launcher"] = serde_json::Value::String(launcher.into());
+    }
+    if let Some(model) = model_json {
+        args["model"] = model.clone();
+    }
+    let jti = uuid::Uuid::new_v4().simple().to_string();
+    let (kid, payload, sig) = sign_op_for(
+        store,
+        &machine.host_id,
+        child,
+        "agent.paired.start",
+        args,
+        &jti,
+        now,
+        120,
+    )?;
+    Ok(Prepared {
+        message_id: child.to_owned(),
+        host_id: machine.host_id.clone(),
+        host_key: machine.host_key.clone(),
+        kid,
+        payload,
+        sig,
+    })
+}
+
+/// Decide what a paired-machine session start does. Like [`begin_send`], the
+/// FIRST signed envelope is persisted BEFORE any network use. A retry (later,
+/// after a restart, after a lost answer) reuses the same bytes; a different
+/// brief, agent, directory, launcher, model or target under the same source
+/// session and idempotency key is refused rather than signed again.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_paired_start(
+    dir: &Path,
+    source: &str,
+    machine: &PairedMachine,
+    agent: &str,
+    cwd: Option<&str>,
+    brief: &str,
+    launcher: Option<&str>,
+    idem: &str,
+    model: Option<&serde_json::Value>,
+    now: i64,
+) -> Result<BeginPairedStart> {
+    ensure!(valid_session_id(source), "invalid source session");
+    ensure!(
+        (1..=MAX_PAIRED_IDEM_BYTES).contains(&idem.len()),
+        "idempotency_key must be 1-{MAX_PAIRED_IDEM_BYTES} bytes"
+    );
+    ensure!(
+        !brief.trim().is_empty() && brief.len() <= MAX_PAIRED_BRIEF_BYTES && !brief.contains('\0'),
+        "brief must be 1-{MAX_PAIRED_BRIEF_BYTES} bytes"
+    );
+    if let Some(cwd) = cwd {
+        ensure!(
+            !cwd.is_empty()
+                && cwd.len() <= MAX_PAIRED_CWD_BYTES
+                && !cwd.contains('\0')
+                && !cwd.chars().any(char::is_control),
+            "cwd must be 1-{MAX_PAIRED_CWD_BYTES} bytes, no NUL or control characters, or omitted to use the target's default"
+        );
+    }
+    let model_str = model
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| model.map(ToString::to_string));
+    let mut store = open(dir)?;
+    ensure!(
+        store.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
+        "machine pairing changed since discovery"
+    );
+    if let Some(row) = store.paired_start_send_get(source, &machine.host_id, idem)? {
+        let digest = paired_start_digest(
+            source,
+            &machine.host_id,
+            &row.child,
+            agent,
+            cwd,
+            brief,
+            launcher,
+            model_str.as_deref(),
+        );
+        ensure!(
+            row.request_sha256 == digest,
+            "idempotency key already used for a different paired-machine start"
+        );
+        return Ok(match row.state.as_str() {
+            "prepared" if now <= row.exp => BeginPairedStart::Post {
+                prepared: Prepared {
+                    message_id: row.child.clone(),
+                    host_id: row.host_id.clone(),
+                    host_key: machine.host_key.clone(),
+                    kid: row.kid.clone(),
+                    payload: row.payload.clone(),
+                    sig: row.sig.clone(),
+                },
+                child: row.child.clone(),
+                label: machine.label.clone(),
+            },
+            "prepared" => bail!(
+                "delivery unknown for paired-start {}; the signed request expired. Use the same idempotency key to retry so no second child session can start",
+                row.child
+            ),
+            state => BeginPairedStart::Done {
+                child: row.child.clone(),
+                host_id: row.host_id.clone(),
+                label: machine.label.clone(),
+                state: state.to_owned(),
+            },
+        });
+    }
+    let child = uuid::Uuid::new_v4().hyphenated().to_string();
+    let prepared = sign_paired_start(
+        &mut store, machine, source, &child, agent, cwd, brief, launcher, idem, model, now,
+    )?;
+    let digest = paired_start_digest(
+        source,
+        &machine.host_id,
+        &child,
+        agent,
+        cwd,
+        brief,
+        launcher,
+        model_str.as_deref(),
+    );
+    let row = PairedStartSendRow {
+        source_session: source.to_owned(),
+        host_id: machine.host_id.clone(),
+        idem: idem.to_owned(),
+        request_sha256: digest,
+        child: child.clone(),
+        payload: prepared.payload.clone(),
+        sig: prepared.sig.clone(),
+        kid: prepared.kid.clone(),
+        exp: now + 120,
+        state: "prepared".into(),
+        detail: None,
+    };
+    store.paired_start_send_put(&row)?;
+    Ok(BeginPairedStart::Post {
+        prepared,
+        child,
+        label: machine.label.clone(),
+    })
+}
+
+/// Record that the target host admitted this paired-start (or that it replayed
+/// an earlier one), and return the state as now stored.
+pub fn mark_paired_started(
+    dir: &Path,
+    source: &str,
+    host_id: &str,
+    idem: &str,
+    state: &str,
+    detail: Option<&str>,
+) -> Result<()> {
+    open(dir)?.paired_start_send_settle(source, host_id, idem, state, detail)
 }
 
 /// What a status request for message `id` of `session` should consult.

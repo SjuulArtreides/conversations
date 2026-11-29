@@ -799,6 +799,253 @@ async fn journey(mode: Mode, _turn: Option<&Turn>) {
     receiver.close().await;
 }
 
+// ----------------------------------------------------- paired-start Stage 2 --
+
+/// End-to-end real-host test that a paired-machine handoff starts a session on
+/// the paired target, honours idempotency, expands `~`, uses the target's
+/// default cwd when none is given, lists candidates for an ambiguous label,
+/// refuses a start after unpairing on the target and a start from a
+/// guest-writable source, and that the local (no-machine) handoff still works
+/// unchanged. Covers the Stage 2 behaviour set from the brief.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    a.start().await;
+    b.start().await;
+    a.start_session(S).await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+
+    // Discover the paired machine to get its label + fingerprint as the agent
+    // would see it. Use that label for the handoff.
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let listed = mcp.tool("sessions_list", json!({})).await.unwrap();
+    let machine_label = listed["reachable_machines"][0]["label"]
+        .as_str()
+        .expect("reachable machine has a label")
+        .to_owned();
+
+    // 1. Paired start: request a session on B with an explicit cwd on B.
+    let cwd_on_b = b.work.display().to_string();
+    let paired = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "write a poem",
+                "idempotency_key": "paired-1",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": &cwd_on_b,
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "paired start failed: {e}\nrelay: {}\nA: {}\nB: {}",
+                central.recorded.relay_log(),
+                a.log(),
+                b.log()
+            )
+        });
+    assert_eq!(paired["status"], "started", "{paired}");
+    assert_eq!(paired["machine"], machine_label);
+    let child = paired["session_id"].as_str().expect("child id").to_owned();
+    // The signed child UUID is recorded on the target and bound to this source.
+    let recorded_child: String = rusqlite::Connection::open_with_flags(
+        b.runtime.join("authz.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT child_session_id FROM paired_session_starts WHERE source_host=?1 AND source_session=?2 AND idem=?3",
+        [&a_id, S, "paired-1"],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(recorded_child, child);
+    // The child session is live on B as a signed-start row, with its paired
+    // lineage attached via paired_session_starts (above).
+    let origin: String = rusqlite::Connection::open_with_flags(
+        b.runtime.join("authz.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT origin FROM sessions WHERE session_id=?1",
+        [&child],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(origin, "signed_start");
+    // 2b. Replayed by idempotency key: the same child is returned, nothing starts twice.
+    let replay = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "write a poem",
+                "idempotency_key": "paired-1",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": &cwd_on_b,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["session_id"], child, "{replay}");
+    let starts_on_b: i64 = rusqlite::Connection::open_with_flags(
+        b.runtime.join("authz.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row("SELECT COUNT(*) FROM paired_session_starts", [], |r| {
+        r.get(0)
+    })
+    .unwrap();
+    assert_eq!(starts_on_b, 1, "a replayed key must not reserve another");
+
+    // 3. No cwd → target's startup folder (B's default `work` folder).
+    let default_dir = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "pick your own folder",
+                "idempotency_key": "paired-2",
+                "agent": "claude",
+                "machine": machine_label,
+            }),
+        )
+        .await
+        .unwrap();
+    let default_child = default_dir["session_id"].as_str().unwrap().to_owned();
+    let default_cwd: String = rusqlite::Connection::open_with_flags(
+        b.runtime.join("authz.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT cwd FROM sessions WHERE session_id=?1",
+        [&default_child],
+        |r| r.get(0),
+    )
+    .unwrap();
+    let canonical = std::fs::canonicalize(&b.work)
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(
+        default_cwd == cwd_on_b || default_cwd == canonical,
+        "default cwd {default_cwd} did not match {cwd_on_b} or {canonical}"
+    );
+
+    // 4. Missing directory → the target's own filesystem error.
+    let missing = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "wrong place",
+                "idempotency_key": "paired-3",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": "/no/such/directory/really-not-here",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing.contains("does not exist on this host"),
+        "unexpected missing-dir error: {missing}"
+    );
+
+    // 5. Unknown machine name is rejected with the candidate list.
+    let unknown = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "wrong machine",
+                "idempotency_key": "paired-4",
+                "agent": "claude",
+                "machine": "no-such-label",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("no paired machine matches") && unknown.contains(&machine_label),
+        "unknown-machine error: {unknown}"
+    );
+
+    // 6. Guest-writable source: block paired starts via paired_tools_allowed.
+    a.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{S}','session.write',0,NULL);"
+    ));
+    let guest_blocked = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "blocked",
+                "idempotency_key": "paired-5",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": &cwd_on_b,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        guest_blocked.contains("Other people can type into this session"),
+        "guest-writable error: {guest_blocked}"
+    );
+    // Clean the fake guest grant up: the rest of the test wants the normal rule.
+    a.authz_sql("DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';");
+
+    // 7. Unpair on B: a paired start is refused from A, even if A's local
+    // pairing is still there (because the notification from B never arrived).
+    b.cli(&["machine", "unpair", "--yes", &a_id]);
+    let after_unpair = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "too late",
+                "idempotency_key": "paired-6",
+                "agent": "claude",
+                "machine": machine_label,
+                "cwd": &cwd_on_b,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        after_unpair.contains("refused the start") || after_unpair.contains("no paired machine"),
+        "post-unpair error: {after_unpair}"
+    );
+
+    // 8. The local handoff path is unchanged by Stage 2: no `machine` set,
+    // and B is never asked.
+    let before_b = central.recorded.relay_requests(&b_id, "peer_offer");
+    let local = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "local work",
+                "idempotency_key": "local-after-paired",
+                "agent": "claude",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        central.recorded.relay_requests(&b_id, "peer_offer"),
+        before_b
+    );
+    assert!(local["session_id"].as_str().is_some(), "{local}");
+}
 // ------------------------------------------------------------------- turn --
 
 struct Turn {

@@ -287,7 +287,20 @@ const PAIRED_START_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS paired_session_s
   admitted_at INTEGER NOT NULL,
   PRIMARY KEY(source_host, source_session, idem));
 CREATE UNIQUE INDEX IF NOT EXISTS paired_session_starts_by_child
-  ON paired_session_starts(child_session_id);"#;
+  ON paired_session_starts(child_session_id);
+-- Source side of paired-machine starts: one row per logical request
+-- (source_session, host_id, idem). The FIRST signed envelope is stored before
+-- it is sent and reused byte-for-byte on retry; `request_sha256` binds the
+-- semantic request so a different agent, cwd, brief or child uuid under the
+-- same key is refused.
+CREATE TABLE IF NOT EXISTS paired_start_sends(
+  source_session TEXT NOT NULL, host_id TEXT NOT NULL, idem TEXT NOT NULL,
+  request_sha256 BLOB NOT NULL, child_session_id TEXT NOT NULL,
+  payload BLOB NOT NULL, sig BLOB NOT NULL, kid TEXT NOT NULL,
+  exp INTEGER NOT NULL, state TEXT NOT NULL, detail TEXT,
+  PRIMARY KEY(source_session, host_id, idem));
+CREATE UNIQUE INDEX IF NOT EXISTS paired_start_sends_by_child
+  ON paired_start_sends(child_session_id);"#;
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS host_identity(
   id INTEGER PRIMARY KEY CHECK(id = 1), pkcs8 BLOB NOT NULL, public_key BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -694,6 +707,24 @@ pub struct PairedStartRecord {
     pub agent: String,
     pub cwd: String,
     pub admitted_at: i64,
+}
+
+/// Source-side durable record of one paired-start request this machine sent to
+/// a paired target. The signed bytes are stored before the first send and
+/// reused byte-for-byte on retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedStartSendRow {
+    pub source_session: String,
+    pub host_id: String,
+    pub idem: String,
+    pub request_sha256: Vec<u8>,
+    pub child: String,
+    pub payload: Vec<u8>,
+    pub sig: Vec<u8>,
+    pub kid: String,
+    pub exp: i64,
+    pub state: String,
+    pub detail: Option<String>,
 }
 
 pub struct Store {
@@ -4281,6 +4312,81 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// Fetch this host's row for a logical paired start it requested, if any.
+    pub fn paired_start_send_get(
+        &self,
+        source: &str,
+        host_id: &str,
+        idem: &str,
+    ) -> Result<Option<PairedStartSendRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_session,host_id,idem,request_sha256,child_session_id,payload,sig,kid,exp,state,detail
+                 FROM paired_start_sends WHERE source_session=?1 AND host_id=?2 AND idem=?3",
+                params![source, host_id, idem],
+                |r| {
+                    Ok(PairedStartSendRow {
+                        source_session: r.get(0)?,
+                        host_id: r.get(1)?,
+                        idem: r.get(2)?,
+                        request_sha256: r.get(3)?,
+                        child: r.get(4)?,
+                        payload: r.get(5)?,
+                        sig: r.get(6)?,
+                        kid: r.get(7)?,
+                        exp: r.get(8)?,
+                        state: r.get(9)?,
+                        detail: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Insert or replace a paired-start send row.
+    pub fn paired_start_send_put(&mut self, row: &PairedStartSendRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO paired_start_sends(source_session,host_id,idem,request_sha256,child_session_id,payload,sig,kid,exp,state,detail)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(source_session,host_id,idem) DO UPDATE SET
+               request_sha256=excluded.request_sha256, child_session_id=excluded.child_session_id,
+               payload=excluded.payload, sig=excluded.sig, kid=excluded.kid,
+               exp=excluded.exp, state=excluded.state, detail=excluded.detail",
+            params![
+                row.source_session,
+                row.host_id,
+                row.idem,
+                row.request_sha256,
+                row.child,
+                row.payload,
+                row.sig,
+                row.kid,
+                row.exp,
+                row.state,
+                row.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Advance a stored row to a terminal state (the target vouched for it).
+    pub fn paired_start_send_settle(
+        &mut self,
+        source: &str,
+        host_id: &str,
+        idem: &str,
+        state: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE paired_start_sends SET state=?4, detail=?5
+             WHERE source_session=?1 AND host_id=?2 AND idem=?3",
+            params![source, host_id, idem, state, detail],
+        )?;
+        Ok(())
     }
 
     /// Fixed host identity so signatures captured from a real browser can be

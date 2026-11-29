@@ -72,7 +72,7 @@ struct Receive {
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Handoff {
-    /// The task and necessary context for the new session. Maximum 16 KiB.
+    /// The task and necessary context for the new session. Maximum 16 KiB for local handoffs; 8 KiB for paired-machine handoffs (`machine` set).
     brief: String,
     /// Stable key for this handoff. Reuse it to inspect status or retry dispatch without creating another session.
     idempotency_key: String,
@@ -84,6 +84,12 @@ struct Handoff {
     /// Variant of the model: OpenCode variant (for example high, checked against its catalog), Claude effort (low, medium, high, xhigh, max) or Codex reasoning effort (passed through unchecked). Requires model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     variant: Option<String>,
+    /// Start the child on another paired machine instead of this one. Pass the paired machine's label or fingerprint as sessions_list shows it. The target host validates everything locally (working directory, settings). Ending the remote session is not yet available in this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+    /// Target working directory on the chosen machine. A leading `~` is expanded by the target host against its own HOME. Omit to use the target host's default startup folder. Ignored for local handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -205,7 +211,7 @@ impl MessagingMcp {
     }
 
     #[tool(
-        description = "Start a new coding session on THIS machine as a handoff, through the local host socket. Supply an explicit brief and reuse the idempotency key for retries. The source stays open. The host uses its own local settings and working directory. Cannot start sessions on another computer, and remote agents cannot request it. Optional model and variant select the child model. OpenCode startup is confirmed by its local plugin; poll starting with the same key, and never create a replacement after an uncertain result."
+        description = "Start a new coding session as a handoff. By default the child runs on THIS machine through the local host socket. Set `machine` (label or fingerprint from sessions_list) to start the child on one of your paired machines instead; the target host validates the working directory and uses its own settings. Supply an explicit brief and reuse the idempotency key for retries. The source stays open. Cannot start sessions on machines you have not paired, and remote agents cannot request it. Optional model and variant select the child model. OpenCode startup is confirmed by its local plugin; poll starting with the same key, and never create a replacement after an uncertain result. Ending a paired-machine child is not available in this version."
     )]
     async fn sessions_handoff(
         &self,
@@ -216,12 +222,18 @@ impl MessagingMcp {
         if matches!(self.binding, ClientBinding::OpenCode { .. }) && request.agent.is_none() {
             request.agent = Some(HandoffAgent::OpenCode);
         }
+        let remote = request.machine.is_some();
         // The host confirms an OpenCode model only after the TUI has prompted on it.
         let poll_seconds = if request.model.is_some() { 150 } else { 30 };
         let result = async {
             let client = self.client(&context).await?;
+            let path = if remote {
+                &["paired-handoffs"][..]
+            } else {
+                &["handoffs"][..]
+            };
             let mut result = client
-                .request(Method::POST, &["handoffs"], Some(json!(request)))
+                .request(Method::POST, path, Some(json!(request)))
                 .await?;
             if let Some(id) = result["session_id"].as_str() {
                 result["session_url"] = json!(client.session_url(id)?);

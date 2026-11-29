@@ -4287,14 +4287,16 @@ async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Res
             } else {
                 PathBuf::from(requested)
             };
-            ensure!(
-                candidate.is_absolute(),
-                "working directory {requested} is not absolute on this host"
-            );
-            ensure!(
-                candidate.is_dir(),
-                "working directory {requested} does not exist on this host"
-            );
+            if !candidate.is_absolute() {
+                return Err(anyhow::Error::new(PrivateFailure(
+                    "working directory is not absolute on this host",
+                )));
+            }
+            if !candidate.is_dir() {
+                return Err(anyhow::Error::new(PrivateFailure(
+                    "working directory does not exist on this host",
+                )));
+            }
             candidate
         }
     };
