@@ -1189,6 +1189,9 @@ impl Store {
         if version == SCHEMA_VERSION {
             return Ok(());
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS legacy_grant_epochs(
+            cred_id TEXT NOT NULL, session_id TEXT NOT NULL, cap TEXT NOT NULL, epoch INTEGER NOT NULL,
+            PRIMARY KEY(cred_id, session_id, cap, epoch))")?;
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
         tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
         if version >= 18 {
@@ -1198,6 +1201,8 @@ impl Store {
                 "ALTER TABLE credentials ADD COLUMN approver TEXT;
                               ALTER TABLE grants ADD COLUMN approver TEXT;",
             )?;
+            tx.execute_batch("INSERT OR IGNORE INTO legacy_grant_epochs
+                SELECT cred_id, session_id, cap, COALESCE(epoch,0) FROM grants WHERE revoked_at IS NULL")?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
@@ -2219,7 +2224,9 @@ impl Store {
         Self::collect_tree(tx, kid)?;
         let mut stmt = tx.prepare("SELECT 'credential ' || cred_id || ' ' || label FROM credentials WHERE revoked_at IS NULL AND cred_id IN revoked_tree
             UNION ALL SELECT 'delegation ' || dlg_id || ' browser ' || browser_kid FROM delegations WHERE revoked_at IS NULL AND parent_cred IN revoked_tree
-            UNION ALL SELECT 'grant ' || cred_id || ' ' || session_id || ' ' || cap || ' (epoch ' || COALESCE(epoch,0) || ')' FROM grants WHERE revoked_at IS NULL AND (cred_id IN revoked_tree OR approver IN revoked_tree)
+            UNION ALL SELECT 'grant ' || cred_id || ' ' || session_id || ' ' || cap || ' (epoch ' || COALESCE(epoch,0) || ')' ||
+                CASE WHEN EXISTS(SELECT 1 FROM legacy_grant_epochs l WHERE l.cred_id=g.cred_id AND l.session_id=g.session_id AND l.cap=g.cap AND l.epoch=COALESCE(g.epoch,0))
+                     THEN ' (legacy approval history unavailable)' ELSE '' END FROM grants g WHERE revoked_at IS NULL AND (cred_id IN revoked_tree OR approver IN revoked_tree)
             UNION ALL SELECT 'machine ' || host_id || ' ' || label FROM paired_machines WHERE unpaired_at IS NULL AND agent_kid IN revoked_tree ORDER BY 1")?;
         let rows = stmt
             .query_map([], |r| r.get(0))?
@@ -3923,13 +3930,30 @@ fn legacy_host_keeps_unknown_approvals_as_local_roots() {
         let second = store
             .pair_machine(&[3; 32], &[4; 32], "Laptop", 10)
             .unwrap();
+        for kid in [&first, &second] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO grants(cred_id,session_id,cap,granted_at)
+                 VALUES(?1,'session-A','session.write',11)",
+                    [kid],
+                )
+                .unwrap();
+        }
         store
             .conn
             .execute_batch(
-                "ALTER TABLE credentials DROP COLUMN approver;
+                "DROP TABLE legacy_grant_epochs;
+                 ALTER TABLE credentials DROP COLUMN approver;
             ALTER TABLE grants DROP COLUMN approver;",
             )
             .unwrap();
+        if version < 20 {
+            store
+                .conn
+                .execute_batch("DROP TABLE paired_session_routes; DROP TABLE agent_message_audit")
+                .unwrap();
+        }
         if version == 18 {
             store
                 .conn
@@ -3949,8 +3973,114 @@ fn legacy_host_keeps_unknown_approvals_as_local_roots() {
             .iter()
             .all(|m| m.approver.is_none()));
         assert!(upgraded.holds_full_control(&first).unwrap());
+        for kid in [&first, &second] {
+            let preview = upgraded.revocation_preview(kid).unwrap();
+            assert!(
+                preview
+                    .iter()
+                    .any(|line| line.contains("session-A session.write")
+                        && line.contains("legacy approval history unavailable")),
+                "schema {version}"
+            );
+        }
         upgraded.revoke_credential(&first, 20).unwrap();
         assert!(upgraded.holds_full_control(&second).unwrap());
         assert_eq!(upgraded.paired_machines().unwrap().len(), 1);
+        upgraded
+            .unpair_machine(&key_id(&[3; 32]), 21)
+            .unwrap()
+            .unwrap();
+        for kid in [&first, &second] {
+            let active: i64 = upgraded
+                .conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM grants WHERE cred_id=?1 AND revoked_at IS NULL)
+                 + (SELECT count(*) FROM credentials WHERE cred_id=?1 AND revoked_at IS NULL)",
+                    [kid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active, 0, "schema {version} retained authority");
+        }
     }
+}
+
+#[test]
+fn cascading_guest_grant_removal_must_not_enable_paired_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut store = Store::open(temp.path()).unwrap();
+    let approver = store
+        .pair_machine(&[1; 32], &[2; 32], "Approver", 10)
+        .unwrap();
+    store
+        .pair_machine(&[3; 32], &[4; 32], "Other machine", 10)
+        .unwrap();
+    let guest = store
+        .enroll(
+            Kind::Agent,
+            Alg::Ed25519,
+            &[5; 32],
+            "Guest",
+            &[Grant {
+                cap: Cap::SessionWrite,
+                session: None,
+                ceiling_only: true,
+            }],
+        )
+        .unwrap();
+    const SESSION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let tx = store.conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sessions(session_id,agent,cwd,launcher,origin,created_at,updated_at)
+                VALUES(?1,'codex','/tmp','codex','adopted',9,9)",
+        [SESSION],
+    )
+    .unwrap();
+    assert_eq!(
+        change_session_grants(
+            &tx,
+            SESSION,
+            &guest,
+            &[Cap::SessionWrite],
+            false,
+            11,
+            Some(&approver)
+        )
+        .unwrap(),
+        None
+    );
+    tx.commit().unwrap();
+    assert!(store.require_paired_tools(SESSION).is_err());
+
+    // Main revokes only the removed credential and its own grants. At this
+    // savepoint the independently enrolled guest still blocks paired tools.
+    store.conn.execute_batch("SAVEPOINT main_removal").unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE credentials SET revoked_at=12 WHERE cred_id=?1",
+            [&approver],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE grants SET revoked_at=12 WHERE cred_id=?1",
+            [&approver],
+        )
+        .unwrap();
+    assert!(store.require_paired_tools(SESSION).is_err());
+    store
+        .conn
+        .execute_batch("ROLLBACK TO main_removal; RELEASE main_removal")
+        .unwrap();
+
+    store.revoke_credential(&approver, 12).unwrap();
+    assert!(store.paired_machine(&key_id(&[3; 32])).unwrap().is_some());
+    assert!(
+        store.require_paired_tools(SESSION).is_err(),
+        "removing an approver enabled paired tools for a previously guest-writable session"
+    );
 }
