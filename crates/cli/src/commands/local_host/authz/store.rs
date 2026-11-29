@@ -2385,7 +2385,9 @@ impl Store {
 
     pub fn revocation_preview(&mut self, kid: &str) -> Result<Vec<String>> {
         ensure!(super::envelope::valid_key_id(kid), "invalid credential id");
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::preview_in(&tx, kid)
     }
 
@@ -3872,7 +3874,9 @@ impl Store {
     /// Unpair `host_id`: revoke its credential (as `credential revoke` does)
     /// and mark the row. `None` when it was not paired.
     pub fn unpair_preview(&mut self, host_id: &str) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let root = Self::unpair_root(&tx, host_id)?.context("machine is no longer paired")?;
         Self::preview_in(&tx, &root)
     }
