@@ -801,7 +801,7 @@ struct Envelope<A> {
 #[serde(deny_unknown_fields)]
 struct StartArgs {
     session: String,
-    agent: AgentKind,
+    agent: String,
     #[serde(default)]
     launcher: Option<AgentLauncher>,
 }
@@ -1368,17 +1368,20 @@ pub fn verify_as(
             let envelope: Envelope<StartArgs> = expect.envelope()?;
             check_session(&envelope.sess, &envelope.args.session)?;
             // Remote start is for coding agents only; a bare shell is not offered.
-            if envelope.args.agent == AgentKind::Zsh {
-                return Err(Reject::Malformed("agent".into()));
-            }
+            let agent = [AgentKind::Claude, AgentKind::Codex, AgentKind::OpenCode]
+                .into_iter()
+                .find(|agent| agent.as_str() == envelope.args.agent)
+                .ok_or_else(|| {
+                    Reject::Malformed("unsupported agent; choose Claude, Codex, or OpenCode".into())
+                })?;
             if let Some(launcher) = envelope.args.launcher {
-                if !launcher.supports(envelope.args.agent) {
+                if !launcher.supports(agent) {
                     return Err(Reject::Malformed("launcher".into()));
                 }
             }
             Ok(verified(envelope, frame, |a| Operation::SessionStart {
                 session: a.session,
-                agent: a.agent,
+                agent,
                 launcher: a.launcher,
             }))
         }

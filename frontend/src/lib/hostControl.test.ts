@@ -1,3 +1,7 @@
+import { createElement } from "react";
+import { fireEvent, screen } from "@testing-library/react";
+import { useStartNewSession } from "@/components/HostActions";
+import { renderWithProviders } from "@/test/utils";
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1711,6 +1715,60 @@ describe("signed publication", () => {
     await expect(
       hostControl.publicationStatus(host.id, "s1"),
     ).rejects.toMatchObject({ code: "untrusted" });
+  });
+});
+
+describe("new session failure toast", () => {
+  function NewSession() {
+    const { start } = useStartNewSession();
+    return createElement(
+      "button",
+      {
+        onClick: () => void start({ agent: "claude", launcher: "opencode" }),
+      },
+      "New session",
+    );
+  }
+
+  const missingAgent =
+    "claude is not executable on the host PATH; restart the Conversations host from a shell where claude is installed";
+
+  it.each([
+    [
+      "missing executable",
+      missingAgent,
+      `The host could not start the session: ${missingAgent}`,
+    ],
+    ["absent reason", null, "The host could not start the session."],
+    [
+      "0.74.x placeholder",
+      "the host accepted the operation but could not complete it",
+      "The host could not start the session.",
+    ],
+  ])("shows the expected toast for %s", async (_case, detail, expected) => {
+    await pair();
+    await unlocked();
+    replies.push((request) => resultFor(request, "failed", detail));
+    renderWithProviders(createElement(NewSession));
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect((await screen.findByRole("status")).textContent).toBe(expected);
+  });
+
+  it("renders a long host reason as bounded plain text", async () => {
+    await pair();
+    await unlocked();
+    const markup = '<a href="/x">link</a><img>';
+    replies.push((request) =>
+      resultFor(request, "failed", markup + "界".repeat(130)),
+    );
+    renderWithProviders(createElement(NewSession));
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    const toast = await screen.findByRole("status");
+    const prefix = "The host could not start the session: ";
+    expect(toast.textContent).toBe(
+      prefix + markup + "界".repeat(Math.floor((384 - markup.length) / 3)),
+    );
+    expect(toast.querySelector("a, img")).toBeNull();
   });
 });
 

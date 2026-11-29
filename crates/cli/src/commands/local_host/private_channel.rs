@@ -35,7 +35,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use super::{execute_signed, replay_outcome, Host};
+use super::{execute_signed_private, replay_outcome, Host};
 use crate::commands::local_host::authz::{
     self,
     dispatch::Decision,
@@ -689,7 +689,7 @@ async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Bindi
                 }) {
                     Ok(Some(true)) => {}
                     Ok(Some(false)) => break "reply could not be sent".into(),
-                    Ok(None) => break "read authority withdrawn before delivery".into(),
+                    Ok(None) => break "authority withdrawn before delivery".into(),
                     Err(_) => break "the host could not check authority before delivery".into(),
                 }
                 if let Some(notice) = early {
@@ -1363,6 +1363,7 @@ async fn answer(
         && claimed_delegation(&frame.payload).as_ref() == Some(&binding.dlg);
     let claimed = claimed_operation(&frame.payload);
     let mut transfer = None;
+    let mut failure_authority = None;
     let (mut status, mut detail, body): (OpStatus, Option<String>, Option<(ReplyBody, Verified)>) =
         if !bound {
             // Not admitted at all: this channel belongs to another key.
@@ -1387,7 +1388,8 @@ async fn answer(
             transfer = op;
             (status, detail, None)
         } else {
-            let (status, detail) = execute_signed(host, frame.clone()).await;
+            let (status, detail) =
+                execute_signed_private(host, frame.clone(), &mut failure_authority).await;
             (status, detail, None)
         };
     let (mut body, admitted) = match body {
@@ -1413,7 +1415,7 @@ async fn answer(
             }
         }
     }
-    let admitted = if body.is_some() { admitted } else { None };
+    let admitted = admitted.filter(|_| body.is_some()).or(failure_authority);
     let dir = host.dir.clone();
     let (kid, peer) = (binding.kid.clone(), binding.peer.clone());
     let signed = tokio::task::spawn_blocking(move || {
@@ -4477,6 +4479,79 @@ mod tests {
 
     fn statement(signed: &conversations_core::host_relay::Signed) -> ReplyStatement {
         serde_json::from_slice(&B64.decode(&signed.p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn signed_start_failure_detail_requires_current_start_authority() {
+        if !crate::commands::local_host::test_support::isolated(
+            "commands::local_host::daemon::private_channel::tests::signed_start_failure_detail_requires_current_start_authority",
+            &[],
+        ) {
+            return;
+        }
+        let tools = std::env::var_os("PATH").unwrap();
+        std::fs::remove_file(Path::new(&tools).join("claude")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let owner = Signer::new();
+            let guest = Signer::new();
+            let dir = host(&owner, &["session.start"]);
+            authz::enroll_from_cli(
+                dir.path(), "owner", "ed25519", &STANDARD.encode(&guest.public),
+                "limited browser", &[format!("session.write:{SESSION}")],
+            ).unwrap();
+            let fixture = super::super::authz_tests::Fixture::new(dir.path());
+            let host = Arc::new(fixture.host_without_cmux());
+            let session = uuid::Uuid::new_v4().to_string();
+            let start = |signer: &Signer, agent: &str| op(
+                dir.path(), signer, "session.start", &session,
+                &serde_json::json!({"session": session, "agent": agent}).to_string(),
+                authz::store::now_secs(),
+            );
+            let reply = |text: &str| {
+                let ChannelReply::Reply { statement: signed, .. } = serde_json::from_str(text).unwrap() else {
+                    panic!("expected signed operation reply");
+                };
+                statement(&signed)
+            };
+            let request = start(&owner, "claude");
+            let binding = |frame: &SignedFrame| Binding {
+                kid: frame.kid.clone(), dlg: None, peer: "peer".into(), fingerprint: String::new(),
+            };
+            let authorized = answer(&host, &binding(&request), 1, request.clone(), None).await;
+            let signed = reply(&deliver(dir.path(), authorized).unwrap());
+            assert_eq!(signed.status, "failed");
+            assert_eq!(signed.request, sha256_b64(&request.payload));
+            assert_eq!(signed.detail.as_deref(), Some("claude is not executable on the host PATH; restart the Conversations host from a shell where claude is installed"));
+
+            let request = start(&guest, "claude");
+            let denied = answer(&host, &binding(&request), 2, request, None).await;
+            let signed = reply(&deliver(dir.path(), denied).unwrap());
+            assert_eq!(signed.status, "refused");
+            assert!(!signed.detail.unwrap_or_default().contains("host PATH"));
+
+            let request = start(&owner, "unsupported");
+            let malformed = answer(&host, &binding(&request), 3, request, None).await;
+            let signed = reply(&deliver(dir.path(), malformed).unwrap());
+            assert_eq!(signed.status, "refused");
+            assert!(signed.detail.unwrap().contains("choose Claude, Codex, or OpenCode"));
+
+            let mut missing_cwd = fixture.host_without_cmux();
+            missing_cwd.cwd = dir.path().join("private-path");
+            let request = start(&owner, "claude");
+            let failed = answer(&Arc::new(missing_cwd), &binding(&request), 4, request, None).await;
+            let signed = reply(&deliver(dir.path(), failed).unwrap());
+            assert_eq!(signed.status, "failed");
+            assert_eq!(signed.detail.as_deref(), Some("the host working directory does not exist; start the Conversations host from an existing directory"));
+
+            let request = start(&owner, "claude");
+            let queued = answer(&host, &binding(&request), 5, request, None).await;
+            db(dir.path()).execute("UPDATE grants SET revoked_at = ?1 WHERE cap = 'session.start'", [authz::store::now_secs()]).unwrap();
+            assert!(deliver(dir.path(), queued).is_none());
+        });
     }
 
     #[test]

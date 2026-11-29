@@ -221,7 +221,12 @@ pub fn share(
         params![session],
         |r| r.get(0),
     )?;
-    ensure!(known > 0, "no local history for session {session}");
+    if known == 0 {
+        return Err(anyhow::Error::new(super::daemon::PrivateFailure(
+            "this session has no local history to share",
+        ))
+        .context(format!("no local history for session {session}")));
+    }
     let current: Option<SharedRow> = tx
         .query_row(
             "SELECT phase, rev, audience, owner, server FROM publications WHERE session_id = ?1",
@@ -236,18 +241,22 @@ pub fn share(
         if phase != "private" && (bound_owner.as_deref() != owner || bound_server != server) {
             let bound = describe_binding(bound_owner.as_deref(), bound_server);
             if phase == "removing" {
-                bail!(
+                return Err(anyhow::Error::new(super::daemon::PrivateFailure(
+                    "publication removal is still pending; wait until the session is private before sharing again",
+                )).context(format!(
                     "session {session} was unshared {bound} and its deletion there is still \
                      pending; wait until `history status {session}` shows private, then \
                      share it again"
-                );
+                )));
             }
-            bail!(
+            return Err(anyhow::Error::new(super::daemon::PrivateFailure(
+                "this session already has a publication; unshare it and wait until it is private before sharing again",
+            )).context(format!(
                 "session {session} is published {bound}, not {}; unshare it first \
                  (`history unshare {session}`) and share it again once \
                  `history status {session}` shows private",
                 describe_binding(owner, server)
-            );
+            )));
         }
     }
     let unchanged = current.as_ref().is_some_and(|(phase, _, a, o, s)| {
@@ -1045,7 +1054,10 @@ pub fn render(status: &Status) -> String {
 pub fn configured_owner(account: Option<&str>) -> Result<Option<String>> {
     match account {
         Some(owner) if valid_email(owner) => Ok(Some(owner.to_owned())),
-        Some(_) => bail!("the configured publication account is not an email address"),
+        Some(_) => Err(super::daemon::PrivateFailure(
+            "the configured publication account is not an email address",
+        )
+        .into()),
         None => Ok(None),
     }
 }

@@ -804,11 +804,11 @@ pub fn validate_title(title: &str) -> Result<Option<&str>> {
     }
     ensure!(
         !title.chars().any(char::is_control),
-        "title must not contain control characters"
+        super::daemon::PrivateFailure("title must not contain control characters")
     );
     ensure!(
         title.chars().count() <= 200,
-        "title must be at most 200 characters"
+        super::daemon::PrivateFailure("title must be at most 200 characters")
     );
     Ok(Some(title))
 }

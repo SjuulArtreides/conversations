@@ -235,9 +235,10 @@ impl Cmux {
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(&self.host_workspace))
             })
-            .context(
+            .context(NotStarted)
+            .context(super::daemon::PrivateFailure(
                 "cmux host workspace is no longer present; start the host in an existing workspace",
-            )?;
+            ))?;
         params["window_id"] = window.window.into();
         // Resolve the window on each launch: restored or moved workspaces may
         // no longer belong to the window inherited by the host process.
