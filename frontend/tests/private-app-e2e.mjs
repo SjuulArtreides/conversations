@@ -1989,7 +1989,7 @@ try {
       `SELECT COUNT(*) FROM delegations WHERE parent_cred = '${cred}' AND revoked_at IS NULL AND not_after > strftime('%s','now')`,
     );
   const delegationsBefore = activeDelegations(pendingId);
-  hostAdmin("credential", "revoke", "--", pendingId);
+  hostAdmin("credential", "revoke", "--yes", "--", pendingId);
   // The next frame meets the withdrawn authority.
   await say(REVOKED_MARK);
   await waitFor(
