@@ -1093,6 +1093,152 @@ async fn queued_paired_end_checks_guest_authority_during_delivery_and_restart() 
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_cmux_workspace_request_checks_current_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    let barrier = root.join("create");
+    std::fs::create_dir(&barrier).unwrap();
+    let socket = root.join("c.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let cmux = b.stubs.join("cmux");
+    std::fs::write(
+        &cmux,
+        r#"#!/bin/sh
+case "$*" in
+"--json --id-format uuids tree --all")
+    echo '{"windows":[{"id":"window","workspaces":[{"id":"host-workspace"}]}]}' ;;
+"rpc workspace.create "*)
+    touch "${0%/*}/create-via-helper"
+    echo '{"workspace_id":"unexpected"}' ;;
+*) echo '{}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cmux, std::fs::Permissions::from_mode(0o700)).unwrap();
+    a.start().await;
+    b.start_with_backend(
+        "cmux",
+        &[
+            ("CONVERSATIONS_TEST_BEFORE_PAIRED_CMUX_CREATE", &barrier),
+            ("CMUX_SOCKET_PATH", &socket),
+            ("CMUX_WORKSPACE_ID", std::path::Path::new("host-workspace")),
+        ],
+    )
+    .await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    a.start_session(S).await;
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let hold = barrier.join("hold");
+    let ready = barrier.join("ready");
+    std::fs::write(&hold, b"hold").unwrap();
+    let (result, request) = tokio::join!(
+        mcp.tool(
+            "sessions_handoff",
+            json!({
+                "brief": "a workspace awaiting permission",
+                "idempotency_key": "guard-cmux-create",
+                "agent": "claude",
+                "machine": b_id,
+            })
+        ),
+        async {
+            wait_until(
+                "cmux socket connected before the workspace request",
+                8,
+                || ready.exists(),
+            )
+            .await;
+            // Local cutover with no peer notification, so the source still writes normally.
+            b.authz_sql(&format!(
+                "UPDATE paired_machines SET unpaired_at=unixepoch() WHERE host_id='{a_id}'"
+            ));
+            std::fs::remove_file(&hold).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(7),
+                BufReader::new(stream).read_line(&mut request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            request
+        }
+    );
+    assert!(
+        request.is_empty(),
+        "cmux received a workspace creation request after revocation"
+    );
+    assert!(!b.stubs.join("create-via-helper").exists());
+    assert!(result
+        .unwrap_err()
+        .contains("paired authority changed before the effect"));
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE state='started'"),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_paired_start_reply_is_withheld_after_target_unpair() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    let barrier = root.join("release");
+    std::fs::create_dir(&barrier).unwrap();
+    a.start().await;
+    b.start_with_env(&[("CONVERSATIONS_TEST_DELIVERY_BARRIER", &barrier)])
+        .await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    a.start_session(S).await;
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let hold = barrier.join("hold");
+    std::fs::write(&hold, b"hold").unwrap();
+    let (result, ()) = tokio::join!(
+        mcp.tool(
+            "sessions_handoff",
+            json!({
+                "brief": "the result needs a current pairing",
+                "idempotency_key": "first-reply",
+                "agent": "claude",
+                "machine": b_id,
+            })
+        ),
+        async {
+            wait_until("the first paired start reply is prepared", 8, || {
+                barrier.join("held").exists()
+            })
+            .await;
+            assert_eq!(b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE idem='first-reply' AND state='started'"), 1);
+            b.authz_sql(&format!(
+                "UPDATE paired_machines SET unpaired_at=unixepoch() WHERE host_id='{a_id}'"
+            ));
+            std::fs::remove_file(&hold).unwrap();
+            std::fs::write(barrier.join("release"), b"release").unwrap();
+        }
+    );
+    assert!(
+        result.is_err(),
+        "the first execution outcome crossed the revoked pairing"
+    );
+}
+
 /// End-to-end real-host test that a paired-machine handoff starts a session on
 /// the paired target, honours idempotency, expands `~`, uses the target's
 /// default cwd when none is given, lists candidates for an ambiguous label,

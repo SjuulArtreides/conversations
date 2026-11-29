@@ -364,6 +364,10 @@ impl NativeHost {
     }
 
     pub async fn start_with_env(&mut self, env: &[(&str, &Path)]) {
+        self.start_with_backend("normal", env).await;
+    }
+
+    pub async fn start_with_backend(&mut self, backend: &str, env: &[(&str, &Path)]) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -374,7 +378,7 @@ impl NativeHost {
             .envs(env.iter().copied())
             .args(["--server", &self.central, "host", "--runtime-dir"])
             .arg(&self.runtime)
-            .args(["--backend", "normal"])
+            .args(["--backend", backend])
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()

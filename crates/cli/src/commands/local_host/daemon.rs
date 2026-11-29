@@ -3077,7 +3077,7 @@ pub(super) async fn execute_signed_private(
 async fn execute_signed_operation(
     host: &Host,
     frame: SignedFrame,
-    private_authority: Option<&mut Option<authz::envelope::Verified>>,
+    mut private_authority: Option<&mut Option<authz::envelope::Verified>>,
 ) -> (conversations_core::host_relay::OpStatus, Option<String>) {
     use conversations_core::host_relay::OpStatus;
     // Reads of local content are answered by the channel's read path, never here.
@@ -3372,6 +3372,16 @@ async fn execute_signed_operation(
     };
     if !matches!(recorded, Ok(Ok(()))) {
         eprintln!("Cannot record signed operation outcome: {recorded:?}");
+    }
+    if matches!(
+        op.op,
+        authz::envelope::Operation::PairedAgentStart { .. }
+            | authz::envelope::Operation::PairedAgentEnd { .. }
+    ) && !outcome.as_ref().is_err_and(authz::dispatch::is_revoked)
+    {
+        if let Some(authority) = private_authority.as_deref_mut() {
+            *authority = Some(op.clone());
+        }
     }
     match outcome {
         Ok(()) => (OpStatus::Executed, status_detail),
