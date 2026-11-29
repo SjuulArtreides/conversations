@@ -13,12 +13,13 @@ use crate::{
     AppState,
 };
 
-async fn owned(state: &AppState, viewer: Option<&str>, id: &str) -> Result<()> {
-    let owner = state
-        .repo
-        .get_session_owner(id)
-        .await?
-        .ok_or(AppError::NotFound)?;
+async fn active(
+    state: &AppState,
+    viewer: Option<&str>,
+    id: &str,
+    missing: AppError,
+) -> Result<AgentPeer> {
+    let owner = state.repo.get_session_owner(id).await?.ok_or(missing)?;
     if let Some(viewer) = viewer {
         if owner.as_deref() != Some(viewer) {
             return Err(AppError::Forbidden(
@@ -26,11 +27,6 @@ async fn owned(state: &AppState, viewer: Option<&str>, id: &str) -> Result<()> {
             ));
         }
     }
-    Ok(())
-}
-
-async fn active(state: &AppState, viewer: Option<&str>, id: &str) -> Result<AgentPeer> {
-    owned(state, viewer, id).await?;
     state
         .repo
         .agent_messaging_context(id)
@@ -38,41 +34,18 @@ async fn active(state: &AppState, viewer: Option<&str>, id: &str) -> Result<Agen
         .ok_or_else(|| AppError::Forbidden("session does not exist".into()))
 }
 
-/// Like [`active`], but reports "the server does not know this session yet"
-/// as `Ok(None)` rather than a 404. Ownership is still enforced when the
-/// session IS known, so a viewer cannot probe other owners' sessions.
-async fn active_opt(state: &AppState, viewer: Option<&str>, id: &str) -> Result<Option<AgentPeer>> {
-    let Some(owner) = state.repo.get_session_owner(id).await? else {
-        return Ok(None);
-    };
-    if let Some(viewer) = viewer {
-        if owner.as_deref() != Some(viewer) {
-            return Err(AppError::Forbidden(
-                "only the session owner can use its messaging identity".into(),
-            ));
-        }
-    }
-    state.repo.agent_messaging_context(id).await
-}
-
 pub(crate) async fn peers(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    // A freshly started local session is not published to the server by
-    // default: its row only appears once the owner runs `conversations
-    // upload` or `history share`. Discovery is a read of server state, so
-    // for a session the server does not know, the correct answer is an
-    // empty peer list — not a 404 that makes the agent's first tool call
-    // look like a transient server fault.
-    let Some(context) = active_opt(&state, viewer.as_deref(), &id).await? else {
-        return Ok(Json(json!({
-            "project_id": Value::Null,
-            "sessions": [],
-            "note": "This session has not been published to the Conversations server, so server-side peer discovery finds no peers. Direct messaging to a paired recipient still works; publish the session with `conversations upload` to make it discoverable.",
-        })));
-    };
+    let context = active(
+        &state,
+        viewer.as_deref(),
+        &id,
+        AppError::UnknownDiscoverySource(id.clone()),
+    )
+    .await?;
     let peers = state.repo.agent_messaging_peers(&id).await?;
     let mut sessions = Vec::with_capacity(peers.len());
     for peer in peers {
@@ -112,7 +85,7 @@ pub(crate) async fn communications(
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let context = active(&state, viewer.as_deref(), &id).await?;
+    let context = active(&state, viewer.as_deref(), &id, AppError::NotFound).await?;
     let mut peers = state.repo.agent_messaging_peers(&id).await?;
     let summaries = state.repo.agent_conversation_summaries(&id).await?;
     // The directory is capped; a conversation partner beyond the cap is still

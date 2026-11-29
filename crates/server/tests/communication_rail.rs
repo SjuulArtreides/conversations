@@ -410,12 +410,10 @@ async fn communication_rail_sqlite() {
     exercise(repo).await;
 }
 
-/// A fresh host-side session is not published to the server until the owner
-/// uploads or shares it. `sessions_list` must then surface an empty peer list,
-/// not a 404 the agent reads as a transient server fault.
 #[tokio::test]
-async fn peers_of_an_unpublished_session_is_an_empty_list_not_404() {
-    let repo: Arc<dyn Repository> = Arc::new(SqliteRepo::connect("sqlite::memory:").await.unwrap());
+async fn discovery_distinguishes_missing_foreign_ineligible_and_eligible_sources() {
+    let sqlite = Arc::new(SqliteRepo::connect("sqlite::memory:").await.unwrap());
+    let repo: Arc<dyn Repository> = sqlite.clone();
     let config = Config {
         auth_enabled: true,
         password_auth_enabled: true,
@@ -435,12 +433,8 @@ async fn peers_of_an_unpublished_session_is_an_empty_list_not_404() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["sessions"].as_array().unwrap().len(), 0, "{body}");
-    assert!(body["note"].is_string(), "{body}");
-
-    // A session that IS published but belongs to someone else must still be
-    // rejected: unpublished and foreign are different cases.
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "unknown_source_session");
     upload(&repo, "bob-session", "bob@example.com").await;
     let (status, denied) = request(
         &app,
@@ -451,6 +445,36 @@ async fn peers_of_an_unpublished_session_is_an_empty_list_not_404() {
     )
     .await;
     assert_eq!(status, 403, "{denied}");
+
+    upload(&repo, "source", "alice@example.com").await;
+    upload(&repo, "child", "alice@example.com").await;
+    let (status, peers) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/source/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(row(&peers, "child").is_some(), "{peers}");
+
+    let project = repo
+        .create_project(Some("alice@example.com"), "fixture", None)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO agent_handoffs(session_id,source_session_id,project_id,agent,brief,idempotency_key,status,created_at) VALUES ('child','source',?,'claude','test','key','failed',CURRENT_TIMESTAMP)")
+        .bind(project.id).execute(sqlite.pool()).await.unwrap();
+    let (status, denied) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/child/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(denied, json!({"error":"session does not exist"}));
 }
 
 #[tokio::test]

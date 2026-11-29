@@ -490,25 +490,13 @@ impl MessagingClient {
                 return Err(error).context("Conversations returned a non-JSON response")
             }
         };
-        // An older server has no row for a session that hasn't been published,
-        // so `GET peers` returns a bare 404. That used to make the agent's
-        // first `sessions_list` look like a transient server fault and caused
-        // Codex to give up. Treat it as an empty peer list with an explanation:
-        // the fixed server returns the same shape directly.
-        if status.as_u16() == 404 && segments == ["peers"] {
-            return Ok(json!({
-                "project_id": Value::Null,
-                "sessions": [],
-                "note": format!(
-                    "The Conversations server at {origin} does not know session {session}. \
-                     Fresh sessions are not published to the server by default, so \
-                     server-side peer discovery is empty until the session is uploaded \
-                     (`conversations upload` or `history share`). Direct messaging to a \
-                     paired recipient still works via `credential pair-peer` and local grants.",
-                    origin = self.origin,
-                    session = self.session,
-                ),
-            }));
+        if segments == ["peers"] {
+            if status.as_u16() == 409 && body["reason"] == "unknown_source_session" {
+                bail!("Session {} is private, so the server at {} has no record of it and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this. sessions_handoff can still start a session on this machine.", self.session, self.origin);
+            }
+            if status.as_u16() == 404 {
+                bail!("Peer discovery for session {} failed at {} (HTTP 404). The cause cannot be determined from this response.", self.session, self.origin);
+            }
         }
         if !status.is_success() {
             bail!(
@@ -906,14 +894,8 @@ mod tests {
         );
     }
 
-    // The user's observed failure: the first `sessions_list` on a freshly
-    // started session saw `Conversations HTTP 404: not found` and the agent
-    // concluded the operation was unsupported. A 404 from an older server for
-    // `GET peers` must instead surface as an empty peer list with a note that
-    // explains why: the session hasn't been published, so central discovery
-    // has nothing to find.
     #[tokio::test]
-    async fn peers_404_from_an_older_server_becomes_empty_list_with_a_note() {
+    async fn ambiguous_peers_404_preserves_uncertainty() {
         let body = r#"{"error":"not found"}"#;
         let (origin, result) = central_response(
             format!(
@@ -922,18 +904,6 @@ mod tests {
             ),
             "peers",
         ).await;
-        let body = result.expect("GET peers 404 must not bubble as an error");
-        assert_eq!(body["sessions"].as_array().unwrap().len(), 0, "{body}");
-        assert!(body["project_id"].is_null(), "{body}");
-        let note = body["note"].as_str().unwrap_or("");
-        assert!(note.contains(&origin), "note names the server: {note}");
-        assert!(
-            note.contains("fresh-session"),
-            "note names the session: {note}"
-        );
-        assert!(
-            note.contains("conversations upload") || note.contains("history share"),
-            "note says how to recover: {note}"
-        );
+        assert_eq!(result.unwrap_err().to_string(), format!("Peer discovery for session fresh-session failed at {origin}/ (HTTP 404). The cause cannot be determined from this response."));
     }
 }
