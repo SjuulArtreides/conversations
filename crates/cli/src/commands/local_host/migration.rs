@@ -55,24 +55,44 @@ impl StartFailure {
     }
 }
 
+pub(super) const START_OBSERVATION: Duration = Duration::from_millis(400);
+
 pub(super) fn report_start_failure(error: &anyhow::Error) {
     if let Some(reason) = error.downcast_ref::<StartFailure>() {
-        report_start_diagnostic(reason);
+        report_start_diagnostic(Err(reason));
     }
 }
 
-pub(super) fn report_start_diagnostic(reason: &StartFailure) {
+pub(super) fn report_start_diagnostic(outcome: std::result::Result<(), &StartFailure>) {
     if let Some(path) = std::env::var_os(START_DIAGNOSTIC) {
-        // The launch created this owner-only scratch file before spawning us.
-        // Once the launcher accepts startup it drops the file. A much later
-        // exit must not create another diagnostic or leave data behind.
+        let text = match outcome {
+            Ok(()) => "running".into(),
+            Err(reason) => format!("failed:{}", reason.0),
+        };
+        // Once the launcher accepts startup it drops the owner-only file.
+        // A later exit must not create another diagnostic.
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(path)
         {
-            let _ = file.write_all(reason.0.as_bytes());
+            let _ = file.write_all(text.as_bytes());
         }
+    }
+}
+
+pub(super) fn read_start_diagnostic(path: &Path) -> Option<std::result::Result<(), StartFailure>> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(384)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text == "running" {
+        Some(Ok(()))
+    } else {
+        text.strip_prefix("failed:")
+            .map(|reason| Err(StartFailure::new(reason)))
     }
 }
 
@@ -200,7 +220,11 @@ fn codex_rollout(root: &Path, native: &str) -> Option<PathBuf> {
         )
         .ok()?;
     let path = PathBuf::from(path).canonicalize().ok()?;
-    path.starts_with(root.canonicalize().ok()?).then_some(path)
+    (path.starts_with(root.canonicalize().ok()?)
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl"))
+    .then_some(path)
 }
 
 fn validate_native(
@@ -334,6 +358,11 @@ fn export_native(dir: &Path, roots: &NativeRoots, session: &LocalSession) -> Res
         Ok(bytes)
     } else {
         let root = roots.root(session.agent)?;
+        if session.agent == AgentKind::Codex {
+            if let Some(path) = codex_rollout(root, native) {
+                return snapshot_file(&path, session.agent, native);
+            }
+        }
         let root_path = root.canonicalize().ok();
         let origin = History::open(dir)?.transcript_origin(&session.session_id, native)?;
         if let Some(path) = origin
@@ -367,11 +396,6 @@ fn export_native(dir: &Path, roots: &NativeRoots, session: &LocalSession) -> Res
                 {
                     return snapshot_file(&path, session.agent, native);
                 }
-            }
-        }
-        if session.agent == AgentKind::Codex {
-            if let Some(path) = codex_rollout(root, native) {
-                return snapshot_file(&path, session.agent, native);
             }
         }
         snapshot_jsonl(roots, session.agent, native)

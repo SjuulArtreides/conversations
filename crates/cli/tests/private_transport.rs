@@ -91,6 +91,9 @@ from pathlib import Path
 stubs = Path(__STUBS__)
 args = sys.argv[1:]
 session = next((args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('--session-id', '--resume')), '')
+if (stubs / f'refuse.{session}').is_file():
+    (stubs / f'refused.{session}').touch()
+    sys.exit(2)
 with (stubs / 'claude.runs').open('a') as runs:
     runs.write(f'{os.getpid()} {os.getppid()} ' + ' '.join(args) + '\n')
 project = os.getcwd().replace('.', '-').replace('/', '-')
@@ -1569,6 +1572,28 @@ async fn migration_copies_one_small_session_from_large_history() {
     let ceiling = if large { 85_000.0 } else { 8_000.0 };
     assert!(metrics["elapsed"].as_f64().unwrap() < ceiling, "{metrics}");
 
+    let destination_transcript = target
+        .root
+        .join(".claude/projects")
+        .join(target.work.to_string_lossy().replace(['.', '/'], "-"))
+        .join(format!("{SESSION}.jsonl"));
+    let imported = std::fs::read_to_string(&destination_transcript).unwrap();
+    let copied: Vec<Value> = imported
+        .lines()
+        .filter(|line| line.contains("migration-fixture-"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(copied.len(), records);
+    for (index, row) in copied.iter().enumerate() {
+        assert_eq!(row["uuid"], format!("migration-fixture-{index}"));
+        assert_eq!(row["message"]["content"].as_str(), Some(content.as_str()));
+    }
+    assert!(imported.contains(target.work.to_str().unwrap()));
+    if large {
+        assert!(central.recorded.containing(TRANSCRIPT_MARK).is_empty());
+        return;
+    }
+
     // A failed reopen must report the real host reason. Putting the binary
     // back must let a fresh signed reopen start the same imported identity.
     let binary = target.stubs.join("claude");
@@ -1587,9 +1612,14 @@ async fn migration_copies_one_small_session_from_large_history() {
         "{refused}"
     );
     assert!(!target.stubs.join("claude.runs").exists());
-    std::fs::write(&binary, "#!/bin/sh\nsleep 0.08\nexit 2\n").unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&hidden, &binary).unwrap();
+    let refuse = target.stubs.join(format!("refuse.{SESSION}"));
+    std::fs::write(&refuse, b"").unwrap();
     let exited = browser.run(&reopen).await;
+    assert!(
+        target.stubs.join(format!("refused.{SESSION}")).exists(),
+        "destination did not run the refusing fixture: {exited}"
+    );
     assert_eq!(exited["result"]["status"], "failed", "{exited}");
     assert!(
         exited["result"]["detail"]
@@ -1609,7 +1639,7 @@ async fn migration_copies_one_small_session_from_large_history() {
         .unwrap();
     assert_eq!(pending["resume_mode"], "migration_pending");
     assert_eq!(pending["running"], false);
-    std::fs::rename(&hidden, &binary).unwrap();
+    std::fs::remove_file(refuse).unwrap();
     let resumed = browser.run(&reopen).await;
     assert_eq!(resumed["result"]["status"], "executed", "{resumed}");
     let listed = browser.run(list).await;
@@ -1631,23 +1661,6 @@ async fn migration_copies_one_small_session_from_large_history() {
             .is_ok_and(|run| run.contains(&format!("--resume {SESSION}")))
     })
     .await;
-    let destination_transcript = target
-        .root
-        .join(".claude/projects")
-        .join(target.work.to_string_lossy().replace(['.', '/'], "-"))
-        .join(format!("{SESSION}.jsonl"));
-    let imported = std::fs::read_to_string(&destination_transcript).unwrap();
-    let copied: Vec<Value> = imported
-        .lines()
-        .filter(|line| line.contains("migration-fixture-"))
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(copied.len(), records);
-    for (index, row) in copied.iter().enumerate() {
-        assert_eq!(row["uuid"], format!("migration-fixture-{index}"));
-        assert_eq!(row["message"]["content"].as_str(), Some(content.as_str()));
-    }
-    assert!(imported.contains(target.work.to_str().unwrap()));
     std::fs::write(target.stubs.join(format!("mutate.{SESSION}")), b"1").unwrap();
     wait("destination stub to extend the imported history", || {
         std::fs::read_to_string(&destination_transcript)
