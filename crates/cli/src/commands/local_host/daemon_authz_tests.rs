@@ -2977,6 +2977,95 @@ mod passkey {
         });
     }
 
+    #[test]
+    fn locally_enrolled_browser_and_passkey_ceremony_have_independent_approvals() {
+        if !isolated(
+            "passkey::locally_enrolled_browser_and_passkey_ceremony_have_independent_approvals",
+        ) {
+            return;
+        }
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        rt().block_on(async {
+            for direct_first in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let fixture = Fixture::new(dir.path());
+                let mut authenticator = SoftPasskey::new(true);
+                let parent = approved(&fixture, &mut authenticator, &["host.settings_read"]).await;
+                let rng = ring::rand::SystemRandom::new();
+                let secret =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+                let key = EcdsaKeyPair::from_pkcs8(
+                    &ECDSA_P256_SHA256_FIXED_SIGNING,
+                    secret.as_ref(),
+                    &rng,
+                )
+                .unwrap();
+                let public = STANDARD.encode(key.public_key().as_ref());
+                let (kid, _) = authz::enroll_from_cli(
+                    dir.path(),
+                    "owner",
+                    "es256",
+                    &public,
+                    "Browser",
+                    &["host.settings_read".into()],
+                )
+                .unwrap();
+                let dlg = "00112233445566778899aabbccddeeff";
+                let (challenge, options) = started(
+                    call(
+                        &fixture,
+                        PasskeyRequest::DelegateStart {
+                            browser_pub: public,
+                            dlg: dlg.into(),
+                            caps: vec!["host.settings_read".into()],
+                            nonce: "0123456789abcdef0123456789abcdef".into(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let response = assert_(&mut authenticator, ORIGIN, options).unwrap();
+                assert!(matches!(
+                    call(
+                        &fixture,
+                        PasskeyRequest::DelegateFinish {
+                            challenge,
+                            response
+                        }
+                    )
+                    .await
+                    .unwrap(),
+                    PasskeyResponse::Delegated { .. }
+                ));
+                let mut store = Store::open(dir.path()).unwrap();
+                let check = |store: &Store, direct: bool, delegated: bool| {
+                    assert_eq!(
+                        store.signing_key(&kid, None, now_secs()).unwrap().is_some(),
+                        direct
+                    );
+                    assert_eq!(
+                        store
+                            .signing_key(&kid, Some(dlg), now_secs())
+                            .unwrap()
+                            .is_some(),
+                        delegated
+                    );
+                };
+                check(&store, true, true);
+                let (first, last) = if direct_first {
+                    (&kid, &parent)
+                } else {
+                    (&parent, &kid)
+                };
+                store.revoke_credential(first, now_secs()).unwrap();
+                check(&store, !direct_first, direct_first);
+                store.revoke_credential(last, now_secs()).unwrap();
+                check(&store, false, false);
+            }
+        });
+    }
+
     fn fixture_frame(name: &str) -> String {
         let frames: Value = serde_json::from_str::<Value>(FIXTURE).unwrap();
         let frame = &frames["frames"][name];

@@ -1219,6 +1219,7 @@ impl Store {
             approval_id INTEGER PRIMARY KEY, cred_id TEXT NOT NULL, session_id TEXT NOT NULL,
             cap TEXT NOT NULL, epoch INTEGER NOT NULL, approver TEXT);
             CREATE INDEX IF NOT EXISTS grant_approvals_by_epoch ON grant_approvals(cred_id,session_id,cap,epoch);
+            CREATE TABLE IF NOT EXISTS legacy_credentials(cred_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS channel_generations(
             cred_id TEXT PRIMARY KEY, generation INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS legacy_grant_epochs(
@@ -1227,6 +1228,7 @@ impl Store {
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
         tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
         if version >= 18 {
+            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials")?;
             tx.execute_batch("ALTER TABLE session_interactions ADD COLUMN drain_pending INTEGER NOT NULL DEFAULT 0")?;
         }
         if version == 21 {
@@ -1248,6 +1250,9 @@ impl Store {
             return Ok(());
         }
         tx.execute_batch(SCHEMA)?;
+        if version > 0 {
+            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials")?;
+        }
         // Preserve outstanding and consumed enrollment and delegation challenges.
         if version > 0 && version < 16 {
             tx.execute_batch(
@@ -2310,6 +2315,10 @@ impl Store {
         now: i64,
         expected: Option<&[String]>,
     ) -> Result<Revocation> {
+        ensure!(
+            super::envelope::valid_key_id(cred_id),
+            "invalid credential id"
+        );
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2371,6 +2380,7 @@ impl Store {
     }
 
     pub fn revocation_preview(&mut self, kid: &str) -> Result<Vec<String>> {
+        ensure!(super::envelope::valid_key_id(kid), "invalid credential id");
         let tx = self.conn.transaction()?;
         Self::preview_in(&tx, kid)
     }
@@ -2411,6 +2421,7 @@ impl Store {
             "INSERT INTO channel_generations(cred_id, generation)
             SELECT DISTINCT cred_id, 1 FROM grants
             WHERE revoked_at IS NULL AND (approver IN revoked_tree OR 'base:' || approver IN revoked_tree)
+            UNION SELECT cred_id, 1 FROM credentials WHERE cred_id IN revoked_tree
             ON CONFLICT(cred_id) DO UPDATE SET generation=generation+1",
             [],
         )?;
@@ -2431,7 +2442,7 @@ impl Store {
         // Its durable attribution predates the hand-off. Keep the source gated
         // until the wrapper acknowledges that it acquired that same writer.
         tx.execute("UPDATE session_interactions AS i SET drain_pending=1
-            WHERE kid IN revoked_tree OR ('delegation:' || dlg) IN revoked_tree OR EXISTS (
+            WHERE (dlg IS NULL AND kid IN revoked_tree) OR ('delegation:' || dlg) IN revoked_tree OR EXISTS (
                 SELECT 1 FROM grants g WHERE g.cred_id=COALESCE((SELECT parent_cred FROM delegations WHERE dlg_id=i.dlg),i.kid)
                 AND g.cap=i.cap AND g.session_id IN ('*',i.session_id) AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)", [])?;
         let mut stmt = tx.prepare("SELECT DISTINCT browser_kid FROM delegations WHERE parent_cred IN revoked_tree ORDER BY browser_kid")?;
@@ -3834,7 +3845,7 @@ impl Store {
 
     fn unpair_root(tx: &Connection, host_id: &str) -> Result<Option<String>> {
         Ok(tx.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM independent_pairings i WHERE i.host_id=p.host_id)
-             THEN 'pairing:' || host_id ELSE agent_kid END FROM paired_machines p WHERE host_id=?1 AND unpaired_at IS NULL",
+             AND p.agent_kid NOT IN legacy_credentials THEN 'pairing:' || host_id ELSE agent_kid END FROM paired_machines p WHERE host_id=?1 AND unpaired_at IS NULL",
             [host_id], |r| r.get(0)).optional()?)
     }
 
@@ -4112,7 +4123,7 @@ impl Store {
         self
             .conn
             .execute_batch(
-                "ALTER TABLE session_interactions DROP COLUMN drain_pending; DROP TABLE independent_pairings; DROP TABLE grant_approvals; DROP TABLE channel_generations; DROP TABLE legacy_grant_epochs;
+                "ALTER TABLE session_interactions DROP COLUMN drain_pending; DROP TABLE independent_pairings; DROP TABLE grant_approvals; DROP TABLE channel_generations; DROP TABLE legacy_credentials; DROP TABLE legacy_grant_epochs;
                  ALTER TABLE credentials DROP COLUMN approver;
             ALTER TABLE grants DROP COLUMN approver;",
             )
@@ -4199,6 +4210,15 @@ fn legacy_host_keeps_unknown_approvals_as_local_roots() {
                 )
                 .unwrap();
         }
+        let later_paired = store
+            .enroll(
+                Kind::Agent,
+                Alg::Ed25519,
+                &[6; 32],
+                "Earlier key",
+                &[Grant::parse("session.write:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap()],
+            )
+            .unwrap();
         store.install_legacy_test_schema(version);
         drop(store);
         let mut upgraded = Store::open(temp.path()).unwrap();
@@ -4209,6 +4229,21 @@ fn legacy_host_keeps_unknown_approvals_as_local_roots() {
             .iter()
             .all(|m| m.approver.is_none()));
         assert!(upgraded.holds_full_control(&first).unwrap());
+        upgraded
+            .pair_machine(&[7; 32], &[6; 32], "New machine card", 19)
+            .unwrap();
+        let later_host = key_id(&[7; 32]);
+        let preview = upgraded.unpair_preview(&later_host).unwrap();
+        assert!(preview.iter().any(|row| row.contains(&later_paired)
+            && row.contains("legacy approval history unavailable")));
+        upgraded
+            .unpair_machine_confirmed(&later_host, 20, Some(&preview))
+            .unwrap()
+            .unwrap();
+        assert!(upgraded
+            .signing_key(&later_paired, None, 21)
+            .unwrap()
+            .is_none());
         for kid in [&first, &second] {
             let preview = upgraded.revocation_preview(kid).unwrap();
             assert!(

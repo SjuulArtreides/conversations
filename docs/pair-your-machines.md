@@ -185,8 +185,8 @@ conversations machine unpair <fingerprint>
 ```
 
 The CLI shows which approvals unpairing will withdraw and asks you to confirm.
-For a machine paired before approval lineage was recorded, unpairing withdraws
-its credential and all its grants, including session grants. Unknown historical
+For a machine or credential already present when the host upgrades, unpairing
+withdraws the credential and all its grants, including session grants. Unknown historical
 approvals are labeled in the preview.
 
 If you separately enrolled an agent key and then paired its machine with this

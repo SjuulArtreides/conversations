@@ -178,7 +178,7 @@ jobs:
           # Both invocations use the same workspace build. Buffer the browser
           # output so its evidence can be read separately from the regular suite.
           browser_log="$RUNNER_TEMP/private-transport-test.log"
-          cargo nextest run --locked --workspace --profile ci --run-ignored only \
+          cargo nextest run --locked --workspace --profile ci --run-ignored only --test-threads 1 \
             --no-tests fail --no-capture -E 'binary(=private_files_terminal) | (binary(=private_transport) & (test(=direct_and_delegated_browser_channels_end_independently_in_both_orders) | test(=removing_the_session_write_approver_closes_the_guest_channel) | test(=removing_a_parent_closes_an_idle_descendant_channel)))' > "$browser_log" 2>&1 &
           browser_pid=$!
 
