@@ -1160,6 +1160,7 @@ fn attach_terminal(host: &Host) -> mpsc::Receiver<ServerMessage> {
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
             resume_published: None,
@@ -1548,6 +1549,7 @@ fn a_growing_transcript_is_followed_locally_while_central_is_down_and_leaves_onl
             file_receiver: true,
             transfer_gate: true,
             effect_gate: true,
+            paired_end_gate: false,
             in_place: false,
         };
         let follow = tokio::spawn(transcript_loop(host.clone(), registration));

@@ -117,6 +117,7 @@ export interface SessionEntry {
   can_write?: boolean;
   headless?: boolean;
   readiness?: AgentReadiness;
+  paired_source?: { host_id: string; session_id: string } | null;
   prs?: string[];
   /** False when native continuation data is unavailable; absent on older hosts. */
   reopenable?: boolean;
@@ -1216,22 +1217,36 @@ export function withoutReadiness(sessions: SessionEntry[]): SessionEntry[] {
 export function sessionListing(
   operation: PrivateChannel["operation"],
 ): PrivateChannel["sessionsList"] {
+  let listOp: OperationName = "sessions.list.with_origin";
   let readiness = true;
   let terminalFit = true;
   return async (after = null, limit = 50, running_only = false) => {
     const args = { after, limit, ...(running_only ? { running_only } : {}) };
     for (;;) {
-      const answer = await operation("sessions.list", HOST_SCOPE, {
+      const answer = await operation(listOp, HOST_SCOPE, {
         ...args,
         ...(readiness ? { readiness: true } : {}),
         ...(terminalFit ? { terminal_fit: true } : {}),
       });
       if (answer.status === "refused") {
-        if (terminalFit && answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")) {
+        if (
+          listOp === "sessions.list.with_origin" &&
+          answer.detail === "unknown operation"
+        ) {
+          listOp = "sessions.list";
+          continue;
+        }
+        if (
+          terminalFit &&
+          answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")
+        ) {
           terminalFit = false;
           continue;
         }
-        if (readiness && answer.detail?.startsWith("malformed operation: unknown field `readiness`")) {
+        if (
+          readiness &&
+          answer.detail?.startsWith("malformed operation: unknown field `readiness`")
+        ) {
           readiness = false;
           continue;
         }
@@ -1357,6 +1372,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           reopenable: s.reopenable,
           resume_mode: s.resume_mode,
           readiness: s.readiness,
+          paired_source: s.paired_source,
           can_write: s.can_write,
           headless: s.headless,
         },
@@ -1372,10 +1388,21 @@ export function checkBody(body: unknown): ReplyBody | null {
           "reopenable",
           "resume_mode",
           "readiness",
+          "paired_source",
           "can_write",
           "headless",
         ],
       );
+      if (s.paired_source != null) {
+        const source = record(s.paired_source);
+        exactKeys(source, ["host_id", "session_id"]);
+        if (
+          typeof source.host_id !== "string" ||
+          typeof source.session_id !== "string"
+        ) {
+          throw bad();
+        }
+      }
       if (
         typeof s.id !== "string" ||
         typeof s.agent !== "string" ||

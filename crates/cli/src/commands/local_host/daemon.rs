@@ -855,6 +855,14 @@ impl Host {
     }
 
     async fn launch(&self, launch: &Launch) -> Result<()> {
+        self.launch_with_authority(launch, None).await
+    }
+
+    async fn launch_with_authority(
+        &self,
+        launch: &Launch,
+        paired: Option<(&authz::envelope::Verified, &str)>,
+    ) -> Result<()> {
         uuid::Uuid::parse_str(&launch.id)?;
         ensure!(!launch.command.is_empty(), "missing terminal command");
         if !launch.cwd.is_dir() {
@@ -890,8 +898,9 @@ impl Host {
         }
         let _pending = Pending(self, launch.id.clone());
         if let Some(cmux) = &self.cmux {
-            if !authz::store::Store::open(&self.dir)?
-                .is_open_for_restore(&launch.id, &self.server)?
+            if paired.is_none()
+                && !authz::store::Store::open(&self.dir)?
+                    .is_open_for_restore(&launch.id, &self.server)?
             {
                 if let Some(saved) = checkpoint_for_launch(launch) {
                     save_checkpoint(&self.dir, &self.server, saved)?;
@@ -903,10 +912,19 @@ impl Host {
                     .command
                     .extend(["--session-id".to_owned(), launch.id.clone()]);
             }
-            if let Err(error) = cmux.launch(&self.dir, &managed_launch).await {
+            let result = match paired {
+                Some(paired) => {
+                    cmux.launch_with_authority(&self.dir, &managed_launch, Some(paired))
+                        .await
+                }
+                None => cmux.launch(&self.dir, &managed_launch).await,
+            };
+            if let Err(error) = result {
                 // An RPC that failed may still have created the workspace.
                 return Err(
-                    if error.downcast_ref::<super::cmux::NotStarted>().is_some() {
+                    if error.downcast_ref::<super::cmux::NotStarted>().is_some()
+                        || authz::dispatch::is_revoked(&error)
+                    {
                         error
                     } else {
                         anyhow::Error::new(authz::dispatch::EffectUncertain(format!(
@@ -946,8 +964,19 @@ impl Host {
                 .process_group(0)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null());
+            process.env_remove("CONVERSATIONS_PAIRED_START_TOKEN");
+            if let Some((_, token)) = paired {
+                process.env("CONVERSATIONS_PAIRED_START_TOKEN", token);
+            }
             // A failed spawn created no process: a definite non-start.
-            let mut child = process.spawn().context("starting headless wrapper")?;
+            let mut spawn = || process.spawn().context("starting headless wrapper");
+            let mut child = match paired {
+                Some((op, _)) => {
+                    authz::dispatch::begin(&self.dir, op)?;
+                    authz::dispatch::with_paired_effect(&self.dir, op, spawn)??
+                }
+                None => spawn()?,
+            };
             tokio::spawn(async move {
                 let _ = child.wait().await;
             });
@@ -957,12 +986,22 @@ impl Host {
         // simply be slow. From here on a failure is an UNKNOWN outcome.
         let uncertain =
             |what: &str| anyhow::Error::new(authz::dispatch::EffectUncertain(what.to_owned()));
-        match tokio::time::timeout(self.tuning.registration_deadline, registration).await {
+        let registration_deadline = if cfg!(debug_assertions)
+            && paired.is_some()
+            && std::env::var_os("CONVERSATIONS_TEST_BEFORE_PAIRED_REGISTER").is_some()
+        {
+            self.tuning
+                .registration_deadline
+                .min(Duration::from_millis(500))
+        } else {
+            self.tuning.registration_deadline
+        };
+        match tokio::time::timeout(registration_deadline, registration).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(uncertain("the registration was withdrawn")),
             Err(_) => Err(uncertain(&format!(
                 "terminal did not register within {} seconds",
-                self.tuning.registration_deadline.as_secs_f32()
+                registration_deadline.as_secs_f32()
             ))),
         }
     }
@@ -1050,33 +1089,78 @@ impl Host {
     }
 
     /// Request End on this exact registration and wait for its proof of exit.
-    async fn end_registered(&self, id: &str) -> Result<()> {
+    async fn end_registered(&self, id: &str, op: Option<&authz::envelope::Verified>) -> Result<()> {
+        let paired =
+            op.filter(|op| matches!(op.op, authz::envelope::Operation::PairedAgentEnd { .. }));
         let mut exited = {
             let sessions = self.sessions.lock().unwrap();
             let session = sessions
                 .get(id)
                 .context("session is not running on this host")?;
             let owners: Vec<_> = session.pid.into_iter().collect();
-            if let Err(error) = mark_pending_end(&self.dir, id, &owners) {
-                eprintln!("Cannot record End for the terminal: {error:#}");
+            let record_end = || {
+                if let Err(error) = mark_pending_end(&self.dir, id, &owners) {
+                    eprintln!("Cannot record End for the terminal: {error:#}");
+                }
+            };
+            let deliver = || -> Result<()> {
+                crash_point("end-delivery");
+                session.commands.try_send(ServerMessage::End).map_err(|_| {
+                    authz::dispatch::EffectUncertain("terminal control queue unavailable".into())
+                        .into()
+                })
+            };
+            let close_restore = || authz::store::Store::open(&self.dir)?.close_for_restore(id);
+            if let Some(op) = paired {
+                if !session.registration.paired_end_gate {
+                    return Err(UpgradeRequired.into());
+                }
+                let pid = session
+                    .pid
+                    .context("paired End needs a registered wrapper PID")?;
+                let delivery = session
+                    .commands
+                    .try_reserve()
+                    .map_err(|_| PrivateFailure("terminal control queue unavailable"))?;
+                authz::dispatch::begin(&self.dir, op)?;
+                let end = authz::store::Store::open(&self.dir)?.queue_paired_end(op, pid)?;
+                crash_point("end-delivery");
+                delivery.send(ServerMessage::PairedEnd { end });
+            } else {
+                if let Some(op) = op {
+                    authz::dispatch::begin(&self.dir, op)?;
+                }
+                record_end();
+                close_restore()?;
+                deliver()?;
             }
-            // Keep the last visible grid for Reopen, but prevent automatic restore.
-            authz::store::Store::open(&self.dir)?.close_for_restore(id)?;
-            crash_point("end-delivery");
-            session.commands.try_send(ServerMessage::End).map_err(|_| {
-                authz::dispatch::EffectUncertain("terminal control queue unavailable".into())
-            })?;
             session.exited.clone()
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        if matches!(
-            tokio::time::timeout_at(deadline, exited.wait_for(|reaped| *reaped)).await,
-            Ok(Ok(_))
-        ) {
-            return Ok(());
+        if let Some(op) = paired {
+            // Reconnect can replace the exit watch, but the wrapper always
+            // settles the same durable operation before it tears down the PTY.
+            while tokio::time::Instant::now() < deadline {
+                match authz::store::Store::open(&self.dir)?.paired_end_delivery(op)? {
+                    Some(false) => {
+                        return Err(
+                            authz::dispatch::Revoked("paired End refused at delivery").into()
+                        )
+                    }
+                    Some(true) if *exited.borrow() => return Ok(()),
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        } else {
+            if matches!(
+                tokio::time::timeout_at(deadline, exited.wait_for(|reaped| *reaped)).await,
+                Ok(Ok(_))
+            ) {
+                return Ok(());
+            }
+            // A socket closing gives no evidence about the child in either direction.
+            tokio::time::sleep_until(deadline).await;
         }
-        // A socket closing gives no evidence about the child in either direction.
-        tokio::time::sleep_until(deadline).await;
         Err(authz::dispatch::EffectUncertain(
             "The stop could not be confirmed. Your session may still be running.".into(),
         )
@@ -1628,7 +1712,10 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                 .await?;
             write_message(&mut socket, &ServerMessage::Released).await
         }
-        ClientMessage::Register { registration } => session(host, socket, registration).await,
+        ClientMessage::Register {
+            registration,
+            paired_start_token,
+        } => session(host, socket, registration, paired_start_token).await,
         _ => bail!("first local frame must register, start, or request status"),
     }
 }
@@ -1723,6 +1810,7 @@ async fn session(
     host: Arc<Host>,
     mut socket: tokio::net::UnixStream,
     mut registration: Registration,
+    paired_start_token: Option<String>,
 ) -> Result<()> {
     let pid = socket
         .peer_cred()
@@ -1883,6 +1971,15 @@ async fn session(
                 clear_pending_end(&host.dir, &id);
             }
         }
+        let mut store = authz::store::Store::open(&host.dir)?;
+        if let Some(end) = store.pending_paired_end(&id)? {
+            if registration.paired_end_gate && registration.reconnecting && pid == Some(end.pid) {
+                crash_point("end-delivery");
+                let _ = commands.try_send(ServerMessage::PairedEnd { end });
+            } else {
+                store.apply_paired_end(&id, None, &end, || {})?;
+            }
+        }
         if !registration.effect_gate {
             eprintln!("Terminal {id}: {UpgradeRequired}");
         }
@@ -1948,12 +2045,37 @@ async fn session(
             Err(error) => eprintln!("Cannot confirm the start of this terminal: {error}"),
         }
     }
+    if let Some(token) = paired_start_token {
+        let dir = host.dir.clone();
+        let launch = registration.launch.clone();
+        let restore_server = host.cmux.is_some().then(|| host.server.clone());
+        match authz::store::Store::open(&dir).and_then(|mut store| {
+            store.reconcile_paired_start(&launch, &token, None, restore_server.as_deref())
+        }) {
+            Ok(Some(false)) => guard.tasks.push(tokio::spawn(async move {
+                if let Err(error) = reconcile_paired_plugin(&dir, &launch, &token).await {
+                    eprintln!("Cannot settle paired OpenCode handoff: {error:#}");
+                }
+            })),
+            Ok(_) => {}
+            Err(error) => eprintln!("Cannot reconcile a paired wrapper registration: {error:#}"),
+        }
+    }
     if let Some(registered) = host.pending.lock().unwrap().remove(&id) {
         let _ = registered.send(());
     }
     let (mut read, mut write) = socket.into_split();
     guard.tasks.push(tokio::spawn(async move {
         while let Some(message) = commands_rx.recv().await {
+            if matches!(message, ServerMessage::PairedEnd { .. })
+                && super::private_peer::test_hooks::pause_at_barrier(
+                    "CONVERSATIONS_TEST_BEFORE_PAIRED_END_DELIVERY",
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
             if write_message(&mut write, &message).await.is_err() {
                 return;
             }
@@ -3040,7 +3162,7 @@ pub(super) async fn execute_signed_private(
 async fn execute_signed_operation(
     host: &Host,
     frame: SignedFrame,
-    private_authority: Option<&mut Option<authz::envelope::Verified>>,
+    mut private_authority: Option<&mut Option<authz::envelope::Verified>>,
 ) -> (conversations_core::host_relay::OpStatus, Option<String>) {
     use conversations_core::host_relay::OpStatus;
     // Reads of local content are answered by the channel's read path, never here.
@@ -3060,11 +3182,35 @@ async fn execute_signed_operation(
     };
     let op = match decided {
         Ok(Ok(Decision::Execute(op))) => op,
-        Ok(Ok(Decision::Replay { state, .. })) => {
+        Ok(Ok(Decision::Replay {
+            state, authority, ..
+        })) => {
+            if let Some((reply_authority, op)) = private_authority.zip(authority) {
+                *reply_authority = Some(*op);
+            }
             // Keep what actually happened the first time: a replay of a failed or
             // interrupted operation is never reported as a success.
             let (status, detail) = replay_outcome(&state);
             return (status, Some(detail.into()));
+        }
+        Ok(Ok(Decision::PairedStartOutcome(op, outcome))) => {
+            let Some(reply_authority) = private_authority else {
+                return (
+                    OpStatus::Refused,
+                    Some("private connection required".into()),
+                );
+            };
+            let status = if matches!(op.op, authz::envelope::Operation::PairedAgentStart { .. }) {
+                match outcome {
+                    "started" => OpStatus::Replayed,
+                    "failed" => OpStatus::Failed,
+                    _ => OpStatus::Uncertain,
+                }
+            } else {
+                OpStatus::Executed
+            };
+            *reply_authority = Some(op);
+            return (status, Some(outcome.into()));
         }
         Ok(Ok(Decision::Applied(detail))) => {
             if detail == "removed" {
@@ -3121,6 +3267,12 @@ async fn execute_signed_operation(
             .await
             .map(|state| status_detail = Some(state)),
         authz::envelope::Operation::SessionStart { .. } => start_signed(host, &op).await,
+        authz::envelope::Operation::PairedAgentStart { .. } => paired_start_signed(host, &op).await,
+        authz::envelope::Operation::PairedAgentEnd { session, .. } => {
+            end_signed(host, &op, session).await.map(|()| {
+                status_detail = Some(super::protocol::TERMINAL_EXITED.into());
+            })
+        }
         authz::envelope::Operation::SessionReopen { .. } => reopen_signed(host, &op).await,
         authz::envelope::Operation::LinearUnlink { .. } => {
             let (dir, op) = (host.dir.clone(), op.clone());
@@ -3267,6 +3419,7 @@ async fn execute_signed_operation(
         // refused before admission (private reads).
         authz::envelope::Operation::GrantAdd { .. }
         | authz::envelope::Operation::GrantRemove { .. }
+        | authz::envelope::Operation::PairedStartOutcome { .. }
         | authz::envelope::Operation::CommunicationsList { .. }
         | authz::envelope::Operation::AttentionRequest { .. }
         | authz::envelope::Operation::AttentionRecipients { .. }
@@ -3304,6 +3457,16 @@ async fn execute_signed_operation(
     };
     if !matches!(recorded, Ok(Ok(()))) {
         eprintln!("Cannot record signed operation outcome: {recorded:?}");
+    }
+    if matches!(
+        op.op,
+        authz::envelope::Operation::PairedAgentStart { .. }
+            | authz::envelope::Operation::PairedAgentEnd { .. }
+    ) && !outcome.as_ref().is_err_and(authz::dispatch::is_revoked)
+    {
+        if let Some(authority) = private_authority.as_deref_mut() {
+            *authority = Some(op.clone());
+        }
     }
     match outcome {
         Ok(()) => (OpStatus::Executed, status_detail),
@@ -4223,12 +4386,17 @@ async fn reply_signed(
 }
 
 async fn end_signed(host: &Host, op: &authz::envelope::Verified, session: &str) -> Result<()> {
+    if matches!(op.op, authz::envelope::Operation::PairedAgentEnd { .. }) {
+        super::private_peer::test_hooks::pause_at_barrier(
+            "CONVERSATIONS_TEST_AFTER_PAIRED_ADMISSION",
+        )
+        .await?;
+    }
     ensure!(
         host.sessions.lock().unwrap().contains_key(session),
         PrivateFailure("session is not running on this host")
     );
-    authz::dispatch::begin(&host.dir, op)?;
-    host.end_registered(session).await
+    host.end_registered(session, Some(op)).await
 }
 
 async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
@@ -4302,6 +4470,266 @@ async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()>
         }
     }
     result
+}
+
+/// Launch a session another paired machine asked this host to start. The target
+/// validates the working directory, reserves (source_host, source, idem) → the
+/// signed child session UUID, and uses the existing handoff-style launch path.
+///
+/// Authority has already been checked in admission: `authority_denial` refuses
+/// the operation unless the signing machine is currently paired and signed
+/// directly (never through a browser delegation), and `admit` refuses a repeat
+/// of a start that already took effect for the same child session UUID.
+async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
+    super::private_peer::test_hooks::pause_at_barrier("CONVERSATIONS_TEST_AFTER_PAIRED_ADMISSION")
+        .await?;
+    use authz::envelope::Operation;
+    use conversations_core::AgentLauncher;
+    let Operation::PairedAgentStart {
+        session,
+        source,
+        source_host,
+        agent,
+        launcher,
+        brief,
+        cwd,
+        idem,
+        model,
+    } = &op.op
+    else {
+        anyhow::bail!("not a paired start");
+    };
+    let agent = *agent;
+    // The target resolves the working directory against its own filesystem,
+    // expanding a leading `~`. When the caller supplied none, the target uses
+    // its own default startup folder.
+    let resolved_cwd: PathBuf = match cwd.as_deref() {
+        None => host.cwd.clone(),
+        Some(requested) => {
+            let home = dirs::home_dir();
+            let candidate = if let Some(rest) = requested
+                .strip_prefix("~/")
+                .or_else(|| (requested == "~").then_some(""))
+            {
+                let home =
+                    home.context(PrivateFailure("the target home directory is unavailable"))?;
+                home.join(rest)
+            } else {
+                PathBuf::from(requested)
+            };
+            if !candidate.is_absolute() {
+                return Err(anyhow::Error::new(PrivateFailure(
+                    "working directory is not absolute on this host",
+                )));
+            }
+            if !candidate.is_dir() {
+                return Err(anyhow::Error::new(PrivateFailure(
+                    "working directory does not exist on this host",
+                )));
+            }
+            candidate
+        }
+    };
+    let settings = super::settings::Settings::load(&host.dir).context(PrivateFailure(
+        "the host settings could not be read; check the host settings",
+    ))?;
+    let launcher = match launcher {
+        Some(l) if l.supports(agent) => *l,
+        _ if settings.launch.default_launcher.supports(agent) => settings.launch.default_launcher,
+        _ => AgentLauncher::default(),
+    };
+    // The ADK launcher substitutes its configured home for whatever cwd the
+    // caller asked for. A signed explicit cwd would not be honoured, so refuse
+    // rather than silently launching elsewhere than requested and audited.
+    if launcher == AgentLauncher::Adk && cwd.is_some() {
+        return Err(anyhow::Error::new(PrivateFailure(
+            "the ADK launcher runs sessions in the host's own workspace; omit cwd to use the target's default",
+        )));
+    }
+    // Record the directory the launch actually uses, not the one the caller
+    // asked for: a settings-driven substitution must be visible in the audit.
+    let resolved_cwd = std::path::absolute(local_launcher_cwd(
+        launcher,
+        &resolved_cwd,
+        &host.launch_env,
+    )?)?;
+    ensure!(
+        resolved_cwd.is_absolute() && resolved_cwd.is_dir(),
+        PrivateFailure("the effective working directory does not exist on this host")
+    );
+    // Refuse before reserving when the signed child UUID already names a
+    // local session or a live pending launch here: a reservation that
+    // outlived a collision would misattribute the existing session as
+    // paired-originated and make it endable through the paired route.
+    ensure!(
+        !host.sessions.lock().unwrap().contains_key(session)
+            && !host.pending.lock().unwrap().contains_key(session)
+            && !wrapper_alive(&host.dir, session).await,
+        PrivateFailure("session already exists on this host")
+    );
+    let adk_statusline = launcher == AgentLauncher::Adk && settings.launch.adk_statusline;
+    let command = ControlCommand::Handoff {
+        session_id: session.clone(),
+        source_session_id: source.clone(),
+        brief: brief.clone(),
+        model: model.clone(),
+        agent,
+        agent_args: settings.launch.agent_args(agent)?,
+        launcher,
+        adk_statusline,
+    };
+    let launch = launch_from_control_with_id(
+        command,
+        &resolved_cwd,
+        Some(&host.server),
+        None,
+        &host.launch_env,
+    )?;
+    let local_session = authz::sessions::LocalSession {
+        session_id: launch.id.clone(),
+        agent: launch.agent,
+        cwd: launch
+            .cwd
+            .to_str()
+            .context("effective target working directory is not UTF-8")?
+            .to_owned(),
+        resume_id: (launch.agent == conversations_core::AgentKind::Claude)
+            .then(|| launch.id.clone()),
+        launcher,
+        adk_statusline,
+    };
+    let (reservation, token) = {
+        let (dir, source_host, source, idem, model, op) = (
+            host.dir.clone(),
+            source_host.clone(),
+            source.clone(),
+            idem.clone(),
+            model.clone(),
+            op.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut store = authz::store::Store::open(&dir)?;
+            let token = store.paired_start_token(&op)?;
+            let reservation = store.claim_paired_start(
+                &source_host,
+                &source,
+                &idem,
+                &local_session,
+                model.as_ref(),
+                authz::store::now_secs(),
+            )?;
+            Ok::<_, anyhow::Error>((reservation, token))
+        })
+        .await??
+    };
+    // A retry whose signed bytes travel again under the same (kid, jti) is
+    // already a journal duplicate handled by `decide`. A retry under a fresh
+    // jti that reuses (source_host, source_session, idem) with the same child
+    // reaches here as `Err(prior)`. Report the real previous outcome rather
+    // than treating any prior row as success.
+    if let Err(prior) = reservation {
+        return match prior.state.as_str() {
+            "started" => Ok(()),
+            "failed" => {
+                let detail = prior.detail.unwrap_or_else(|| "no detail".into());
+                Err(
+                    anyhow::Error::new(PrivateFailure("the earlier paired start failed"))
+                        .context(detail),
+                )
+            }
+            _ => Err(anyhow::Error::new(authz::dispatch::EffectUncertain(
+                "the earlier paired start has no recorded outcome".into(),
+            ))),
+        };
+    }
+    let mut wrapper_registered = false;
+    let result = async {
+        host.launch_with_authority(&launch, Some((op, &token)))
+            .await?;
+        wrapper_registered = true;
+        await_paired_registration(
+            &host.dir,
+            &launch.id,
+            launch.agent == conversations_core::AgentKind::OpenCode && model.is_some(),
+        )
+        .await
+    }
+    .await;
+    match &result {
+        Ok(()) => {}
+        Err(error) if !authz::dispatch::is_uncertain(error) => {
+            if !wrapper_registered {
+                if let Err(error) = authz::forget_paired_started(&host.dir, &launch.id) {
+                    eprintln!("Cannot remove failed paired session record: {error:#}");
+                }
+            }
+            let detail = format!("{error:#}").chars().take(500).collect::<String>();
+            if let Err(error) = authz::store::Store::open(&host.dir)
+                .and_then(|mut s| s.paired_start_fail(&launch.id, &detail))
+            {
+                eprintln!("Cannot mark paired reservation failed: {error:#}");
+            }
+        }
+        Err(_) => {} // uncertain: leave the reservation `pending` for a retry
+    }
+    result
+}
+
+/// The connected wrapper owns this observer, so a new daemon resumes it on
+/// reconnect even when there is no longer a launch caller waiting.
+async fn reconcile_paired_plugin(dir: &Path, launch: &Launch, token: &str) -> Result<()> {
+    loop {
+        if let Some(verdict) = super::opencode_bridge::handoff_result(dir, &launch.id)? {
+            authz::store::Store::open(dir)?.reconcile_paired_start(
+                launch,
+                token,
+                Some(&verdict),
+                None,
+            )?;
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn await_paired_registration(dir: &Path, id: &str, model_requested: bool) -> Result<()> {
+    let uncertain = || {
+        authz::dispatch::EffectUncertain(
+            "the launched terminal has not confirmed the paired handoff".into(),
+        )
+    };
+    let deadline = tokio::time::Instant::now() + OPENCODE_HANDOFF_TIMEOUT;
+    loop {
+        let recorded = authz::store::Store::open(dir)
+            .and_then(|store| store.paired_start_state(id))
+            .map_err(|_| uncertain())?;
+        match recorded.as_deref() {
+            Some("started") => return Ok(()),
+            Some("failed") => {
+                return Err(PrivateFailure("OpenCode did not confirm the model handoff").into())
+            }
+            _ if !model_requested => return Err(uncertain().into()),
+            _ => {}
+        }
+        if let Some(Err(failure)) =
+            super::opencode_bridge::handoff_result(dir, id).map_err(|_| uncertain())?
+        {
+            if failure.session_exists {
+                return Err(uncertain().into());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if super::opencode_bridge::claim_handoff_for_host(dir, id).map_err(|_| uncertain())? {
+                authz::store::Store::open(dir)?.close_for_restore(id)?;
+                return Err(PrivateFailure(
+                    "OpenCode did not start the model handoff before the deadline",
+                )
+                .into());
+            }
+            return Err(uncertain().into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Resume an existing local session. Everything execution-affecting (cwd, native
@@ -5296,6 +5724,7 @@ else: print('{}')
                             file_receiver: false,
                             transfer_gate: false,
                             effect_gate: true,
+                            paired_end_gate: false,
                             in_place: false,
                         },
                         resume_published: None,
@@ -5341,7 +5770,7 @@ else: print('{}')
         requests.abort();
         let duplicate = host.sessions.lock().unwrap()[B].registration.clone();
         let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let error = session(Arc::new(host), socket, duplicate)
+        let error = session(Arc::new(host), socket, duplicate, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("terminal already connected"));
@@ -5371,6 +5800,7 @@ else: print('{}')
             file_receiver: false,
             transfer_gate: false,
             effect_gate: true,
+            paired_end_gate: false,
             in_place: false,
         };
         let host = Host {
@@ -5631,6 +6061,7 @@ esac
                     reconnecting: false,
                     file_receiver: false,
                     transfer_gate: false, effect_gate: true,
+                    paired_end_gate: false,
                     in_place,
                 };
                 let host = Host {
@@ -5803,6 +6234,7 @@ esac
                         file_receiver: true,
                         transfer_gate: true,
                         effect_gate: true,
+                        paired_end_gate: false,
                         in_place: false,
                     },
                     resume_published: None,
@@ -6635,6 +7067,7 @@ esac
                         file_receiver: false,
                         transfer_gate: false,
                         effect_gate: false,
+                        paired_end_gate: false,
                         in_place: false,
                     },
                     resume_published: None,

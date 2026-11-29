@@ -47,6 +47,12 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
             .into_iter()
             .map(|row| {
                 let summary = history.summary(&row.session_id)?;
+                let paired_origin = store.paired_start_by_child(&row.session_id)?.map(|rec| {
+                    conversations_core::private_channel::PairedSessionSource {
+                        host_id: rec.source_host,
+                        session_id: rec.source_session,
+                    }
+                });
                 Ok(SessionEntry {
                     readiness: page
                         .readiness
@@ -80,6 +86,7 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                         .last_updated
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
+                    paired_source: paired_origin,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

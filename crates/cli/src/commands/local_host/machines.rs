@@ -131,6 +131,51 @@ pub fn fingerprint(host_id: &str) -> String {
         .join("-")
 }
 
+/// The paired machine referenced by `needle`: a label, a full host id or a
+/// fingerprint as [`fingerprint`] renders it. An ambiguous label lists the
+/// candidate labels and fingerprints so the caller can disambiguate.
+pub fn resolve_paired_machine(dir: &Path, needle: &str) -> Result<PairedMachine> {
+    let needle = needle.trim();
+    ensure!(!needle.is_empty(), "machine must not be empty");
+    let paired = Store::open(dir)?.paired_machines()?;
+    ensure!(!paired.is_empty(), "no paired machines on this host");
+    let normalised_needle = needle.to_ascii_lowercase();
+    let same_fingerprint = |machine: &PairedMachine| -> bool {
+        fingerprint(&machine.host_id).eq_ignore_ascii_case(needle)
+            || machine
+                .host_id
+                .get(..20)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+    };
+    if let Some(exact) = paired.iter().find(|m| m.host_id == needle) {
+        return Ok(exact.clone());
+    }
+    if let Some(by_fingerprint) = paired.iter().find(|m| same_fingerprint(m)) {
+        return Ok(by_fingerprint.clone());
+    }
+    let label_matches: Vec<&PairedMachine> = paired
+        .iter()
+        .filter(|m| m.label.eq_ignore_ascii_case(&normalised_needle))
+        .collect();
+    if label_matches.len() == 1 {
+        return Ok(label_matches[0].clone());
+    }
+    if label_matches.len() > 1 {
+        let listed = label_matches
+            .iter()
+            .map(|m| format!("{} ({})", m.label, fingerprint(&m.host_id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("more than one paired machine shares that label; pass a fingerprint instead. Candidates: {listed}");
+    }
+    let listed = paired
+        .iter()
+        .map(|m| format!("{} ({})", m.label, fingerprint(&m.host_id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!("no paired machine matches `{needle}`; paired machines: {listed}")
+}
+
 /// The server this host talks to, and how it signs in there.
 pub struct Net<'a> {
     pub http: &'a reqwest::Client,

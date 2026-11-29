@@ -40,7 +40,7 @@ impl Ledger {
                 .join("claude-delivery"),
         };
         private_directory(&root)?;
-        let encoded = URL_SAFE_NO_PAD.encode(client.session_url(client.session_id())?);
+        let encoded = URL_SAFE_NO_PAD.encode(client.session_url(client.session_id(), None)?);
         let mut path = root;
         for chunk in encoded.as_bytes().chunks(120) {
             path.push(std::str::from_utf8(chunk).expect("base64 ASCII"));

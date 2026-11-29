@@ -172,6 +172,7 @@ fn host_for(w: &World, central: &Central) -> (Arc<Host>, mpsc::Receiver<ServerMe
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
             resume_published: None,
@@ -1822,7 +1823,8 @@ fn an_older_wrapper_without_the_effect_gate_receives_no_remote_effect() {
 
         // The registration exactly as a wrapper built before the gate sends it.
         let mut register = serde_json::to_value(ClientMessage::Register {
-            registration: Registration {
+            paired_start_token: None,
+registration: Registration {
                 launch: Launch {
                     id: A.into(),
                     agent: conversations_core::AgentKind::Claude,
@@ -1836,6 +1838,7 @@ fn an_older_wrapper_without_the_effect_gate_receives_no_remote_effect() {
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
         })

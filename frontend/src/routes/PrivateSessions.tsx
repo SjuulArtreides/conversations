@@ -23,6 +23,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   PrivateSessionCard,
   privateSessionTitle,
+  PairedSessionOrigin,
 } from "@/components/PrivateSessionCard";
 import { MessageBubble } from "@/components/MessageBubble";
 import { LiveTerminal } from "@/components/LiveTerminal";
@@ -705,6 +706,9 @@ function PrivateSessionContent({
           hostId={hostId}
           currentId={id}
         />
+      )}
+      {entry?.paired_source && !fullscreen && (
+        <PairedSessionOrigin source={entry.paired_source} />
       )}
       {continuation && !readOnly && !entry?.running && (
         <p className="text-sm text-muted-foreground">

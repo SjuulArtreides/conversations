@@ -25,6 +25,7 @@ describe("private session wire compatibility", () => {
     { reopenable: false },
     { resume_mode: "native" },
     { resume_mode: "continuation" },
+    { paired_source: { host_id: "host", session_id: "origin" } },
   ])("accepts old and new hosts: %j", (extra) => {
     expect(checkBody(body(extra))).toEqual(body(extra));
   });
@@ -55,41 +56,51 @@ it.each([null, false, 3, "finished", {}, ["ready"]])(
   },
 );
 
-it("negotiates readiness and terminal fit metadata with old hosts and retries only an unsupported read", async () => {
+it("validates the opted-in origin fields", () => {
+  expect(() =>
+    checkBody(body({ paired_source: { host_id: "host" } })),
+  ).toThrow();
+  expect(() =>
+    checkBody(body({ paired_source: { host_id: 1, session_id: "s" } })),
+  ).toThrow();
+});
+
+it("negotiates origin, readiness and terminal fit with old hosts", async () => {
   const calls: unknown[] = [];
-  const operation: PrivateChannel["operation"] = async (
-    _op,
-    _session,
-    args,
-  ) => {
-    calls.push(args);
-    return calls.length <= 2
-      ? {
-          status: "refused",
-          detail:
-            calls.length === 1
-              ? "malformed operation: unknown field `readiness`"
-              : "malformed operation: unknown field `terminal_fit`",
-          body: null,
-        }
-      : { status: "executed", detail: null, body: null };
+  const operation: PrivateChannel["operation"] = async (op, _session, args) => {
+    calls.push([op, args]);
+    const detail =
+      op === "sessions.list.with_origin"
+        ? "unknown operation"
+        : args?.readiness
+          ? "malformed operation: unknown field `readiness`"
+          : args?.terminal_fit
+            ? "malformed operation: unknown field `terminal_fit`"
+            : null;
+    return { status: detail ? "refused" : "executed", detail, body: null };
   };
   const list = sessionListing(operation);
   await list(null, 50, true);
   await list("next", 50, true);
+  const args = { after: null, limit: 50, running_only: true };
+  const all = { ...args, readiness: true, terminal_fit: true };
   expect(calls).toEqual([
-    { after: null, limit: 50, running_only: true, readiness: true, terminal_fit: true },
-    { after: null, limit: 50, running_only: true, terminal_fit: true },
-    { after: null, limit: 50, running_only: true },
-    { after: "next", limit: 50, running_only: true },
+    ["sessions.list.with_origin", all],
+    ["sessions.list", all],
+    ["sessions.list", { ...args, terminal_fit: true }],
+    ["sessions.list", args],
+    ["sessions.list", { ...args, after: "next" }],
   ]);
-  let refused = 0;
-  const denied = sessionListing(async () => {
-    refused++;
+});
+
+it("requests negotiated origin and does not retry a denial", async () => {
+  const calls: string[] = [];
+  const denied = sessionListing(async (op) => {
+    calls.push(op);
     return { status: "refused", detail: "authority denied", body: null };
   });
   expect((await denied()).status).toBe("refused");
-  expect(refused).toBe(1);
+  expect(calls).toEqual(["sessions.list.with_origin"]);
 });
 
 it("accepts host-reported terminal sizing metadata and checks its types", () => {

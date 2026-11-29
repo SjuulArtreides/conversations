@@ -109,7 +109,7 @@ pub(super) async fn action(
     };
     ensure!(authz::envelope::valid_session_id(&id), "invalid session id");
     match action {
-        LocalAction::End { session } => host.end_registered(&session).await?,
+        LocalAction::End { session } => host.end_registered(&session, None).await?,
 
         LocalAction::Start {
             session,

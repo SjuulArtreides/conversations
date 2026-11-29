@@ -285,8 +285,15 @@ async fn run(
         k: prepared.kid.clone(),
     })?;
     let paired_request = prepared.is_paired_message()
-        || super::authz::envelope::claimed_operation(&prepared.payload).as_deref()
-            == Some("agent.sessions.list");
+        || matches!(
+            super::authz::envelope::claimed_operation(&prepared.payload).as_deref(),
+            Some(
+                "agent.sessions.list"
+                    | "agent.paired.start"
+                    | "agent.paired.start.outcome"
+                    | "agent.paired.end"
+            )
+        );
     let source = if paired_request {
         let envelope: serde_json::Value = serde_json::from_slice(&prepared.payload)?;
         Some(
@@ -312,98 +319,113 @@ async fn run(
     let start = Instant::now();
     let mut sent_at: Option<Instant> = None;
     let mut connected = false;
-    let outcome = loop {
-        let timeout = match drive(&mut rtc, &mut io).await {
-            Ok(Drive { timeout, events }) => {
-                let mut done = None;
-                for event in events {
-                    match event {
-                        Event::Connected => {
-                            let seen = rtc
-                                .direct_api()
-                                .remote_dtls_fingerprint()
-                                .map(|f| f.to_string());
-                            ensure!(
-                                seen.as_deref() == Some(remote_fingerprint.as_str()),
-                                "the recipient's certificate is not the signed one"
-                            );
-                            connected = true;
+    let outcome = async {
+        loop {
+            let timeout = match drive(&mut rtc, &mut io).await {
+                Ok(Drive { timeout, events }) => {
+                    let mut done = None;
+                    for event in events {
+                        match event {
+                            Event::Connected => {
+                                let seen = rtc
+                                    .direct_api()
+                                    .remote_dtls_fingerprint()
+                                    .map(|f| f.to_string());
+                                ensure!(
+                                    seen.as_deref() == Some(remote_fingerprint.as_str()),
+                                    "the recipient's certificate is not the signed one"
+                                );
+                                connected = true;
+                            }
+                            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                                bail!("the private connection dropped")
+                            }
+                            Event::ChannelOpen(id, label) => {
+                                ensure!(
+                                    connected && id == channel && label == CHANNEL_LABEL,
+                                    "unexpected data channel"
+                                );
+                                if paired_request {
+                                    test_hooks::pause_at_barrier(
+                                        "CONVERSATIONS_TEST_PEER_BEFORE_WRITE",
+                                    )
+                                    .await?;
+                                }
+                                with_pair(&mut || {
+                                    let mut open = rtc.channel(channel).context("channel vanished")?;
+                                    open.write(false, &request)
+                                        .context("could not send the operation")?;
+                                    Ok(())
+                                })?;
+                                sent_at = Some(Instant::now());
+                            }
+                            Event::ChannelClose(_) => bail!("the recipient host closed the channel"),
+                            Event::ChannelData(data) => {
+                                ensure!(
+                                    sent_at.is_some()
+                                        && data.id == channel
+                                        && !data.binary
+                                        && data.data.len() <= MAX_REPLY_MESSAGE,
+                                    "unexpected data on the private channel"
+                                );
+                                with_pair(&mut || Ok(()))?;
+                                done = Some(verify_reply(prepared, &challenge, &data.data)?);
+                            }
+                            _ => {}
                         }
-                        Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                            bail!("the private connection dropped")
-                        }
-                        Event::ChannelOpen(id, label) => {
-                            ensure!(
-                                connected && id == channel && label == CHANNEL_LABEL,
-                                "unexpected data channel"
-                            );
-                            with_pair(&mut || {
-                                let mut open = rtc.channel(channel).context("channel vanished")?;
-                                open.write(false, &request)
-                                    .context("could not send the operation")?;
-                                Ok(())
-                            })?;
-                            sent_at = Some(Instant::now());
-                        }
-                        Event::ChannelClose(_) => bail!("the recipient host closed the channel"),
-                        Event::ChannelData(data) => {
-                            ensure!(
-                                sent_at.is_some()
-                                    && data.id == channel
-                                    && !data.binary
-                                    && data.data.len() <= MAX_REPLY_MESSAGE,
-                                "unexpected data on the private channel"
-                            );
-                            with_pair(&mut || Ok(()))?;
-                            done = Some(verify_reply(prepared, &challenge, &data.data)?);
-                        }
-                        _ => {}
                     }
+                    if let Some(done) = done {
+                        break Ok(done);
+                    }
+                    timeout
                 }
-                if let Some(done) = done {
-                    break done;
-                }
-                timeout
+                Err(error) => return Err(error),
+            };
+            let now = Instant::now();
+            match sent_at {
+                None => ensure!(
+                    now - start < CONNECT_DEADLINE,
+                    "the private connection did not open in time"
+                ),
+                Some(sent) => ensure!(
+                    now - sent < REPLY_DEADLINE,
+                    "no reply on the private connection in time"
+                ),
             }
-            Err(error) => return Err(error),
-        };
-        let now = Instant::now();
-        match sent_at {
-            None => ensure!(
-                now - start < CONNECT_DEADLINE,
-                "the private connection did not open in time"
-            ),
-            Some(sent) => ensure!(
-                now - sent < REPLY_DEADLINE,
-                "no reply on the private connection in time"
-            ),
+            let wait = timeout
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            tokio::select! {
+                Some((local, source, data)) = packets.recv() => {
+                    if is_dtls(&data) {
+                        io.dtls_in = Some((local, source));
+                    }
+                    let Ok(contents) = data.as_slice().try_into() else { continue };
+                    rtc.handle_input(Input::Receive(now, Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: local,
+                        contents,
+                    }))
+                    .context("private connection input")?;
+                }
+                _ = tokio::time::sleep(wait) => {
+                    rtc.handle_input(Input::Timeout(Instant::now())).context("private connection timer")?;
+                }
+            }
         }
-        let wait = timeout
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(100));
-        tokio::select! {
-            Some((local, source, data)) = packets.recv() => {
-                if is_dtls(&data) {
-                    io.dtls_in = Some((local, source));
-                }
-                let Ok(contents) = data.as_slice().try_into() else { continue };
-                rtc.handle_input(Input::Receive(now, Receive {
-                    proto: Protocol::Udp,
-                    source,
-                    destination: local,
-                    contents,
-                }))
-                .context("private connection input")?;
-            }
-            _ = tokio::time::sleep(wait) => {
-                rtc.handle_input(Input::Timeout(Instant::now())).context("private connection timer")?;
-            }
-        }
-    };
-    test_hooks::evidence(&io);
-    rtc.direct_api().close_data_channel(channel);
-    let _ = drive(&mut rtc, &mut io).await;
+    }
+    .await;
+    if outcome.is_ok() {
+        test_hooks::evidence(&io);
+    }
+    // The host holds a peer slot until it observes closure, including when
+    // a local authority check aborts the exchange before sending the request.
+    if rtc.close().is_ok() {
+        let _ = drive(&mut rtc, &mut io).await;
+    }
     rtc.disconnect();
+    let outcome = outcome?;
     test_hooks::drop_reply()?;
     Ok(outcome)
 }
@@ -784,7 +806,7 @@ fn random_hex() -> Result<String> {
 
 /// Debug-build test hooks. They observe or withhold; they never authorize,
 /// carry a payload or turn a missing reply into an outcome.
-mod test_hooks {
+pub(super) mod test_hooks {
     use super::Io;
 
     /// `CONVERSATIONS_TEST_PEER_EVIDENCE=<file>`: one JSON line per channel with
@@ -818,6 +840,29 @@ mod test_hooks {
         }
         #[cfg(not(debug_assertions))]
         let _ = io;
+    }
+
+    /// A fixture barrier that lets tests change authority between protocol steps.
+    pub(in crate::commands::local_host) async fn pause_at_barrier(
+        name: &str,
+    ) -> anyhow::Result<()> {
+        #[cfg(debug_assertions)]
+        if let Some(dir) = std::env::var_os(name) {
+            use std::time::Duration;
+            let hold = std::path::Path::new(&dir).join("hold");
+            if hold.exists() {
+                std::fs::write(std::path::Path::new(&dir).join("ready"), b"ready")?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while hold.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = name;
+        Ok(())
     }
 
     /// `CONVERSATIONS_TEST_PEER_DROP_REPLY=<dir>`: while `<dir>/drop` exists,

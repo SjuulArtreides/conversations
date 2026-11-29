@@ -211,3 +211,26 @@ the earlier pairing comes back.
 A paired machine, and any agent running on it, can do on the other machine
 everything you can do there. A compromised machine can therefore drive
 your others until you unpair it. Pair only machines you own.
+
+## Starting and ending sessions on another paired machine
+
+Once two of your machines are paired, an agent on one can start a new coding
+session on the other. In the `sessions_handoff` MCP tool, add the `machine`
+parameter — the label or fingerprint of the paired target as `sessions_list`
+shows it — and (optionally) `cwd`. The target host validates the working
+directory, expands a leading `~` against its own HOME, and uses its own
+launcher and settings. If no `cwd` is given, the target host uses its own
+default startup folder. If the directory does not exist on the target, the
+start fails with the target's own filesystem error.
+
+The brief, agent, directory and idempotency key all travel inside the signed
+envelope on the private channel. The relay sees only ciphertext and cannot
+alter, replay or redirect a request without being refused. A retry with the
+same idempotency key reuses the stored signed bytes and reports the same
+child session id — no second child is ever started.
+
+`sessions_end` on the returned session id ends the child on that paired
+machine through the same private channel. Only the session that started it
+may end it; a session that was marked guest-writable on the target cannot
+be ended through this route.
+

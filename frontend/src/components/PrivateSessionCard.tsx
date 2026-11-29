@@ -33,6 +33,18 @@ export function privateSessionTitle(session: SessionEntry): string {
   return chars.length > 120 ? `${chars.slice(0, 119).join("")}…` : title;
 }
 
+export function PairedSessionOrigin({
+  source,
+}: {
+  source: NonNullable<SessionEntry["paired_source"]>;
+}) {
+  return (
+    <p className="break-all text-xs text-muted-foreground">
+      Started from session {source.session_id} on machine {source.host_id}
+    </p>
+  );
+}
+
 export function PrivateSessionCard({
   session,
   hostId,
@@ -105,6 +117,9 @@ export function PrivateSessionCard({
         <span>·</span>
         <span>{session.messages.toLocaleString()} messages</span>
       </div>
+      {session.paired_source && (
+        <PairedSessionOrigin source={session.paired_source} />
+      )}
     </SessionCardFrame>
   );
 }

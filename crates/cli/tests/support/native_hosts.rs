@@ -92,6 +92,8 @@ type Rewrite = Box<dyn Fn(&mut Value) + Send + Sync>;
 pub struct Hostile {
     /// Send peer-channel signaling meant for host `.0` to host `.1` instead.
     pub reroute_peer: Mutex<Option<(String, String)>>,
+    /// Reject relay calls to this host, independently of its live connection.
+    pub blocked_relay: Mutex<Option<String>>,
     /// Rewrite every relay ANSWER body before it reaches the caller.
     pub answer: Mutex<Option<Rewrite>>,
 }
@@ -161,6 +163,20 @@ pub async fn start_central(root: &Path) -> Central {
                     let relay = parts.uri.path().starts_with("/api/host-relay/")
                         && parts.uri.path().ends_with("/request");
                     if relay {
+                        if evil
+                            .blocked_relay
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|host| {
+                                parts.uri.path() == format!("/api/host-relay/{host}/request")
+                            })
+                        {
+                            return axum::response::IntoResponse::into_response((
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                "fixture blocked this relay destination",
+                            ));
+                        }
                         let peer = rtc::contains(&bytes, b"\"type\":\"peer_");
                         if let Some((from, to)) = evil.reroute_peer.lock().unwrap().clone() {
                             if peer && parts.uri.path().contains(&from) {
@@ -237,6 +253,8 @@ from pathlib import Path
 stubs = Path(__STUBS__)
 args = sys.argv[1:]
 session = next((args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('--session-id', '--resume')), '')
+(stubs / ('claude.argv.' + session)).write_text(json.dumps(args))
+(stubs / ('claude.pid.' + session)).write_text(str(os.getpid()))
 with (stubs / 'claude.runs').open('a') as runs:
     runs.write(' '.join(args) + '\n')
 project = os.getcwd().replace('.', '-').replace('/', '-')
@@ -303,7 +321,11 @@ impl NativeHost {
             std::fs::create_dir_all(dir).unwrap();
         }
         let settings = root.join("local-host.json");
-        std::fs::write(&settings, json!({ "transport": transport }).to_string()).unwrap();
+        std::fs::write(
+            &settings,
+            json!({ "transport": transport, "web": {"enabled": false} }).to_string(),
+        )
+        .unwrap();
         std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
         let stub = STUB.replace("__STUBS__", &serde_json::to_string(&stubs).unwrap());
         std::fs::write(stubs.join("claude"), stub).unwrap();
@@ -342,6 +364,14 @@ impl NativeHost {
     }
 
     pub async fn start(&mut self) {
+        self.start_with_env(&[]).await;
+    }
+
+    pub async fn start_with_env(&mut self, env: &[(&str, &Path)]) {
+        self.start_with_backend("normal", env).await;
+    }
+
+    pub async fn start_with_backend(&mut self, backend: &str, env: &[(&str, &Path)]) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -349,9 +379,10 @@ impl NativeHost {
             .unwrap();
         let child = self
             .command()
+            .envs(env.iter().copied())
             .args(["--server", &self.central, "host", "--runtime-dir"])
             .arg(&self.runtime)
-            .args(["--backend", "normal"])
+            .args(["--backend", backend])
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -374,6 +405,11 @@ impl NativeHost {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Crash the fixture daemon, leaving its wrappers free to reconnect.
+    pub fn crash_daemon(&mut self) {
+        self.child = None;
     }
 
     /// Stop the host process (its wrappers and agents end with it).

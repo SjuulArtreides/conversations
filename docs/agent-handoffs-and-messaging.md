@@ -353,4 +353,42 @@ child terminal and retain the original key. The child may already exist.
 
 **You want to continue on another computer.** A local task handoff is not
 session migration. Use the application's move/copy-and-resume flow for an
-existing conversation; `sessions_handoff` cannot target another host.
+existing conversation.
+
+## Start a handoff on another paired machine
+
+Add `machine` and (optionally) `cwd` to `sessions_handoff` to start the child
+on a paired machine instead of this one:
+
+```json
+{
+  "brief": "Write a poem.",
+  "idempotency_key": "poem-1",
+  "agent": "claude",
+  "machine": "my-mac",
+  "cwd": "~/projects/poetry"
+}
+```
+
+`machine` is the label or fingerprint as `sessions_list` reports it. The
+target host validates the working directory (leading `~` is expanded against
+the target's HOME), falls back to its own default startup folder when none
+is given, and uses its own launcher and settings. The source stays open; the
+result names the paired machine and the new child session id, which
+`sessions_end` can use to stop the child on that machine through the same
+private channel.
+
+Prerequisites and behaviour:
+
+- Both machines must be paired with each other (`conversations machine
+  pair`). An unpaired target, a target that unpaired this machine, or any
+  other account's host gets no answer.
+- A source session that a guest can type into cannot start or end sessions
+  on a paired machine, by [the paired-tools rule](pair-your-machines.md).
+- A retry with the same idempotency key returns the previously signed child
+  session id and never starts a second child.
+- A paired child remembers its origin: its row in `paired_source` points to
+  the machine and session that started it, which the UI renders as its
+  origin row.
+- Older target hosts that do not know the operation yield an explicit
+  "update its Conversations host" error.

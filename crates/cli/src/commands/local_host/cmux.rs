@@ -206,11 +206,14 @@ impl Cmux {
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        let output = tokio::process::Command::new(&self.binary)
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
             .args(["rpc", method, &params.to_string()])
             .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(RPC_TIMEOUT, output).await??;
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = command.spawn()?;
+        let output = tokio::time::timeout(RPC_TIMEOUT, child.wait_with_output()).await??;
         ensure!(
             output.status.success(),
             "cmux {method}: {}",
@@ -224,7 +227,76 @@ impl Cmux {
         Ok(response.get("result").cloned().unwrap_or(response))
     }
 
-    async fn create_workspace(&self, mut params: Value) -> Result<Value> {
+    async fn create_paired_workspace(
+        params: Value,
+        dir: &Path,
+        op: &super::authz::envelope::Verified,
+    ) -> Result<Value> {
+        use std::io::Write;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        // Use the socket exported by this cmux instance. Only the host can
+        // bind the socket write to the authority transaction.
+        let socket = std::env::var_os("CMUX_SOCKET_PATH")
+            .or_else(|| std::env::var_os("CMUX_SOCKET"))
+            .filter(|path| !path.is_empty())
+            .context(super::daemon::PrivateFailure(
+                "cmux socket path is unavailable",
+            ))
+            .context(NotStarted)?;
+        let stream = tokio::time::timeout(RPC_TIMEOUT, tokio::net::UnixStream::connect(socket))
+            .await
+            .context(NotStarted)?
+            .context(NotStarted)?
+            .into_std()
+            .context(NotStarted)?;
+        stream.set_nonblocking(false).context(NotStarted)?;
+        stream
+            .set_write_timeout(Some(RPC_TIMEOUT))
+            .context(NotStarted)?;
+        super::authz::dispatch::begin(dir, op)?;
+        super::private_peer::test_hooks::pause_at_barrier(
+            "CONVERSATIONS_TEST_BEFORE_PAIRED_CMUX_CREATE",
+        )
+        .await
+        .context(NotStarted)?;
+        let id = uuid::Uuid::new_v4();
+        let request = json!({"id": id, "method": "workspace.create", "params": params});
+        let (dir, op) = (dir.to_owned(), op.clone());
+        let stream = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut stream = stream;
+            let line = format!("{request}\n");
+            super::authz::dispatch::with_paired_effect(&dir, &op, || {
+                stream.write_all(line.as_bytes())
+            })??;
+            stream.set_nonblocking(true)?;
+            Ok(stream)
+        })
+        .await??;
+        let stream = tokio::net::UnixStream::from_std(stream)?;
+        let mut line = String::new();
+        let mut response_reader = BufReader::new(stream).take(64 * 1024);
+        tokio::time::timeout(RPC_TIMEOUT, response_reader.read_line(&mut line)).await??;
+        let response: Value = serde_json::from_str(&line).context("cmux returned invalid JSON")?;
+        ensure!(
+            response["id"] == json!(id) && response["ok"] == true,
+            "cmux did not confirm workspace creation"
+        );
+        response
+            .get("result")
+            .cloned()
+            .context("cmux workspace result missing")
+    }
+
+    async fn create_workspace(&self, params: Value) -> Result<Value> {
+        self.create_workspace_with_authority(params, None).await
+    }
+
+    async fn create_workspace_with_authority(
+        &self,
+        mut params: Value,
+        authority: Option<(&Path, &super::authz::envelope::Verified)>,
+    ) -> Result<Value> {
         let window = self
             .workspace_order()
             .await?
@@ -242,7 +314,10 @@ impl Cmux {
         params["window_id"] = window.window.into();
         // Resolve the window on each launch: restored or moved workspaces may
         // no longer belong to the window inherited by the host process.
-        self.rpc("workspace.create", params).await
+        match authority {
+            Some((dir, op)) => Self::create_paired_workspace(params, dir, op).await,
+            None => self.rpc("workspace.create", params).await,
+        }
     }
 
     /// Query cmux instead of trusting the terminal's inherited workspace ID:
@@ -512,6 +587,15 @@ impl Cmux {
     }
 
     pub async fn launch(&self, runtime_dir: &Path, launch: &Launch) -> Result<()> {
+        self.launch_with_authority(runtime_dir, launch, None).await
+    }
+
+    pub(super) async fn launch_with_authority(
+        &self,
+        runtime_dir: &Path,
+        launch: &Launch,
+        paired: Option<(&super::authz::envelope::Verified, &str)>,
+    ) -> Result<()> {
         // Nothing has been sent to cmux until the workspace RPC below: a failure
         // here is a definite non-start, unlike a failure of the RPC itself.
         let (executable, bootstrap) = (|| -> Result<_> {
@@ -535,6 +619,15 @@ impl Cmux {
             "--".into(),
         ];
         argv.extend(launch.command.clone());
+        if let Some((_, token)) = paired {
+            argv.splice(
+                ..0,
+                [
+                    "env".into(),
+                    format!("CONVERSATIONS_PAIRED_START_TOKEN={token}"),
+                ],
+            );
+        }
         // initial_command replaces the terminal's process, rather than typing into
         // an arbitrary focused shell. Every argument is quoted as a POSIX word.
         let mut initial = vec!["env".into(), "CONVERSATIONS_CAPTURE=0".into()];
@@ -550,7 +643,7 @@ impl Cmux {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        let created = self.create_workspace(
+        let created = self.create_workspace_with_authority(
             json!({
                 "title": launch.title(),
                 "working_directory": launch.cwd,
@@ -560,6 +653,7 @@ impl Cmux {
                 "workspace_env": {"GHOSTTY_ZSH_ZDOTDIR": bootstrap, "CONVERSATIONS_CAPTURE": "1", "CONVERSATIONS_HOST_DIR": runtime_dir},
                 "focus": false,
             }),
+            paired.map(|(op, _)| (runtime_dir, op)),
         )
         .await?;
         let workspace = created["workspace_id"]

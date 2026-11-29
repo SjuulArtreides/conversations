@@ -1537,7 +1537,7 @@ async fn transfer_answer(
             return (status, Some(detail.into()), None);
         }
         Ok(Ok(Decision::Refused(reason))) => return (OpStatus::Refused, Some(reason), None),
-        Ok(Ok(Decision::Stream(_) | Decision::Applied(_))) => {
+        Ok(Ok(Decision::Stream(_) | Decision::Applied(_) | Decision::PairedStartOutcome(..))) => {
             return (OpStatus::Refused, Some("not a transfer".into()), None)
         }
         Ok(Err(error)) => {
@@ -1731,7 +1731,7 @@ fn read_now_at(
             return Ok((status, Some(detail.to_owned()), None));
         }
         Decision::Refused(reason) => return Ok((OpStatus::Refused, Some(reason), None)),
-        Decision::Stream(_) | Decision::Applied(_) => {
+        Decision::Stream(_) | Decision::Applied(_) | Decision::PairedStartOutcome(..) => {
             return Ok((OpStatus::Refused, Some("not a read".into()), None))
         }
     };
@@ -1847,6 +1847,7 @@ fn answer_read(
             limit,
             running_only,
             paired_source,
+            include_paired_origin,
             terminal_fit,
             ..
         } => {
@@ -1862,6 +1863,16 @@ fn answer_read(
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
+                let paired_origin = if *include_paired_origin {
+                    store.paired_start_by_child(&row.session_id)?.map(|rec| {
+                        conversations_core::private_channel::PairedSessionSource {
+                            host_id: rec.source_host,
+                            session_id: rec.source_session,
+                        }
+                    })
+                } else {
+                    None
+                };
                 sessions.push(SessionEntry {
                     readiness: None,
                     headless: None,
@@ -1896,6 +1907,7 @@ fn answer_read(
                         .or_else(|| paired_source.as_ref().map(|_| row.created_at))
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
+                    paired_source: paired_origin,
                 });
             }
             if paired_source.is_some() {
@@ -3950,6 +3962,59 @@ mod tests {
     }
 
     #[test]
+    fn only_an_opted_in_session_listing_releases_paired_origin() {
+        let reader = Signer::new();
+        let source_host = Signer::new();
+        let dir = host(&reader, &["history.read"]);
+        let child = "20000000-0000-0000-0000-000000000001";
+        let parent = "20000000-0000-0000-0000-000000000002";
+        let mut store = Store::open(dir.path()).unwrap();
+        let now = authz::store::now_secs();
+        store
+            .paired_start_reserve(
+                &source_host.kid,
+                parent,
+                "directory",
+                child,
+                "claude",
+                "/fixture",
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        insert(dir.path(), child);
+        store.paired_start_confirm(child, now).unwrap();
+        for (name, opted_in) in [
+            ("sessions.list", false),
+            ("sessions.list.with_origin", true),
+        ] {
+            let request = op(
+                dir.path(),
+                &reader,
+                name,
+                "host",
+                r#"{"after":null,"limit":50}"#,
+                now,
+            );
+            let (_, _, body) = read_now(dir.path(), &request, &[child.into()], now).unwrap();
+            let Some((ReplyBody::Sessions { sessions, .. }, _)) = body else {
+                panic!("session listing refused")
+            };
+            let row = sessions.iter().find(|session| session.id == child).unwrap();
+            if opted_in {
+                let source = row.paired_source.as_ref().unwrap();
+                assert_eq!(source.host_id, source_host.kid);
+                assert_eq!(source.session_id, parent);
+            } else {
+                assert!(serde_json::to_value(row)
+                    .unwrap()
+                    .get("paired_source")
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
     fn running_only_skips_large_archive_and_retains_per_session_authorization() {
         let reader = Signer::new();
         let dir = host(&reader, &["history.read"]);
@@ -4405,6 +4470,7 @@ mod tests {
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
             resume_published: None,

@@ -92,6 +92,524 @@ fn paired_message_operations_require_the_current_source_machine() {
 }
 
 #[test]
+fn paired_agent_start_requires_a_currently_paired_source_machine() {
+    let dir = private_dir();
+    // The target's agent key (used here as the host's owner cred so pairing has an
+    // owner to install credentials against) and a would-be source machine.
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406279";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1001";
+    let start = |source_host: &str, jti: &str, session: &str| {
+        let args = serde_json::json!({
+            "session": session,
+            "source": source,
+            "source_host": source_host,
+            "agent": "claude",
+            "brief": "write a poem",
+            "idem": "poem-1",
+        });
+        let payload = machine_agent.op_payload(
+            &host,
+            "agent.paired.start",
+            session,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(
+            dir.path(),
+            &machine_agent.sign_bytes(payload.as_bytes()),
+            now,
+        )
+        .unwrap()
+    };
+    let jti = |n: u8| {
+        format!(
+            "{n:02x}{}",
+            "00000000000000000000000000000000".get(2..).unwrap()
+        )
+    };
+    // A KNOWN but UNPAIRED credential on the same host: enrolled with the
+    // full-control owner caps so the ordinary admission path would admit it,
+    // but the paired-machines check still refuses. An unknown signer would be
+    // refused anyway by `credential_allows`, so without this enrollment the
+    // test would pass even with the pairing check removed.
+    enroll(
+        dir.path(),
+        "owner",
+        &machine_agent,
+        &["session.start", "session.write"],
+    )
+    .unwrap();
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(1), child),
+        Decision::Refused(_)
+    ));
+    // Pair the machine: machine_identity.public becomes its host key and
+    // machine_agent.public its agent key.
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    // A paired source claiming the wrong host id is refused.
+    assert!(matches!(
+        start(&owner.kid, &jti(2), child),
+        Decision::Refused(_)
+    ));
+    // The real paired source is admitted.
+    let Decision::Execute(admitted) = start(&machine_identity.kid, &jti(3), child) else {
+        panic!("paired start was refused");
+    };
+    // The same child session id cannot start twice.
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(4), child),
+        Decision::Refused(_)
+    ));
+    // Unpairing stops further starts.
+    Store::open(dir.path())
+        .unwrap()
+        .unpair_machine(&machine_identity.kid, now)
+        .unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    assert!(store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.start' AND revoked_at IS NULL)",
+        [&machine_agent.kid],
+        |row| row.get::<_, bool>(0),
+    ).unwrap(), "the independent grant must survive unpairing");
+    assert_eq!(
+        store.begin(&admitted, now).unwrap(),
+        Some("only a currently paired machine may start a session here")
+    );
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(3), child),
+        Decision::Refused(_)
+    ));
+    let fresh_child = "5e1aeb93-5aba-419e-8856-a7c721406280";
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(5), fresh_child),
+        Decision::Refused(_)
+    ));
+    store
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    let effect = store
+        .with_current_authority(&admitted, now, &[], || ())
+        .unwrap();
+    assert!(
+        effect.is_none(),
+        "re-pairing must not revive an admitted start"
+    );
+}
+
+#[test]
+fn expired_preflight_outcome_requires_original_start_kind_and_origin() {
+    let dir = private_dir();
+    let signer = Signer::new();
+    let machine = Signer::new();
+    let host = enroll(dir.path(), "owner", &signer, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1003";
+    let different_source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1004";
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .pair_machine(&machine.public, &signer.public, "machine", now)
+        .unwrap();
+    let sign = |kind: &str, args: serde_json::Value, time, expiry| {
+        let jti = uuid::Uuid::new_v4().simple().to_string();
+        let payload =
+            signer.op_payload(&host, kind, SESSION, &args.to_string(), &jti, time, expiry);
+        signer.sign_bytes(payload.as_bytes())
+    };
+    let frame = sign(
+        "agent.paired.start",
+        serde_json::json!({
+            "session": SESSION, "source": source, "source_host": machine.kid,
+            "agent": "claude", "launcher": null, "brief": "preflight", "idem": "original"
+        }),
+        now,
+        now + 5,
+    );
+    let Decision::Execute(start) = decide(dir.path(), &frame, now).unwrap() else {
+        panic!("preflight start was not admitted");
+    };
+    dispatch::finish(
+        dir.path(),
+        &start,
+        &Err(anyhow::anyhow!("invalid working directory")),
+    )
+    .unwrap();
+    let lookup = |source: &str, idem: &str| {
+        let time = now + 6;
+        let frame = sign(
+            "agent.paired.start.outcome",
+            serde_json::json!({
+                "session": SESSION, "source": source, "source_host": machine.kid, "idem": idem,
+                "start_sha256": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&start.payload_sha256),
+            }),
+            time,
+            time + 60,
+        );
+        decide(dir.path(), &frame, time).unwrap()
+    };
+    assert!(matches!(
+        lookup(source, "original"),
+        Decision::PairedStartOutcome(_, "failed")
+    ));
+    assert!(matches!(
+        lookup(different_source, "original"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    assert!(matches!(
+        lookup(source, "different"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    store
+        .conn
+        .execute(
+            "UPDATE paired_start_admissions SET kind='session.start'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        lookup(source, "original"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    store
+        .unpair_machine(&machine.kid, now + 6)
+        .unwrap()
+        .unwrap();
+    assert!(store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.start' AND revoked_at IS NULL)",
+        [&signer.kid], |row| row.get::<_, bool>(0),
+    ).unwrap());
+    assert!(matches!(lookup(source, "original"), Decision::Refused(_)));
+}
+
+#[test]
+fn paired_agent_end_requires_the_source_that_started_the_child() {
+    let dir = private_dir();
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406283";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1003";
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    // The authority recheck on an end requires the child session to exist in
+    // the sessions table AND the paired reservation to have been CONFIRMED by
+    // a successful launch. Insert the local session first (so the reservation
+    // transaction does not refuse on the collision check), then reserve and
+    // confirm — mirroring what the real launch path does.
+    Store::open(dir.path())
+        .unwrap()
+        .insert_session(
+            &sessions::LocalSession {
+                session_id: child.into(),
+                agent: conversations_core::AgentKind::Claude,
+                cwd: "/tmp".into(),
+                resume_id: None,
+                launcher: conversations_core::AgentLauncher::default(),
+                adk_statusline: false,
+            },
+            "signed_start",
+        )
+        .unwrap();
+    // The reservation collision check refuses any (source_session, idem) whose
+    // child already exists locally. Backdate the reservation by writing it
+    // directly so the test can exercise a confirmed paired start on an already
+    // registered session.
+    {
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO paired_session_starts(source_host, source_session, idem, child_session_id, agent, cwd, admitted_at, state, confirmed_at)
+                 VALUES(?1,?2,'idem',?3,'claude','/tmp',?4,'started',?4)",
+                rusqlite::params![&machine_identity.kid, source, child, now],
+            )
+            .unwrap();
+    }
+    let end = |signer: &Signer, source_host: &str, source_sess: &str, jti: &str| {
+        let args = serde_json::json!({
+            "session": child,
+            "source": source_sess,
+            "source_host": source_host,
+        });
+        let payload = signer.op_payload(
+            &host,
+            "agent.paired.end",
+            child,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(dir.path(), &signer.sign_bytes(payload.as_bytes()), now).unwrap()
+    };
+    let jti = |n: u8| {
+        format!(
+            "{n:02x}{}",
+            "00000000000000000000000000000000".get(2..).unwrap()
+        )
+    };
+    // Unpaired owner credential has no paired-end authority.
+    assert!(matches!(
+        end(&owner, &machine_identity.kid, source, &jti(1)),
+        Decision::Refused(_)
+    ));
+    // The paired machine claiming the wrong source session is refused.
+    let other_source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1004";
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, other_source, &jti(2)),
+        Decision::Refused(_)
+    ));
+    // The real originator is admitted.
+    let Decision::Execute(admitted) = end(&machine_agent, &machine_identity.kid, source, &jti(3))
+    else {
+        panic!("paired end was refused for the real originator");
+    };
+    let guest = Signer::new();
+    enroll(
+        dir.path(),
+        "owner",
+        &guest,
+        &[&format!("session.write:{child}")],
+    )
+    .unwrap();
+    assert_eq!(
+        Store::open(dir.path())
+            .unwrap()
+            .begin(&admitted, now)
+            .unwrap(),
+        Some("recipient session allows guest typing")
+    );
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .with_current_authority(&admitted, now, &[], || ())
+            .unwrap()
+            .is_none(),
+        "a guest writer added after admission must block end delivery"
+    );
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, source, &jti(3)),
+        Decision::Refused(_)
+    ));
+    // After unpair the same originator is refused again.
+    Store::open(dir.path())
+        .unwrap()
+        .unpair_machine(&machine_identity.kid, now)
+        .unwrap();
+    assert!(matches!(
+        end(&machine_agent, &machine_identity.kid, source, &jti(4)),
+        Decision::Refused(_)
+    ));
+}
+
+#[test]
+fn host_trusted_browser_and_delegation_do_not_act_as_paired_machines() {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+    let dir = private_dir();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let now = store::now_secs();
+    let rng = ring::rand::SystemRandom::new();
+    let signing_key = || {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap()
+    };
+    let browser = signing_key();
+    let delegate = signing_key();
+    let (browser_id, host) = enroll_from_cli(
+        dir.path(),
+        "owner",
+        "es256",
+        &STANDARD.encode(browser.public_key().as_ref()),
+        "host-trusted browser",
+        &["session.start".into(), "session.write".into()],
+    )
+    .unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "source machine",
+            now,
+        )
+        .unwrap();
+    let delegated_key = delegate.public_key().as_ref();
+    let delegation = "00112233445566778899aabbccddeeff";
+    store.conn.execute(
+        "INSERT INTO delegations(dlg_id, parent_cred, browser_kid, browser_pub, alg, caps, issued_at, not_after)
+         VALUES(?1,?2,?3,?4,'es256','session.start,session.write',?5,?6)",
+        rusqlite::params![delegation, browser_id, envelope::key_id(delegated_key), delegated_key, now, now + 60],
+    ).unwrap();
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c2003";
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406284";
+    let new_child = "5e1aeb93-5aba-419e-8856-a7c721406285";
+    let session = sessions::LocalSession {
+        session_id: child.into(),
+        agent: conversations_core::AgentKind::Claude,
+        cwd: "/tmp".into(),
+        resume_id: None,
+        launcher: Default::default(),
+        adk_statusline: false,
+    };
+    store
+        .claim_paired_start(
+            &machine_identity.kid,
+            source,
+            "browser-check",
+            &session,
+            None,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    store.paired_start_confirm(child, now).unwrap();
+    for (pair, dlg) in [(&browser, None), (&delegate, Some(delegation))] {
+        for (operation, target) in [
+            ("agent.paired.start", new_child),
+            ("agent.paired.end", child),
+        ] {
+            let mut args = serde_json::json!({
+                "source_host": machine_identity.kid, "source": source, "session": target,
+            });
+            if operation == "agent.paired.start" {
+                args["agent"] = "claude".into();
+                args["brief"] = "test the browser authority".into();
+                args["idem"] = "browser-cannot-start".into();
+            }
+            let kid = envelope::key_id(pair.public_key().as_ref());
+            let payload = serde_json::json!({
+                "v": 1, "typ": "op", "aud": host, "kid": kid, "dlg": dlg, "op": operation,
+                "sess": target, "jti": uuid::Uuid::new_v4().simple().to_string(),
+                "iat": now, "exp": now + 60, "args": args,
+            });
+            let payload = serde_json::to_vec(&payload).unwrap();
+            let mut message = envelope::DOMAIN_OP.to_vec();
+            message.extend_from_slice(&payload);
+            let frame = envelope::SignedFrame {
+                payload,
+                sig: pair.sign(&rng, &message).unwrap().as_ref().to_vec(),
+                kid,
+            };
+            let decision = decide(dir.path(), &frame, now).unwrap();
+            assert!(
+                matches!(decision, Decision::Refused(ref reason) if reason.contains("only a currently paired machine")),
+                "{operation} with delegation {dlg:?}: {decision:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn paired_agent_end_refuses_a_pending_or_failed_reservation() {
+    let dir = private_dir();
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child_pending = "5e1aeb93-5aba-419e-8856-a7c721406290";
+    let child_failed = "5e1aeb93-5aba-419e-8856-a7c721406291";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c2003";
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    // Two sessions exist locally — one with a pending paired reservation, one
+    // with a failed one. Neither reservation confirms a started paired start,
+    // so the paired-end authority must refuse both.
+    for (child, state) in [(child_pending, "pending"), (child_failed, "failed")] {
+        Store::open(dir.path())
+            .unwrap()
+            .insert_session(
+                &sessions::LocalSession {
+                    session_id: child.into(),
+                    agent: conversations_core::AgentKind::Claude,
+                    cwd: "/tmp".into(),
+                    resume_id: None,
+                    launcher: conversations_core::AgentLauncher::default(),
+                    adk_statusline: false,
+                },
+                "signed_start",
+            )
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO paired_session_starts(source_host, source_session, idem, child_session_id, agent, cwd, admitted_at, state)
+                 VALUES(?1,?2,?3,?4,'claude','/tmp',?5,?6)",
+                rusqlite::params![&machine_identity.kid, source, state, child, now, state],
+            )
+            .unwrap();
+    }
+    let end = |child: &str, jti: &str| {
+        let args = serde_json::json!({
+            "session": child,
+            "source": source,
+            "source_host": machine_identity.kid,
+        });
+        let payload = machine_agent.op_payload(
+            &host,
+            "agent.paired.end",
+            child,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(
+            dir.path(),
+            &machine_agent.sign_bytes(payload.as_bytes()),
+            now,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        end(child_pending, "77777777777777777777777777777777"),
+        Decision::Refused(_)
+    ));
+    assert!(matches!(
+        end(child_failed, "88888888888888888888888888888888"),
+        Decision::Refused(_)
+    ));
+}
+
+#[test]
 fn migration_requires_source_read_and_destination_creation_authority_on_every_chunk() {
     use conversations_core::migration::{MigrationImport, MigrationManifest};
     let dir = private_dir();
@@ -624,7 +1142,7 @@ fn journal_survives_restart_and_crash_recovery_never_replays() {
     // "restart": every Store is dropped and reopened; recovery runs once.
     assert_eq!(recover(dir.path()).unwrap(), 2);
     match decide(dir.path(), &first_frame, now + 1).unwrap() {
-        Decision::Replay { state, result } => {
+        Decision::Replay { state, result, .. } => {
             assert_eq!(state, "failed");
             assert_eq!(result.as_deref(), Some("not_started_after_restart"));
         }

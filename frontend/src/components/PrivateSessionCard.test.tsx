@@ -49,6 +49,20 @@ describe("private cards", () => {
     expect(screen.queryByText(/uploaded by|Users/)).toBeNull();
   });
 
+  it("shows the machine and session that initiated a paired handoff", () => {
+    renderWithProviders(
+      <PrivateSessionCard
+        session={{
+          ...entry,
+          paired_source: { host_id: "source-machine", session_id: "source-session" },
+        }}
+      />,
+    );
+    expect(
+      screen.getByText("Started from session source-session on machine source-machine"),
+    ).toBeInTheDocument();
+  });
+
   it("keeps stopped cards on the normal history route", () => {
     renderWithProviders(
       <PrivateSessionCard session={{ ...entry, running: false }} />,

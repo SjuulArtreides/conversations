@@ -58,6 +58,23 @@ pub(super) fn take_handoff_result(
     dir: &Path,
     id: &str,
 ) -> Result<Option<std::result::Result<(), PluginFailure>>> {
+    read_handoff_result(dir, id, true)
+}
+
+/// Paired reconciliation keeps the plugin evidence across a daemon crash
+/// until the journal and provenance have been committed together.
+pub(super) fn handoff_result(
+    dir: &Path,
+    id: &str,
+) -> Result<Option<std::result::Result<(), PluginFailure>>> {
+    read_handoff_result(dir, id, false)
+}
+
+fn read_handoff_result(
+    dir: &Path,
+    id: &str,
+    consume: bool,
+) -> Result<Option<std::result::Result<(), PluginFailure>>> {
     uuid::Uuid::parse_str(id)?;
     let file = dir.join("opencode").join(id).join(HANDOFF_RESULT);
     let mut bytes = Vec::new();
@@ -70,7 +87,9 @@ pub(super) fn take_handoff_result(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let _ = std::fs::remove_file(&file);
+    if consume {
+        let _ = std::fs::remove_file(&file);
+    }
     ensure!(
         bytes.len() <= 4 * 1024,
         "OpenCode handoff result is too large"

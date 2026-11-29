@@ -187,6 +187,11 @@ pub fn forget_started(dir: &Path, session_id: &str) -> Result<()> {
     Store::open(dir)?.delete_session(session_id, "signed_start")
 }
 
+/// Drop the record created by a failed paired start.
+pub fn forget_paired_started(dir: &Path, session_id: &str) -> Result<()> {
+    Store::open(dir)?.delete_session(session_id, "signed_start")
+}
+
 /// Canonical record for a terminal that registered with this host. Every
 /// managed launch (signed start, local `Start`, restore, cmux or normal backend)
 /// reaches the host through this registration, so the record cannot depend on a
