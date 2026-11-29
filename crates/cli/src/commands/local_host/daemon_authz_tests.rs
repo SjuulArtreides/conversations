@@ -6617,8 +6617,17 @@ exit 0
             let net = machines::Net { http: &http, server: &central, cookie: None };
             let (old, mine, new) = (&worlds[0], &worlds[1], &worlds[2]);
 
-            // Two machines are already paired with each other.
-            machines::pair_card(old.dir(), &machine_card(mine.dir())).unwrap();
+            // A verified owner device pairs the first machine on this host.
+            let owner = Signer::new();
+            let caps = super::authz::store::FULL_CONTROL.map(|cap| cap.as_str().to_owned());
+            old.enroll("owner", &owner, &caps).unwrap();
+            let card = machine_card(mine.dir());
+            let args = json!({"host_key": URL_SAFE_NO_PAD.encode(card.host_key), "card": card.signed});
+            let now = now_secs();
+            let approval = owner.sign_bytes(owner.op_payload(&old.host_id, "machine.pair", "host",
+                &args.to_string(), "0123456789abcdef0123456789abcde1", now, now + 60).as_bytes());
+            let receiver = relay.routes.lock().unwrap()[&old.host_id].clone();
+            assert_eq!(deliver_signed(&receiver, approval).await.0, conversations_core::host_relay::OpStatus::Executed);
             machines::pair_card(mine.dir(), &machine_card(old.dir())).unwrap();
 
             // The new machine is paired with just one of them, from each side.
@@ -6645,8 +6654,28 @@ exit 0
             assert_eq!(intro.approver, Some(kid(mine)));
             let (independent, _temp) = world();
             machines::pair_card(old.dir(), &machine_card(independent.dir())).unwrap();
-            relay.routes.lock().unwrap().clear();
-            store.unpair_machine(&mine.host_id, now_secs()).unwrap();
+            // Hold a private read on the already-connected native machine
+            // immediately before delivery. Withhold every subsequent relay
+            // request while the host locally revokes its approving owner.
+            let barrier = tempfile::tempdir().unwrap();
+            std::env::set_var("CONVERSATIONS_TEST_DELIVERY_BARRIER", barrier.path());
+            std::fs::write(barrier.path().join("hold"), b"").unwrap();
+            let revoke = async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while !barrier.path().join("held").exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }).await.expect("native machine has a live read awaiting delivery");
+                relay.routes.lock().unwrap().clear();
+                store.revoke_credential(&owner.kid, now_secs()).unwrap();
+                std::fs::write(barrier.path().join("release"), b"").unwrap();
+            };
+            let (status, ()) = tokio::join!(
+                machine_op(&net, mine.dir(), old.dir(), "host", "settings.get", json!({})),
+                revoke,
+            );
+            assert_eq!(status, "refused");
+            std::env::remove_var("CONVERSATIONS_TEST_DELIVERY_BARRIER");
             assert!(!trusts(old, mine));
             assert!(!trusts(old, new));
             assert!(trusts(old, &independent));
