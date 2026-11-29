@@ -5343,7 +5343,9 @@ mod tests {
                     tokio::pin!(running);
                     let observed = async { loop { if let Ok(value) = std::fs::read_to_string(host.cwd.join("observed-server")) { return value; } tokio::time::sleep(Duration::from_millis(10)).await; } };
                     let value = tokio::select! {
-                        result = &mut running => panic!("wrapper launch ended before agent ran: {result:?}"),
+                        // The short-lived fixture can write its result and exit between polls.
+                        result = &mut running => std::fs::read_to_string(host.cwd.join("observed-server"))
+                            .unwrap_or_else(|error| panic!("wrapper launch ended before agent reported: {result:?}: {error}")),
                         result = tokio::time::timeout(Duration::from_secs(10), observed) => result.expect("wrapper did not launch fixture agent"),
                     };
                     assert_eq!(value, "https://daemon.example.test");
