@@ -345,6 +345,15 @@ pub enum CredentialCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Withdraw the named session grant while keeping independently paired machine access.
+    RevokeSessionGrant {
+        #[arg(allow_hyphen_values = true)]
+        credential_id: String,
+        session: String,
+        capability: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print this host's audience id (`aud` in signed operations).
     Identity,
     /// Print the pairing descriptor (public key) to paste into the browser.
@@ -888,6 +897,21 @@ pub fn credential(args: &CredentialArgs) -> Result<()> {
             yes,
             json,
         } => revoke_credential(&dir, credential_id, *json, *yes)?,
+        CredentialCommand::RevokeSessionGrant {
+            credential_id,
+            session,
+            capability,
+            yes,
+        } => {
+            let cap = authz::envelope::Cap::parse(capability).context("unknown capability")?;
+            let mut store = authz::store::Store::open(&dir)?;
+            let preview = store.paired_session_approval(credential_id, session, cap, None)?;
+            confirm_revocation(&preview, *yes)?;
+            store.paired_session_approval(credential_id, session, cap, Some(&preview))?;
+            println!(
+                "Session grant withdrawn. The machine pairing still authorizes this capability."
+            );
+        }
         CredentialCommand::Identity => println!("{}", authz::host_id(&dir)?),
         CredentialCommand::Descriptor => println!("{}", authz::attest::descriptor(&dir)?),
         CredentialCommand::AgentKey => {

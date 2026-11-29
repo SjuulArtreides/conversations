@@ -184,8 +184,22 @@ On the local page choose **Unpair**, or run:
 conversations machine unpair <fingerprint>
 ```
 
-Unpairing revokes the other machine's access here at once, including work
-already queued, and interrupts what it was doing (sessions keep running).
+The CLI shows which approvals unpairing will withdraw and asks you to confirm.
+For a machine paired before approval lineage was recorded, unpairing withdraws
+its credential and all its grants, including session grants. Unknown historical
+approvals are labeled in the preview.
+
+If you separately enrolled an agent key and then paired its machine with this
+version, unpairing withdraws the pairing and its descendants. The earlier
+session grant continues. To withdraw the session grant first, use
+`conversations credential revoke-session-grant <key-id> <session-id> session.write`.
+The confirmation identifies the machine that will still have access.
+Revoking the credential itself withdraws both paths.
+
+The host refuses new work under a revoked grant and asks the terminal to
+interrupt affected work. Sessions stay open. If a previously admitted write
+is still in progress, the session waits for the terminal writer to drain
+before it can use paired-machine tools.
 It then asks the other machine to drop this one too. If that machine is
 offline, unpair this machine there as well.
 

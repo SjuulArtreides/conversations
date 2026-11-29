@@ -510,7 +510,7 @@ pub fn unpair_preview(dir: &Path, host_id: &str) -> Result<(PairedMachine, Vec<S
         .into_iter()
         .find(|m| m.host_id == host_id || fingerprint(&m.host_id) == host_id)
         .context("that machine is not paired here")?;
-    let preview = store.revocation_preview(&machine.agent_kid)?;
+    let preview = store.unpair_preview(&machine.host_id)?;
     Ok((machine, preview))
 }
 
@@ -521,9 +521,11 @@ pub async fn unpair_confirmed(
     expected: Vec<String>,
 ) -> Result<Unpaired> {
     let revoked = {
-        let (dir, kid) = (dir.to_path_buf(), machine.agent_kid.clone());
+        let (dir, host_id) = (dir.to_path_buf(), machine.host_id.clone());
         tokio::task::spawn_blocking(move || {
-            Store::open(&dir)?.revoke_confirmed(&kid, now_secs(), Some(&expected))
+            Store::open(&dir)?
+                .unpair_machine_confirmed(&host_id, now_secs(), Some(&expected))?
+                .context("machine is no longer paired")
         })
         .await??
     };

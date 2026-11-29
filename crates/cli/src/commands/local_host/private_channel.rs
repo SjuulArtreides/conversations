@@ -181,6 +181,7 @@ pub(super) async fn offer(host: &Arc<Host>, p: &str, s: &str, k: &str, sdp: Stri
         let Some(dlg) = claimed_delegation(&frame.payload) else {
             return Ok(Err("malformed private connection offer".to_owned()));
         };
+        let generation = store.channel_generation(&frame.kid, dlg.as_deref())?;
         let Some((alg, key)) = store.signing_key(&frame.kid, dlg.as_deref(), now)? else {
             return Ok(Err(
                 "unknown, revoked or expired credential or delegation".to_owned()
@@ -201,10 +202,15 @@ pub(super) async fn offer(host: &Arc<Host>, p: &str, s: &str, k: &str, sdp: Stri
             return Ok(Err(reason.to_owned()));
         }
         let settings = Settings::load(&dir).map_err(|_| anyhow::anyhow!("settings"))?;
-        Ok(Ok((offer, host_id, settings.transport.candidate_ips)))
+        Ok(Ok((
+            offer,
+            host_id,
+            settings.transport.candidate_ips,
+            generation,
+        )))
     })
     .await;
-    let (offer, host_id, configured) = match admitted {
+    let (offer, host_id, configured, generation) = match admitted {
         Ok(Ok(Ok(admitted))) => admitted,
         Ok(Ok(Err(reason))) => return refused(&clean_text(&reason)),
         _ => return refused("the host could not check the offer"),
@@ -264,7 +270,7 @@ pub(super) async fn offer(host: &Arc<Host>, p: &str, s: &str, k: &str, sdp: Stri
     };
     let host = host.clone();
     tokio::spawn(async move {
-        let reason = run(host, rtc, sockets, Arc::new(binding)).await;
+        let reason = run(host, rtc, sockets, Arc::new(binding), generation).await;
         eprintln!("Private connection closed: {reason}");
         drop(slot);
     });
@@ -421,7 +427,13 @@ fn room_for_terminal_piece(buffered: usize, next_piece: usize) -> bool {
 const MAX_PENDING_PIECES: usize = 512;
 
 /// One peer, until it closes. Returns why it closed (no content).
-async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Binding>) -> String {
+async fn run(
+    host: Arc<Host>,
+    mut rtc: Rtc,
+    sockets: Sockets,
+    binding: Arc<Binding>,
+    generation: i64,
+) -> String {
     let start = Instant::now();
     let (packets_tx, mut packets) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
     let readers: Vec<_> = sockets
@@ -782,7 +794,7 @@ async fn run(host: Arc<Host>, mut rtc: Rtc, sockets: Sockets, binding: Arc<Bindi
             }
             _ = check_authority.tick() => {
                 match store.signing_key(&binding.kid, binding.dlg.as_deref(), authz::store::now_secs()) {
-                    Ok(Some(_)) => None,
+                    Ok(Some(_)) if store.channel_generation(&binding.kid, binding.dlg.as_deref()).ok() == Some(generation) => None,
                     _ => break "channel approval ended".into(),
                 }
             }

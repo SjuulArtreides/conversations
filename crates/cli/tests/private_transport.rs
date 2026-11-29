@@ -508,6 +508,150 @@ async fn removing_a_parent_closes_an_idle_descendant_channel() {
     assert_eq!(child, "unavailable");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PRIVATE_TRANSPORT_CHROME and PRIVATE_TRANSPORT_NODE"]
+async fn direct_and_delegated_browser_channels_end_independently_in_both_orders() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let static_dir = build_static(&required_env("PRIVATE_TRANSPORT_NODE"), &root);
+    let central = start_central(&root, &static_dir).await;
+    let mut host = Host::new(&root, &central.url);
+    host.start(&central).await;
+    let mut browser = Browser::launch(
+        &required_env("PRIVATE_TRANSPORT_CHROME"),
+        &root.join("chrome"),
+        &central.url,
+    )
+    .await;
+    browser
+        .run(&format!(
+            "pt.host = {{id: {:?}, key: {:?}}}; return true;",
+            host.id(),
+            host.public_key()
+        ))
+        .await;
+    for direct_first in [false, true] {
+        let mut ids = Vec::new();
+        for name in ["parent", "browser"] {
+            let key = browser
+                .run(&format!("return await pt.extraKey({name:?})"))
+                .await;
+            ids.push(host.enroll(
+                "es256",
+                key["public"].as_str().unwrap(),
+                &["host.settings_read".into()],
+            ));
+        }
+        let dlg = format!("{:032x}", 1 + u8::from(direct_first));
+        // Seed the output of the passkey ceremony. Both channels then use the
+        // same WebCrypto signer through real offers, operations and CLI removals.
+        assert!(host.authz_sql(&format!("UPDATE credentials SET auth='passkey' WHERE cred_id='{parent}';
+            INSERT INTO delegations(dlg_id,parent_cred,browser_kid,browser_pub,alg,caps,issued_at,not_after)
+            SELECT '{dlg}','{parent}',cred_id,public_key,alg,'host.settings_read',unixepoch(),unixepoch()+600
+            FROM credentials WHERE cred_id='{browser}';",parent=ids[0],browser=ids[1])).wait().unwrap().success());
+        for (name, delegation) in [("direct", "null".into()), ("delegated", format!("'{dlg}'"))] {
+            browser.run(&format!("pt.channels.{name}=await pt.channel.openPrivateChannel({{host:pt.host,key:pt.keys.browser,dlg:{delegation}}}); return true")).await;
+        }
+        let read = |name: &str| {
+            format!("return pt.channels.{name}.operation('settings.get','host',{{}}).then(r=>r.status,e=>e.code)")
+        };
+        for name in ["direct", "delegated"] {
+            assert_eq!(browser.run(&read(name)).await, "executed");
+        }
+        let order = if direct_first {
+            [(1, "direct"), (0, "delegated")]
+        } else {
+            [(0, "delegated"), (1, "direct")]
+        };
+        for (step, (key, channel)) in order.iter().enumerate() {
+            let log = host.root.join("host.log");
+            let closed = || {
+                std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .matches("Private connection closed: channel approval ended")
+                    .count()
+            };
+            let before = closed();
+            assert!(host.revoke_credential(&ids[*key]).wait().unwrap().success());
+            wait("the removed channel to close", || closed() > before).await;
+            assert_eq!(browser.run(&read(channel)).await, "unavailable");
+            if step == 0 {
+                assert_eq!(browser.run(&read(order[1].1)).await, "executed");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PRIVATE_TRANSPORT_CHROME and PRIVATE_TRANSPORT_NODE"]
+async fn removing_the_session_write_approver_closes_the_guest_channel() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let static_dir = build_static(&required_env("PRIVATE_TRANSPORT_NODE"), &root);
+    let central = start_central(&root, &static_dir).await;
+    let mut host = Host::new(&root, &central.url);
+    host.start(&central).await;
+    let mut browser = Browser::launch(
+        &required_env("PRIVATE_TRANSPORT_CHROME"),
+        &root.join("chrome"),
+        &central.url,
+    )
+    .await;
+    browser
+        .run(&format!(
+            "pt.host={{id:{:?},key:{:?}}}; return true",
+            host.id(),
+            host.public_key()
+        ))
+        .await;
+    let key = browser.run("return pt.extraKey('approver')").await;
+    let approver = host.enroll(
+        "es256",
+        key["public"].as_str().unwrap(),
+        &[
+            "session.start".into(),
+            format!("session.manage_sharing:{SESSION}"),
+        ],
+    );
+    let key = browser.run("return pt.extraKey('guest')").await;
+    let guest = host.enroll(
+        "es256",
+        key["public"].as_str().unwrap(),
+        &["ceiling:session.write".into()],
+    );
+    let open = |name: &str| {
+        format!("pt.channels.{name}=await pt.channel.openPrivateChannel({{host:pt.host,key:pt.keys.{name},dlg:null}}); return true")
+    };
+    assert_eq!(browser.run(&open("approver")).await, true);
+    let started=browser.run(&format!("return pt.channels.approver.operation('session.start',{SESSION:?},{{session:{SESSION:?},agent:'claude'}})")).await;
+    assert_eq!(status(&started), "executed", "{started}");
+    let grant=browser.run(&format!("return pt.channels.approver.operation('grant.add',{SESSION:?},{{session:{SESSION:?},recipient:{guest:?},caps:['session.write']}})")).await;
+    assert_eq!(status(&grant), "executed", "{grant}");
+    assert_eq!(browser.run(&open("guest")).await, true);
+    let reply = |msg: &str| {
+        format!("return pt.channels.guest.operation('session.reply',{SESSION:?},{{session:{SESSION:?},text:{msg:?}}}).then(r=>r.status,e=>e.code)")
+    };
+    assert_eq!(browser.run(&reply("before removal")).await, "executed");
+    wait("guest input to reach the terminal", || {
+        host.stdin_of(SESSION).contains("before removal")
+    })
+    .await;
+    browser
+        .run("pt.channels.approver.close(); return true")
+        .await;
+    assert!(host.revoke_credential(&approver).wait().unwrap().success());
+    wait("the guest channel to close", || {
+        std::fs::read_to_string(host.root.join("host.log"))
+            .unwrap_or_default()
+            .contains("Private connection closed: channel approval ended")
+    })
+    .await;
+    assert_eq!(browser.run(&reply("after removal")).await, "unavailable");
+    assert_eq!(browser.run(&open("guest")).await, true);
+    assert_eq!(browser.run(&reply("after removal")).await, "refused");
+    assert!(!host.stdin_of(SESSION).contains("after removal"));
+}
+
 async fn scenario(chrome: String, node: String, modules: String) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

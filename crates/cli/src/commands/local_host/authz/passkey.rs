@@ -642,7 +642,7 @@ fn approve_pending(
             super::store::same_authority(&tx, op, now)?,
             "approval authority changed"
         );
-        Store::set_enrollment_parent(&tx, cred_id, &op.approval_parent())?;
+        Store::set_enrollment_parent(&tx, cred_id, &Store::approval_source(&tx, op)?)?;
     }
     tx.execute(
         "DELETE FROM pending_credentials WHERE cred_id = ?1",

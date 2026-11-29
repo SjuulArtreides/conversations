@@ -6583,6 +6583,49 @@ exit 0
     }
 
     #[test]
+    fn independent_machine_and_session_approvals_in_both_removal_orders() {
+        if !isolated("write::independent_machine_and_session_approvals_in_both_removal_orders") {
+            return;
+        }
+        use super::authz::store::{Grant, FULL_CONTROL};
+        runtime().block_on(async {
+                for (version,machine_first) in [None,Some(18),Some(19),Some(20)].into_iter().flat_map(|v|[(v,true),(v,false)]) {
+                    let (receiver, _t) = world();
+                    let (other, _o) = world();
+                    let card = machine_card(other.dir());
+                    let mut store = Store::open(receiver.dir()).unwrap();
+                    if let Some(version)=version { store.install_legacy_test_schema(version); drop(store); store=Store::open(receiver.dir()).unwrap(); }
+                    let guest = store.enroll(authz::store::Kind::Agent, authz::envelope::Alg::Ed25519,
+                        &card.agent_key, "independent agent", &[Grant::parse("ceiling:session.write").unwrap()]).unwrap();
+                    let full:Vec<_> = FULL_CONTROL.iter().map(|c| c.as_str().to_owned()).collect();
+                    let grant_owner = Signer::new();
+                    let pair_owner = Signer::new();
+                    for owner in [&grant_owner,&pair_owner] {
+                        receiver.enroll("owner",owner,&full).unwrap();
+                    }
+                    let args = json!({"session":A,"recipient":guest,"caps":["session.write"]}).to_string();
+                    assert_eq!(receiver.send(receiver.frame(&grant_owner,"grant.add",A,&args,60)).await.0,OpStatus::Executed);
+                    let args = json!({"host_key":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&card.host_key),"card":card.signed}).to_string();
+                    assert_eq!(receiver.send(receiver.frame(&pair_owner,"machine.pair","host",&args,60)).await.0,OpStatus::Executed);
+                    let check = |store:&Store, paired:bool, scoped:bool| {
+                        assert_eq!(store.paired_machine(&card.host_id).unwrap().is_some(),paired);
+                        assert_eq!(store.holds_full_control(&guest).unwrap(),paired);
+                        let live:bool=store.connection().query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND session_id=?2 AND cap='session.write' AND revoked_at IS NULL)",
+                            rusqlite::params![guest,A],|r| r.get(0)).unwrap();
+                        assert_eq!(live,scoped);
+                        assert_eq!(store.connection().query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.write' AND session_id IN ('*',?2) AND revoked_at IS NULL)", rusqlite::params![guest,A],|r|r.get::<_,bool>(0)).unwrap(),paired || scoped);
+                    };
+                    check(&store,true,true);
+                    let (first,last) = if machine_first { (&pair_owner,&grant_owner) } else { (&grant_owner,&pair_owner) };
+                    store.revoke_credential(&first.kid,now_secs()).unwrap();
+                    check(&store,!machine_first,machine_first);
+                    store.revoke_credential(&last.kid,now_secs()).unwrap();
+                    check(&store,false,false);
+                }
+            });
+    }
+
+    #[test]
     fn pairing_a_new_machine_with_one_of_yours_pairs_it_with_all_of_them() {
         if !isolated("write::pairing_a_new_machine_with_one_of_yours_pairs_it_with_all_of_them") {
             return;
