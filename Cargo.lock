@@ -775,8 +775,13 @@ version = "0.77.0"
 dependencies = [
  "chrono",
  "dirs",
+ "hex",
+ "p256 0.13.2",
  "serde",
+ "serde_bytes",
+ "serde_cbor_2",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "vt100",
  "walkdir",

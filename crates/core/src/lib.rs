@@ -15,6 +15,7 @@
 //! over the wire (it is `Serialize`/`Deserialize`) so the server and CLI can
 //! surface partial-parse warnings without a side-channel.
 
+pub mod account_chain;
 pub mod attention;
 pub mod communications;
 mod discovery;
