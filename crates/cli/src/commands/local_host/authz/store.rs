@@ -5858,3 +5858,161 @@ fn paired_start_fail_reports_failure_to_retries() {
     // A failed reservation does not authorize end nor expose paired origin.
     assert!(store.paired_start_by_child(child).unwrap().is_none());
 }
+
+#[cfg(test)]
+#[test]
+fn released_pre_paired_start_schemas_upgrade_to_v25() {
+    for version in [18, 19, 20, 22] {
+        assert_browser_vouch_upgrade(version);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_adds_only_vouch_tables_and_v25_reopen_is_read_only() {
+    assert_browser_vouch_upgrade(24);
+}
+
+#[cfg(test)]
+fn assert_browser_vouch_upgrade(version: i64) {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+    const VOUCH_TABLES: [&str; 5] = [
+        "vouch_outbox",
+        "vouch_reapproval",
+        "vouch_rx_seq",
+        "vouch_tx_seq",
+        "vouched_browser_keys",
+    ];
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut conn = open_private(dir.path(), "authz.db").unwrap();
+    let tx = conn.transaction().unwrap();
+    Store::migrate_through_v24(&tx, 0).unwrap();
+    let rng = ring::rand::SystemRandom::new();
+    let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let key = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+    let browser = EcdsaKeyPair::from_pkcs8(algorithm, key.as_ref(), &rng).unwrap();
+    Store::insert_credential(
+        &tx,
+        Kind::Owner,
+        Alg::Es256,
+        browser.public_key().as_ref(),
+        "Existing browser",
+        &[Grant {
+            cap: Cap::SessionWrite,
+            session: Some("3f1d2c9e-6f2a-4a53-9a0c-0c6d6f1d9b11".into()),
+            ceiling_only: false,
+        }],
+    )
+    .unwrap();
+
+    tx.commit().unwrap();
+    let mut store = Store { conn };
+    let host = store.host_id().unwrap();
+
+    if version < 22 {
+        store.install_legacy_test_schema(version);
+    }
+    let conn = store.connection();
+    if version < 24 {
+        conn.execute_batch(
+            "DROP TABLE paired_session_starts;
+             DROP TABLE paired_start_sends;
+             DROP TABLE paired_start_admissions;",
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", version).unwrap();
+
+    let browser_state = |conn: &rusqlite::Connection| {
+        let credential = conn
+            .query_row(
+                "SELECT cred_id, kind, alg, public_key, label, ceiling, approved_at, revoked_at
+                 FROM credentials WHERE alg = 'es256'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let grant = conn
+            .query_row(
+                "SELECT session_id, cap, granted_at, revoked_at, epoch
+                 FROM grants WHERE cred_id = ?1",
+                [&credential.0],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        (credential, grant)
+    };
+    let schema = |conn: &rusqlite::Connection| {
+        conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = browser_state(conn);
+    let schema_before = schema(conn);
+    drop(store);
+
+    let mut upgraded = Store::open(dir.path()).unwrap();
+    assert_eq!(upgraded.host_id().unwrap(), host, "from schema {version}");
+    let conn = upgraded.connection();
+    let pragma = |conn: &rusqlite::Connection, name| {
+        conn.pragma_query_value::<i64, _>(None, name, |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(pragma(conn, "user_version"), 25, "from schema {version}");
+    assert_eq!(browser_state(conn), before, "from schema {version}");
+    let (vouch_objects, existing_objects): (Vec<_>, Vec<_>) = schema(conn)
+        .into_iter()
+        .partition(|(name, _)| VOUCH_TABLES.contains(&name.as_str()));
+    assert_eq!(
+        vouch_objects
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        VOUCH_TABLES,
+        "from schema {version}",
+    );
+    if version == 24 {
+        assert_eq!(existing_objects, schema_before);
+    }
+    for table in [
+        "paired_session_starts",
+        "paired_start_sends",
+        "paired_start_admissions",
+    ] {
+        assert!(existing_objects.iter().any(|(name, _)| name == table));
+    }
+
+    let data_version = pragma(conn, "data_version");
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(pragma(conn, "data_version"), data_version);
+    assert_eq!(pragma(reopened.connection(), "user_version"), 25);
+    assert_eq!(browser_state(reopened.connection()), before);
+    assert_eq!(schema(reopened.connection()), schema(conn));
+}
