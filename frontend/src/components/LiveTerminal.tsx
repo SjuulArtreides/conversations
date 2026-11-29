@@ -15,6 +15,10 @@ import {
 import { widthBesideScrollbar } from "@/lib/scrollbarGutter";
 import { createTerminalReadingView } from "@/lib/terminalReadingView";
 import "@xterm/xterm/css/xterm.css";
+import {
+  bindTerminalTouchScroll,
+  touchWheelInput,
+} from "@/lib/terminalTouchScroll";
 import * as React from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -199,29 +203,7 @@ function windowedFitHeight(el: HTMLElement): number {
  */
 const OPENCODE_WHEEL_INPUT_MULTIPLIER = 3;
 
-/**
- * Vertical drag (CSS px) that makes one synthetic wheel notch on touch. About
- * one terminal row at the phone target font, so a drag tracks the content
- * roughly 1:1.
- */
-const TOUCH_SCROLL_STEP_PX = 20;
-/**
- * Cap on the notches a single `touchmove` may emit. A fast flick reports a large
- * jump; each notch can become a mouse report on the session's input channel, so
- * bound the burst rather than letting one event fan out unboundedly.
- */
-const TOUCH_SCROLL_MAX_NOTCHES_PER_MOVE = 8;
-/**
- * Touch momentum uses the recent finger velocity, then eases it out over about
- * a second. Speeds are CSS px/ms: 2 px/ms is already a quick phone flick.
- */
-const TOUCH_SCROLL_MAX_SPEED_PX_MS = 2;
-const TOUCH_SCROLL_MOMENTUM_DECAY_MS = 240;
-const TOUCH_SCROLL_MOMENTUM_STOP_SPEED_PX_MS = 0.04;
-/** A pause before release means the user placed the content deliberately. */
-const TOUCH_SCROLL_MOMENTUM_STALE_MS = 80;
-/** Do not turn a resumed/backgrounded animation frame into one giant jump. */
-const TOUCH_SCROLL_MOMENTUM_MAX_FRAME_GAP_MS = 100;
+
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -996,7 +978,7 @@ export function LiveTerminal({
   // Font changes resize xterm's canvas. Keep WebGL detached until the scaling
   // loop settles so the addon cannot retain an event-less invalid drawing buffer.
   const fontScaleInProgressRef = React.useRef(false);
-  // The active onData subscription while capturing (disposed when off).
+  // The active onData subscription for a viewer with terminal write access.
   const onDataRef = React.useRef<IDisposable | null>(null);
   // Mirror of `capturing` read by the custom key handler, which is attached
   // once per mount (in the `[id]` effect) and can't close over fresh state.
@@ -1005,6 +987,8 @@ export function LiveTerminal({
   // dispatch. This marks input produced by a wheel gesture without parsing or
   // re-encoding xterm's active mouse protocol (SGR mouse or arrow fallback).
   const forwardingWheelRef = React.useRef(false);
+  // Touch collects a batch directly from xterm, suppressing desktop forwarding.
+  const dispatchingTouchWheelRef = React.useRef(false);
   // Set while a touch drag is being turned into terminal scrolling, so the
   // click the same gesture ends with doesn't arm capture (and raise the soft
   // keyboard) on someone who was only looking back through the session.
@@ -1237,6 +1221,7 @@ export function LiveTerminal({
     // microtask restore runs before any keystroke could slip through.
     if (typeof term.attachCustomWheelEventHandler === "function") {
       term.attachCustomWheelEventHandler(() => {
+        if (dispatchingTouchWheelRef.current) return true;
         const liftStdin = canWheelRef.current && !capturingRef.current;
         if (liftStdin && term.options) term.options.disableStdin = false;
         forwardingWheelRef.current = true;
@@ -1828,227 +1813,28 @@ export function LiveTerminal({
     return () => cancelAnimationFrame(raf);
   }, [active, fullscreen, fit, preferredFontPx]);
 
-  // Touch drag → terminal scrolling, in the fullscreen overlay.
-  //
-  // xterm 6 bundles a touch-gesture helper but never binds it to a target, and
-  // its scrollable `.xterm-viewport` sits UNDERNEATH the `.xterm-screen` layer a
-  // finger actually lands on — so a phone drag never reaches xterm's scrollback.
-  // What it reaches instead is the nearest scrollable ancestor: the PAGE behind
-  // this fixed overlay. That is what a phone user sees — the window scrolls, the
-  // session doesn't.
-  //
-  // The gesture has to be claimed BEFORE the browser starts that scroll:
-  //   - `touch-action: pan-x` on the box (set in the render below) tells the
-  //     browser not to handle vertical panning for touches starting here at all.
-  //     Without it the first uncancelled `touchmove` commits the gesture to the
-  //     page and every later `preventDefault` is ignored (the event even stops
-  //     being `cancelable`), which is exactly how the earlier attempt failed.
-  //   - `preventDefault` on EVERY move we own, not just the ones that cross the
-  //     notch threshold, for the same reason.
-  // Horizontal panning is deliberately left to the browser, so a grid wider than
-  // the screen can still be panned sideways.
-  //
-  // Then move the terminal, not the box:
-  //   - alternate screen (OpenCode's TUI owns its own history): dispatch the
-  //     wheel event xterm turns into a mouse report for the session, the same
-  //     path a trackpad takes.
-  //   - normal screen: `scrollLines` xterm's own viewport directly — no
-  //     dependence on xterm's wheel plumbing or scroll sensitivity.
-  // A box that overflows vertically (an unfitted grid taller than the screen)
-  // pans itself first, since the rows below the fold are unreachable otherwise.
-  // On release, recent finger velocity decays through requestAnimationFrame so a
-  // flick coasts instead of stopping at the last discrete touchmove.
   React.useEffect(() => {
     const box = boxRef.current;
     if (!box) return;
-
-    let lastY: number | null = null;
-    let startX = 0;
-    let startY = 0;
-    let carry = 0;
-    let velocity = 0;
-    let lastMoveAt = 0;
-    let lastFrameAt = 0;
-    let momentumFrame: number | null = null;
-    // Which way this gesture went, decided once (see below). "x" is the
-    // browser's to pan; "y" is ours.
-    let axis: "x" | "y" | null = null;
-
-    const stopMomentum = (clearCarry = true) => {
-      if (momentumFrame !== null) cancelAnimationFrame(momentumFrame);
-      momentumFrame = null;
-      velocity = 0;
-      lastFrameAt = 0;
-      if (clearCarry) carry = 0;
-    };
-
-    const applyScrollDelta = (dy: number) => {
-      const term = readerRef.current ?? termRef.current;
-      if (!term || dy === 0) return;
-
-      // An oversized grid: pan the box to the rows below the fold first, and
-      // hand on whatever the pan couldn't consume — at either edge the box
-      // clamps, and the rest of the drag belongs to the terminal.
-      let remaining = dy;
-      if (box.scrollHeight > box.clientHeight + 1) {
-        const before = box.scrollTop;
-        box.scrollTop = before - remaining;
-        remaining -= before - box.scrollTop;
-        if (remaining === 0) return;
-      }
-
-      carry += remaining;
-      const alternate = term.buffer?.active?.type === "alternate";
-      const el = term.element as HTMLElement | undefined;
-      let notches = 0;
-      while (
-        Math.abs(carry) >= TOUCH_SCROLL_STEP_PX &&
-        notches < TOUCH_SCROLL_MAX_NOTCHES_PER_MOVE
-      ) {
-        const sign = Math.sign(carry);
-        carry -= sign * TOUCH_SCROLL_STEP_PX;
-        // Dragging DOWN pulls earlier output into view: a wheel-UP (negative
-        // deltaY) / a scroll back by one row.
-        if (alternate) {
-          el?.dispatchEvent(
-            new WheelEvent("wheel", {
-              deltaY: -sign * TOUCH_SCROLL_STEP_PX,
-              deltaMode: 0, // DOM_DELTA_PIXEL — xterm converts px to rows
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-        } else {
-          term.scrollLines?.(-sign);
+    return bindTerminalTouchScroll(box, {
+      terminal: () =>
+        activeRef.current ? readerRef.current ?? termRef.current : null,
+      canPan: () => fullscreenRef.current,
+      canSend: () => canWheelRef.current && !readerRef.current,
+      wheel: (term, lines, x, y) => {
+        dispatchingTouchWheelRef.current = true;
+        try {
+          const bytes = touchWheelInput(term, lines, x, y);
+          if (bytes.length) inputChannelRef.current?.send(bytes);
+        } finally {
+          dispatchingTouchWheelRef.current = false;
         }
-        notches++;
-      }
-    };
-
-    const glide = (frameAt: number) => {
-      momentumFrame = null;
-      if (!fullscreenRef.current) {
-        stopMomentum();
-        return;
-      }
-
-      const elapsed = frameAt - lastFrameAt;
-      if (elapsed <= 0) {
-        momentumFrame = requestAnimationFrame(glide);
-        return;
-      }
-      if (elapsed > TOUCH_SCROLL_MOMENTUM_MAX_FRAME_GAP_MS) {
-        stopMomentum();
-        return;
-      }
-      lastFrameAt = frameAt;
-
-      const nextVelocity =
-        velocity * Math.exp(-elapsed / TOUCH_SCROLL_MOMENTUM_DECAY_MS);
-      // Integrate the decay across this frame, avoiding an initial speed-up or
-      // a lurch near the tail.
-      applyScrollDelta(((velocity + nextVelocity) / 2) * elapsed);
-      velocity = nextVelocity;
-
-      if (Math.abs(velocity) < TOUCH_SCROLL_MOMENTUM_STOP_SPEED_PX_MS) {
-        stopMomentum();
-        return;
-      }
-      momentumFrame = requestAnimationFrame(glide);
-    };
-
-    const onTouchStart = (e: TouchEvent) => {
-      stopMomentum();
-      touchScrolledRef.current = false;
-      axis = null;
-      const single = e.touches.length === 1;
-      lastY = single ? e.touches[0].clientY : null;
-      startX = single ? e.touches[0].clientX : 0;
-      startY = lastY ?? 0;
-      lastMoveAt = single ? performance.now() : 0;
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      const term = readerRef.current ?? termRef.current;
-      if (lastY == null || e.touches.length !== 1 || !term) return;
-      // Windowed, a drag over the terminal belongs to the page.
-      if (!fullscreenRef.current) return;
-
-      const y = e.touches[0].clientY;
-      const dy = y - lastY;
-      lastY = y;
-
-      // Pick the axis on the FIRST move that has any delta, and keep it for the
-      // rest of the gesture. There is no room for an "undecided" window:
-      // cancelling a move stops the browser from ever scrolling this gesture,
-      // and NOT cancelling lets it start one we can no longer take back. Ties
-      // (and a purely vertical drag, which reports no horizontal delta) go to
-      // us — vertical is the gesture this exists for.
-      if (axis === null) {
-        const totalX = Math.abs(e.touches[0].clientX - startX);
-        const totalY = Math.abs(y - startY);
-        if (totalX === 0 && totalY === 0) return;
-        axis = totalX > totalY ? "x" : "y";
-      }
-      // Sideways: leave it to `touch-action: pan-x` so a grid wider than the
-      // screen can still be panned.
-      if (axis === "x") return;
-
-      // Ours from here: claim it even before the drag adds up to a notch.
-      if (e.cancelable) e.preventDefault();
-      if (dy === 0) return;
-      touchScrolledRef.current = true;
-
-      const now = performance.now();
-      const elapsed = now - lastMoveAt;
-      if (elapsed > 0 && elapsed <= TOUCH_SCROLL_MOMENTUM_STALE_MS) {
-        const sampled = Math.max(
-          -TOUCH_SCROLL_MAX_SPEED_PX_MS,
-          Math.min(TOUCH_SCROLL_MAX_SPEED_PX_MS, dy / elapsed),
-        );
-        // Favor the fresh movement but smooth timing noise between touch events.
-        velocity = velocity * 0.35 + sampled * 0.65;
-      } else {
-        velocity = 0;
-      }
-      lastMoveAt = now;
-
-      applyScrollDelta(dy);
-    };
-
-    const onTouchEnd = () => {
-      lastY = null;
-      const fresh =
-        performance.now() - lastMoveAt <= TOUCH_SCROLL_MOMENTUM_STALE_MS;
-      if (
-        axis === "y" &&
-        fresh &&
-        Math.abs(velocity) >= TOUCH_SCROLL_MOMENTUM_STOP_SPEED_PX_MS
-      ) {
-        lastFrameAt = performance.now();
-        momentumFrame = requestAnimationFrame(glide);
-      } else {
-        stopMomentum();
-      }
-    };
-
-    const onTouchCancel = () => {
-      lastY = null;
-      stopMomentum();
-    };
-
-    box.addEventListener("touchstart", onTouchStart, { passive: true });
-    box.addEventListener("touchmove", onTouchMove, { passive: false });
-    box.addEventListener("touchend", onTouchEnd, { passive: true });
-    box.addEventListener("touchcancel", onTouchCancel, { passive: true });
-    return () => {
-      stopMomentum();
-      box.removeEventListener("touchstart", onTouchStart);
-      box.removeEventListener("touchmove", onTouchMove);
-      box.removeEventListener("touchend", onTouchEnd);
-      box.removeEventListener("touchcancel", onTouchCancel);
-    };
-  }, [fullscreen]);
+      },
+      onScrollGesture: (scrolled) => {
+        touchScrolledRef.current = scrolled;
+      },
+    });
+  }, [id, fullscreen]);
 
   // Keep the page still while the overlay is up. The overlay is `position:
   // fixed`, so on a phone the document behind it stays scrollable and a drag
@@ -2113,6 +1899,7 @@ export function LiveTerminal({
       // interrupt / clear the prompt) and multi-char escape sequences (arrow
       // keys `\x1b[A`, etc.). Capture is stopped via the toolbar toggle, not
       // the keyboard.
+      if (dispatchingTouchWheelRef.current) return;
       if (!capturingRef.current && !forwardingWheelRef.current) return;
       if (!forwardMouse(data)) return;
       const forwarded =
@@ -2594,17 +2381,9 @@ export function LiveTerminal({
           }${fileDrop.dragging ? " ring-2 ring-inset ring-emerald-400" : ""}`}
           style={{
             background: "#0d1117",
-            // Claim vertical drags in fullscreen BEFORE the browser can start
-            // its own scroll. Without this the first `touchmove` commits the
-            // gesture to the nearest scrollable ancestor — the page behind the
-            // overlay — and no later `preventDefault` can take it back, so the
-            // window scrolls and the session sits still. `pan-x` keeps sideways
-            // panning of a too-wide grid native. `overscrollBehavior: contain`
-            // stops a scroll that reaches the end of the box from chaining out
-            // to the page (and kills pull-to-refresh over the terminal).
-            ...(fullscreen
-              ? { touchAction: "pan-x", overscrollBehavior: "contain" as const }
-              : null),
+            // Claim vertical motion before the browser can pan the page.
+            touchAction: "pan-x pinch-zoom",
+            overscrollBehavior: "contain",
           }}
           // A click on the terminal arms keyboard capture for a viewer who can
           // control it — a host just clicks the screen and starts typing, no

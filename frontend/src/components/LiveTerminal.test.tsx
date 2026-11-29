@@ -143,6 +143,7 @@ let bufferState = { viewportY: 0, baseY: 0 };
 // its own history and has to be sent a mouse report instead.
 let bufferType = "normal";
 // Capture the latest term.onData callback so tests can drive keystrokes.
+const dataListeners = new Set<(data: string) => void>();
 let onDataCb: ((data: string) => void) | null = null;
 // Capture the custom key-event handler so tests can drive raw key events
 // (Shift+Enter, which never reaches onData because xterm folds it into a CR).
@@ -208,7 +209,13 @@ vi.mock("@xterm/xterm", () => ({
       },
       onData: (cb: (data: string) => void) => {
         onDataCb = cb;
-        return { dispose: mockOnDataDispose };
+        dataListeners.add(cb);
+        return {
+          dispose: () => {
+            dataListeners.delete(cb);
+            mockOnDataDispose();
+          },
+        };
       },
       // xterm exposes cols/rows on the instance after resize; start at 0 so
       // the first frame always triggers a resize (cols and rows will differ).
@@ -337,7 +344,10 @@ vi.mock("@/lib/hostControl", async () => {
     ...actual,
     unlockAgain: (...args: unknown[]) => mockUnlockAgain(...args),
     createInputChannel: () => ({
-      send: (text: string) => mockSendInput(utf8b64(text)),
+      send: (input: string | Uint8Array) =>
+        mockSendInput(typeof input === "string"
+          ? utf8b64(input)
+          : btoa(String.fromCharCode(...input))),
       close: vi.fn(),
     }),
     hostControl: {
@@ -639,6 +649,7 @@ beforeEach(() => {
   capturedHandlers = null;
   capturedSignal = null;
   onDataCb = null;
+  dataListeners.clear();
   customKeyHandler = null;
   customWheelHandler = null;
   bufferState = { viewportY: 0, baseY: 0 }; // pinned to bottom by default
@@ -4362,10 +4373,14 @@ describe("LiveTerminal automatic grid fitting", () => {
     expect(interactions[1]).toBeLessThan(interactions[2]);
   });
 
-  it("records the last interaction when two viewers open together", async () => {
+  it.each(["pointer", "touch"] as const)("records the last %s interaction when two viewers open together", async (interaction) => {
     const phone = openViewer("together", 400);
     openViewer("together", 1240);
-    fireEvent.pointerDown(phone.box);
+    if (interaction === "touch") {
+      fireEvent.touchStart(phone.box, { touches: [{ clientX: 40, clientY: 80 }] });
+    } else {
+      fireEvent.pointerDown(phone.box);
+    }
     await waitFor(() => expect(mockFitInteraction).toHaveBeenCalledTimes(2));
     const requests = mockFitInteraction.mock.calls.map(([time], index) => ({
       time, cols: mockResizeLive.mock.calls[index][1],
@@ -5242,11 +5257,11 @@ describe("LiveTerminal (touch device)", () => {
       },
     );
     expect(screen.getByTestId("live-terminal-screen").style.touchAction).toBe(
-      "pan-x",
+      "pan-x pinch-zoom",
     );
     unmount();
 
-    // Windowed, the page must keep scrolling under a drag over the card.
+    // The same gesture policy applies in the windowed terminal.
     render(
       <LiveTerminal
         privateHostId="host"
@@ -5265,7 +5280,7 @@ describe("LiveTerminal (touch device)", () => {
       />,
     );
     expect(screen.getByTestId("live-terminal-screen").style.touchAction).toBe(
-      "",
+      "pan-x pinch-zoom",
     );
   });
 
@@ -5308,6 +5323,7 @@ describe("LiveTerminal (touch device)", () => {
     // …and the gesture is ours, so the page stays put. (`fireEvent` returns
     // false once the handler has called `preventDefault`.)
     expect(moved).toBe(false);
+    expect(mockSendInput).not.toHaveBeenCalled();
 
     // Dragging back UP scrolls forward again.
     mockScrollLines.mockClear();
@@ -5474,18 +5490,19 @@ describe("LiveTerminal (touch device)", () => {
     }
   });
 
-  it("sends a drag on an alternate-screen TUI to the session as wheel input", () => {
-    // OpenCode draws in the alternate screen and owns its own history —
-    // xterm has no local scrollback to move there, so the drag has to reach the
-    // remote as the mouse report a trackpad would produce.
-    bufferType = "alternate";
+  function renderTouchTui(viewerCanWrite = true, fullscreen = true, {
+    attached = true,
+    buffer = "alternate",
+    mockWheel = true,
+  } = {}) {
+    bufferType = buffer;
     render(
       <LiveTerminal
         privateHostId="host"
         privateSessions={[
           {
             id: "sess-phone-alt",
-            agent: "claude",
+            agent: "opencode",
             cwd: "/work",
             title: null,
             messages: 1,
@@ -5494,30 +5511,208 @@ describe("LiveTerminal (touch device)", () => {
           },
         ]}
         id="sess-phone-alt"
-        viewerIsAuthor
+        cliAttached={attached}
+        viewerCanWrite={viewerCanWrite}
       />,
-      {
-        route: "/sessions/sess-phone-alt?fullscreen=1",
-      },
+      { route: fullscreen ? "/sessions/sess-phone-alt?fullscreen=1" : "/sessions/sess-phone-alt" },
     );
-
     act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
-    const { grid } = measureTerminal({
+    const { grid, box, term } = measureTerminal({
       viewportWidth: 390,
       viewportHeight: 720,
     });
-    const wheels: number[] = [];
-    grid.addEventListener("wheel", (e) =>
-      wheels.push((e as WheelEvent).deltaY),
-    );
+    const wheels = vi.fn((event: WheelEvent) => {
+      // Emulate the browser xterm listener. The Chromium integration fixture
+      // exercises the same events against the actual xterm encoder and PTY.
+      if (event.deltaMode !== WheelEvent.DOM_DELTA_LINE) return;
+      customWheelHandler?.(event);
+      if ((term as XtermTerminal).options.disableStdin) return;
+      const col = Math.floor(event.clientX / 8) + 1;
+      const row = Math.floor(event.clientY / 16) + 1;
+      const code = event.deltaY < 0 ? 64 : 65;
+      for (const listener of dataListeners) listener(`\x1b[<${code};${col};${row}M`);
+    });
+    if (mockWheel) grid.addEventListener("wheel", (event) => wheels(event as WheelEvent));
+    const touch = (y: number, x = 36) => ({ touches: [{ clientX: x, clientY: y }] });
+    return { box, grid, term, touch, wheels };
+  }
 
-    const box = screen.getByTestId("live-terminal-screen");
-    fireEvent.touchStart(box, { touches: [{ clientY: 300 }] });
-    fireEvent.touchMove(box, { touches: [{ clientY: 350 }] });
+  it("sends exact wheel reports at the touched cell in both directions", () => {
+    const clock = installAnimationFrameClock();
+    try {
+      const { box, touch } = renderTouchTui(true, false);
+      fireEvent.touchStart(box, touch(64));
+      fireEvent.touchMove(box, touch(76));
+      expect(mockSendInput).not.toHaveBeenCalled();
+      fireEvent.touchMove(box, touch(106));
+      expect(mockSendInput.mock.calls).toEqual([[btoa("\x1b[<64;5;7M".repeat(2))]]);
+      clock.advance();
+      fireEvent.touchMove(box, touch(66));
+      expect(mockSendInput.mock.calls.at(-1)).toEqual([btoa("\x1b[<65;5;5M")]);
+      expect(mockScrollLines).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
 
-    // Dragging DOWN pulls earlier output into view: wheel-UP, twice.
-    expect(wheels).toEqual([-20, -20]);
-    expect(mockScrollLines).not.toHaveBeenCalled();
+  it("sends no wheel input for a read-only viewer", () => {
+    const { box, touch, wheels } = renderTouchTui(false);
+    fireEvent.touchStart(box, touch(64));
+    expect(fireEvent.touchMove(box, touch(104))).toBe(false);
+    expect(wheels).not.toHaveBeenCalled();
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("restarts from a fresh position after a second finger touches inside the box", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    const two = { touches: [...touch(76).touches, ...touch(80, 60).touches] };
+    fireEvent.touchStart(box, two);
+    fireEvent.touchMove(box, { touches: [...touch(96).touches, two.touches[1]] });
+    fireEvent.touchEnd(box, touch(96));
+    fireEvent.touchMove(box, touch(116));
+    fireEvent.touchMove(box, touch(124));
+    expect(mockSendInput).not.toHaveBeenCalled();
+    fireEvent.touchMove(box, touch(136));
+    expect(mockSendInput.mock.calls).toEqual([[btoa("\x1b[<64;5;9M")]]);
+  });
+
+  it.each(["alternate", "normal"])(
+    "ignores the stale drag after a second finger outside the box in the %s buffer",
+    (buffer) => {
+      const { box, touch } = renderTouchTui(true, false, { buffer });
+      fireEvent.touchStart(box, touch(64));
+      fireEvent.touchMove(box, touch(76));
+      const two = { touches: [...touch(76).touches, ...touch(80, 60).touches] };
+      fireEvent.touchStart(document.body, two);
+      fireEvent.touchMove(box, two);
+      fireEvent.touchEnd(document.body, touch(76));
+      fireEvent.touchMove(box, touch(116));
+      expect(mockSendInput).not.toHaveBeenCalled();
+      expect(mockScrollLines).not.toHaveBeenCalled();
+    },
+  );
+
+  it("invalidates a one-finger drag on a multi-touch move alone", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchMove(box, { touches: [...touch(76).touches, ...touch(80, 60).touches] });
+    fireEvent.touchMove(box, touch(116));
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("invalidates the drag on an outside second touch even without a two-touch move", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchStart(document.body, { touches: [...touch(76).touches, ...touch(80, 60).touches] });
+    fireEvent.touchEnd(document.body, touch(76));
+    fireEvent.touchMove(box, touch(116));
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it("does not start momentum when the dragging finger ends with a touch remaining", () => {
+    const clock = installAnimationFrameClock();
+    try {
+      const { box, touch } = renderTouchTui();
+      fireEvent.touchStart(box, touch(64));
+      clock.advance();
+      fireEvent.touchMove(box, touch(104));
+      expect(mockSendInput).toHaveBeenCalledTimes(1);
+      fireEvent.touchEnd(box, touch(160, 60));
+      expect(clock.pending).toBe(0);
+      clock.advance(40);
+      expect(mockSendInput).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("discards a partial drag on touchcancel", () => {
+    const { box, touch } = renderTouchTui();
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(76));
+    fireEvent.touchCancel(box, touch(76));
+    fireEvent.touchMove(box, touch(116));
+    fireEvent.touchMove(box, touch(124));
+    expect(mockSendInput).not.toHaveBeenCalled();
+    fireEvent.touchMove(box, touch(136));
+    expect(mockSendInput.mock.calls).toEqual([[btoa("\x1b[<64;5;9M")]]);
+  });
+
+  it("sends no touch wheel input when the CLI is detached", () => {
+    const { box, touch, wheels } = renderTouchTui(true, true, { attached: false });
+    fireEvent.touchStart(box, touch(64));
+    fireEvent.touchMove(box, touch(104));
+    expect(wheels).not.toHaveBeenCalled();
+    expect(mockSendInput).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { column: 96, encoded: 128 },
+    { column: 223, encoded: 255 },
+    { column: 224, encoded: null },
+  ])("handles legacy touch wheel encoding at column $column", async ({ column, encoded }) => {
+    const { Terminal } = await vi.importActual<typeof import("@xterm/xterm")>("@xterm/xterm");
+    const encoder = new Terminal({ cols: 225, rows: 24 });
+    try {
+      // Supply cell coordinates directly because jsdom lacks xterm layout.
+      const { coreMouseService } = (encoder as unknown as {
+        _core: {
+          coreMouseService: {
+            activeProtocol: string;
+            triggerMouseEvent(event: {
+              col: number; row: number; x: number; y: number;
+              button: number; action: number; ctrl: boolean; alt: boolean; shift: boolean;
+            }): boolean;
+          };
+        };
+      })._core;
+      coreMouseService.activeProtocol = "VT200";
+      const { box, grid, term, touch } = renderTouchTui(true, false, { mockWheel: false });
+      Object.assign(term, { onBinary: encoder.onBinary });
+      grid.addEventListener("wheel", (event) => {
+        const { clientX, clientY, deltaY } = event as WheelEvent;
+        coreMouseService.triggerMouseEvent({
+          col: Math.floor(clientX / 8),
+          row: Math.floor(clientY / 16),
+          x: clientX,
+          y: clientY,
+          button: 4, // WHEEL
+          action: deltaY < 0 ? 0 : 1, // UP / DOWN
+          ctrl: false,
+          alt: false,
+          shift: false,
+        });
+      });
+      const x = (column - 1) * 8;
+      fireEvent.touchStart(box, touch(64, x));
+      fireEvent.touchMove(box, touch(84, x));
+      expect(mockSendInput.mock.calls).toEqual(
+        encoded === null ? [] : [[btoa(String.fromCharCode(27, 91, 77, 96, encoded, 38))]],
+      );
+    } finally {
+      encoder.dispose();
+    }
+  });
+
+  it("bounds the wheel messages and reports during a long fast drag", () => {
+    const clock = installAnimationFrameClock();
+    try {
+      const { box, touch, wheels } = renderTouchTui();
+      fireEvent.touchStart(box, touch(64));
+      for (let i = 0; i < 100; i++) {
+        clock.advance(2);
+        fireEvent.touchMove(box, touch(264 + i * 200));
+      }
+      expect(mockSendInput).toHaveBeenCalled();
+      expect(mockSendInput.mock.calls.length).toBeLessThanOrEqual(13);
+      expect(wheels.mock.calls.length).toBeLessThanOrEqual(13 * 8);
+    } finally {
+      clock.restore();
+    }
   });
 
   it("pans the box first when the grid is taller than the screen", () => {
@@ -5661,9 +5856,7 @@ describe("LiveTerminal (touch device)", () => {
     expect(mockScrollLines).not.toHaveBeenCalled();
   });
 
-  it("leaves a drag over the windowed terminal to the page", () => {
-    // Windowed, the terminal is one card on a scrollable page: swallowing the
-    // drag would trap the reader on it.
+  it("scrolls history inside the windowed terminal", () => {
     render(
       <LiveTerminal
         privateHostId="host"
@@ -5698,8 +5891,9 @@ describe("LiveTerminal (touch device)", () => {
     const moved = fireEvent.touchMove(box, { touches: [{ clientY: 380 }] });
 
     expect(wheels).toEqual([]);
-    expect(mockScrollLines).not.toHaveBeenCalled();
-    expect(moved).toBe(true); // not cancelled: the page keeps the gesture
+    expect(mockScrollLines.mock.calls).toEqual([[-1], [-1], [-1], [-1]]);
+    expect(mockSendInput).not.toHaveBeenCalled();
+    expect(moved).toBe(false);
   });
 
   it("holds the page still while the fullscreen overlay is up", () => {
@@ -5772,8 +5966,13 @@ describe("LiveTerminal (touch device)", () => {
       screen.queryByRole("button", { name: /escape/i }),
     ).not.toBeInTheDocument();
 
-    // A plain tap (no drag) still arms it.
+    // A plain tap still focuses the terminal and arms input.
+    mockFocus.mockClear();
+    fireEvent.touchStart(box, { touches: [{ clientX: 36, clientY: 300 }] });
+    fireEvent.touchEnd(box, { touches: [] });
     fireEvent.click(box);
+    expect(mockFocus).toHaveBeenCalled();
+    expect(mockSendInput).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /escape/i })).toBeInTheDocument();
   });
 });

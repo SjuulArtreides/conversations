@@ -317,7 +317,13 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
     let dir = root.join("static");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/lib");
-    for module in ["hostAuth", "hostStatements", "types", "privateChannel"] {
+    for module in [
+        "hostAuth",
+        "hostStatements",
+        "types",
+        "privateChannel",
+        "terminalTouchScroll",
+    ] {
         let source = lib.join(format!("{module}.ts"));
         let output = Command::new(node)
             .args([
