@@ -182,8 +182,8 @@ Compare this locally computed fingerprint with your browser's display:
 - `a` approves through the same code path as the local host page's Approve
   button and gives the browser the same full access. The exact public key
   whose fingerprint was shown is what gets enrolled; the fingerprint is
-  recomputed locally, never taken from a server field. Nothing is ever
-  approved without an explicit `a` typed for the exact fingerprint shown.
+  recomputed locally. Type `a` or `approve` after comparing the full
+  fingerprint. The prompt also accepts `y` and `yes`.
 - Plain Enter (or EOF) means "not now": the key is offered again at the next
   startup. The default on EOF or an empty line is never "approve".
 - `r` refuses this time, then asks whether to refuse permanently. A
@@ -212,11 +212,12 @@ A detached tmux pane retains its terminal. Attach to answer a pending prompt.
 Set `CONVERSATIONS_NO_STARTUP_BROWSER_APPROVAL=1` to opt out of the prompt
 and the hint block entirely.
 
-A server compromise or an account-password attacker can never grant access
-this way. The server lists candidates, but the fingerprint you compare and
-the public key the host enrolls are both derived locally from the same
-candidate bytes. If the two disagreed, the host would refuse: the key
-approved is exactly the key whose fingerprint was shown.
+The directory chooses the suggestions. A compromised server can list its
+own key under your account and label it like your phone. Compare the full
+fingerprint on the host with the fingerprint displayed by your phone under
+**Publish my fingerprint**. Approve only when the two match. The host can
+check the key bytes against the directory fingerprint. Only you can check
+what your phone displays.
 
 ### Check the ready state
 

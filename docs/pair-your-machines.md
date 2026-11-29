@@ -48,8 +48,8 @@ eeee-ffff-1111-2222-3333
 
 - `p` pairs through the same code path as `conversations machine pair`: the
   machine gets full control of this one, and the pairing is passed on to
-  machines already paired here. Nothing is ever paired without an explicit
-  `p` typed for the exact fingerprint shown.
+  machines already paired here. After comparing the fingerprint on both
+  machines, type `p` or `pair`. The prompt also accepts `y` and `yes`.
 - Plain Enter (or EOF) means "not now": the machine is offered again at the
   next startup. The default on EOF or an empty line is never "pair".
 - `r` refuses this time, then asks whether to refuse permanently. A
