@@ -127,6 +127,8 @@ export interface SessionEntry {
 
 export interface AccessCredential {
   approver?: string;
+  vouched_by?: { host_id: string; label: string }[];
+  vouch_refused?: boolean;
   kid: string;
   label: string;
   alg: string;

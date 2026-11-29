@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type KeyDirectoryUser, type PublishedBrowserKey } from "@/lib/api";
 import { hostControl } from "@/lib/hostControl";
 import { localRequest, useLocalHost } from "@/lib/localHost";
+import type { AccessCredential } from "@/lib/privateChannel";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Collapsible } from "./Collapsible";
@@ -11,13 +12,7 @@ import { ErrorState, Spinner } from "./states";
 interface LocalStatus {
   descriptor: string;
   server: string;
-  credentials: Array<{
-    kid: string;
-    label: string;
-    revoked: boolean;
-    approver?: string;
-    grants: Array<{ cap: string; session: string }>;
-  }>;
+  credentials: AccessCredential[];
 }
 
 /** How often the local page looks for keys your account newly published. */
@@ -100,6 +95,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
     queryKey: ["local-host-status"],
     queryFn: () => localRequest<LocalStatus>("/api/status"),
     enabled: local,
+    refetchInterval: WAITING_KEYS_POLL_MS,
   });
   const waiting = useQuery({
     queryKey: ["local-host-waiting-keys"],
@@ -163,6 +159,16 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
       localRequest<{ kid: string; added: string[] }>("/api/trust/upgrade", {
         method: "POST",
         body: JSON.stringify(variables),
+      }),
+    onSuccess: () =>
+      void cache.invalidateQueries({ queryKey: ["local-host-status"] }),
+  });
+
+  const allowFutureVouches = useMutation({
+    mutationFn: (kid: string) =>
+      localRequest<{ cleared: boolean }>("/api/trust/allow-future-vouches", {
+        method: "POST",
+        body: JSON.stringify({ kid }),
       }),
     onSuccess: () =>
       void cache.invalidateQueries({ queryKey: ["local-host-status"] }),
@@ -307,6 +313,10 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                   credential.grants.map((grant) => grant.cap),
                 );
                 const missing = OWNER_ONLY_CAPS.filter((cap) => !held.has(cap));
+                const vouchSources = credential.vouched_by ?? [];
+                const vouchIsApprover = vouchSources.some(
+                  (source) => "pairing:" + source.host_id === credential.approver,
+                );
                 const displayed =
                   credential.grants
                     .map((grant) => describeGrant(grant.cap, grant.session))
@@ -324,8 +334,33 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                         </span>
                       )}
                     </div>
-                    {credential.approver && <p className="break-all text-xs">Approved by {credential.approver}</p>}
+                    {credential.approver && !vouchIsApprover && (
+                      <p className="break-all text-xs">Approved by {credential.approver}</p>
+                    )}
+                    {vouchSources.length > 0 && (
+                      <p className="text-xs">
+                        Vouched by {vouchSources.map((source) => source.label).join(", ")}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">{displayed}</p>
+                    {credential.vouch_refused && (
+                      <div className="space-y-1">
+                        <p className="text-xs text-muted-foreground">Vouches refused on this host</p>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={allowFutureVouches.isPending}
+                          onClick={() => allowFutureVouches.mutate(credential.kid)}
+                        >
+                          Allow future vouches
+                        </Button>
+                        {allowFutureVouches.error && allowFutureVouches.variables === credential.kid && (
+                          <p role="alert" className="text-xs text-destructive">
+                            {allowFutureVouches.error.message}
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {!credential.revoked && missing.length > 0 && (
                       <Button

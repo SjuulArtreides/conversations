@@ -746,6 +746,7 @@ dependencies = [
  "indicatif",
  "jsonc-parser",
  "libc",
+ "p256 0.13.2",
  "portable-pty",
  "reqwest 0.13.5",
  "ring",

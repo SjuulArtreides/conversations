@@ -251,6 +251,10 @@ pub(super) fn router(state: Arc<WebState>) -> Router {
         .route("/api/waiting-keys", get(waiting_keys))
         .route("/api/trust", post(trust))
         .route("/api/trust/upgrade", post(upgrade_owner))
+        .route(
+            "/api/trust/allow-future-vouches",
+            post(allow_future_vouches),
+        )
         .route("/api/machines", get(machine_pairing::list))
         .route("/api/machines/pair", post(machine_pairing::pair))
         .route(
@@ -832,6 +836,28 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowFutureVouches {
+    kid: String,
+}
+
+async fn allow_future_vouches(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<AllowFutureVouches>,
+) -> Response {
+    if !authz::envelope::valid_key_id(&input.kid) {
+        return error(StatusCode::BAD_REQUEST, "Invalid browser key fingerprint.");
+    }
+    match Store::open(&state.dir).and_then(|mut store| store.allow_future_vouches(&input.kid)) {
+        Ok(cleared) => Json(json!({ "cleared": cleared })).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not clear the browser key refusal.",
+        ),
+    }
+}
+
 /// Owner-held capabilities the local management UI may enroll or add to an
 /// existing owner credential. `session.write`, `history.read` and the two
 /// session-creating caps have always been accepted. The five owner-only caps
@@ -999,6 +1025,110 @@ mod tests {
         assert!(cookie.contains("Max-Age=31536000"));
         cookie.split(';').next().unwrap().to_owned()
     }
+    #[tokio::test]
+    async fn a_local_owner_can_allow_a_fresh_vouch_without_restoring_old_grants() {
+        use authz::store::{Grant, Kind};
+        use authz::vouch::{build_statement, Applied, Reject, VouchOp, VOUCHED_CAPS};
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let f = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut mac = Store::open(dir.path()).unwrap();
+        let mac_id = mac.host_id().unwrap();
+        let mut linux = Store::open(&f.state.dir).unwrap();
+        let linux_id = linux.host_id().unwrap();
+        let now = authz::store::now_secs();
+        linux
+            .pair_machine(
+                &mac.host_public_key().unwrap(),
+                &mac.agent_key().unwrap().1,
+                "Mac",
+                now,
+            )
+            .unwrap();
+        let pairing = linux.paired_machine(&mac_id).unwrap().unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let public = key.public_key().as_ref();
+        let mut grants: Vec<Grant> = VOUCHED_CAPS
+            .iter()
+            .map(|cap| Grant::parse(cap.as_str()).unwrap())
+            .collect();
+        grants.push(Grant::parse("host.settings_read").unwrap());
+        let kid = linux
+            .enroll(Kind::Owner, Alg::Es256, public, "Phone", &grants)
+            .unwrap();
+        let apply = |linux: &mut Store, seq| {
+            let (_, payload, signature) = build_statement(
+                mac.connection(),
+                &linux_id,
+                VouchOp::Grant,
+                &kid,
+                public,
+                "es256",
+                "Phone",
+                seq,
+                now,
+            )
+            .unwrap();
+            linux
+                .apply_vouch(&payload, &signature, &pairing, now)
+                .unwrap()
+        };
+        assert!(matches!(apply(&mut linux, 1), Ok(Applied::Enrolled { .. })));
+        let phone_status = || {
+            local_status(&f.state).unwrap()["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kid"] == kid)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(phone_status()["vouched_by"][0]["label"], "Mac");
+        assert!(!linux.browser_key_waiting(&kid).unwrap());
+        linux.revoke_credential(&kid, now).unwrap();
+        assert!(matches!(apply(&mut linux, 2), Err(Reject::Refused)));
+        assert_eq!(phone_status()["vouch_refused"], true);
+
+        let client = reqwest::Client::new();
+        let endpoint = format!("{}/api/trust/allow-future-vouches", f.base);
+        let c = cookie(&f).await;
+        let request = |origin: &str| {
+            client
+                .post(&endpoint)
+                .header("Origin", origin)
+                .json(&json!({"kid":kid}))
+        };
+        assert_eq!(
+            request(&f.base).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request("https://example.com")
+                .header("Cookie", &c)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let cleared = request(&f.base).header("Cookie", c).send().await.unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert_eq!(cleared.json::<Value>().await.unwrap()["cleared"], true);
+        let after_clear = phone_status();
+        assert_eq!(after_clear["revoked"], true);
+        assert!(after_clear.get("vouch_refused").is_none());
+        assert!(matches!(apply(&mut linux, 2), Err(Reject::StaleSequence)));
+        assert!(matches!(apply(&mut linux, 3), Ok(Applied::Enrolled { .. })));
+        let restored = phone_status();
+        assert_eq!(restored["revoked"], false);
+        assert_eq!(restored["grants"].as_array().unwrap().len(), 4);
+    }
+
     #[tokio::test]
     async fn browser_authorization_survives_host_restart() {
         let f = fixture().await;

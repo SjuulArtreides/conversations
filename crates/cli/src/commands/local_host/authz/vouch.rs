@@ -17,10 +17,8 @@
 //! names an older sender sequence, or whose window has closed, is dropped
 //! before any local effect runs. A withdrawal replays as a no-op.
 //!
-//! This module is the receive-side primitive for stage 1 of the paired
-//! browser vouch design (see commit message). No sender-side wiring is
-//! enabled until stage 2; stage 3 adds the withdrawal retry and the local
-//! sticky refusal.
+//! The outbox persists per-recipient delivery, and the receiver applies a
+//! vouch and its sequence watermark in one authorization transaction.
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -28,8 +26,9 @@ use ring::signature;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::envelope::{key_id, valid_key_id, Alg, Cap};
-use super::store::{machine_label, now_secs, Grant, Kind, PairedMachine, Store, ANY_SESSION};
+use super::super::browser_pairing::enrollment_label;
+use super::envelope::{key_id, Alg, Cap};
+use super::store::{now_secs, Grant, Kind, PairedMachine, Store, ANY_SESSION};
 
 /// Domain prefix. A statement is signed over `VOUCH_DOMAIN || payload`.
 pub const VOUCH_DOMAIN: &[u8] = b"conversations-vouch/v1\n";
@@ -186,6 +185,10 @@ impl std::fmt::Display for Reject {
 
 impl std::error::Error for Reject {}
 
+fn valid_browser_point(public: &[u8]) -> bool {
+    Alg::Es256.valid_public_key(public) && p256::PublicKey::from_sec1_bytes(public).is_ok()
+}
+
 /// Verify the Ed25519 signature on `payload` against the sending host's
 /// pinned identity key, then parse the payload and check its invariants
 /// against `receiver_host_id` and `now`. Signature-first: the parser
@@ -251,10 +254,10 @@ pub fn verify(
     let key_bytes = B64
         .decode(statement.key.as_bytes())
         .map_err(|_| Reject::InvalidKey)?;
-    if !alg.valid_public_key(&key_bytes) {
+    if !valid_browser_point(&key_bytes) {
         return Err(Reject::InvalidKey);
     }
-    let cleaned = machine_label(&statement.label);
+    let cleaned = enrollment_label(&statement.label);
     if cleaned != statement.label {
         // Signers must submit the already-cleaned label so a receiver's
         // cleaner cannot be used to launder a different-looking label.
@@ -296,7 +299,7 @@ pub enum Applied {
 impl Store {
     /// Verify `(payload, sig)` against `pairing` and apply the vouch on
     /// this host atomically. The caller is the receive-side wire handler
-    /// (not yet wired in stage 1): admission here is the firewall point.
+    /// Test entry point for applying the inner statement without a channel.
     #[cfg(test)]
     pub fn apply_vouch(
         &mut self,
@@ -339,11 +342,7 @@ impl Store {
             tx.rollback()?;
             return Ok(Err(Reject::PairingAbsent));
         }
-        let now = if authority.is_some() {
-            super::store::now_secs()
-        } else {
-            now
-        };
+        let now = if authority.is_some() { now_secs() } else { now };
         if verified.statement.exp <= now {
             return Ok(Err(Reject::Expired));
         }
@@ -381,19 +380,17 @@ impl Store {
         // Permanently refused keys stay refused across restarts and
         // across the sender's retransmissions.
         let refused: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM refused_vouched_keys WHERE cred_id=?1 AND source_host_id=?2
-               UNION ALL SELECT 1 FROM refused_browser_keys WHERE kid=?1)",
-            params![verified.cred_id, pairing.host_id],
+            "SELECT EXISTS(SELECT 1 FROM refused_browser_keys WHERE kid=?1)",
+            [&verified.cred_id],
             |r| r.get(0),
         )?;
-        if refused && verified.statement.op == VouchOp::Grant {
-            tx.rollback()?;
-            return Ok(Err(Reject::Refused));
-        }
-        let op = verified.statement.op;
-        let outcome = match op {
-            VouchOp::Grant => apply_grant(&tx, &verified, pairing, now)?,
-            VouchOp::Withdraw => apply_withdraw(&tx, &verified, pairing, now)?,
+        let outcome = if refused && verified.statement.op == VouchOp::Grant {
+            Err(Reject::Refused)
+        } else {
+            Ok(match verified.statement.op {
+                VouchOp::Grant => apply_grant(&tx, &verified, pairing, now)?,
+                VouchOp::Withdraw => apply_withdraw(&tx, &verified, pairing, now)?,
+            })
         };
         tx.execute(
             "INSERT INTO vouch_rx_seq(source_host_id,last_seq) VALUES(?1,?2)
@@ -401,43 +398,7 @@ impl Store {
             params![pairing.host_id, incoming],
         )?;
         tx.commit()?;
-        Ok(Ok(outcome))
-    }
-
-    /// Record a local refusal of a vouched browser key from a specific
-    /// sender. The next time that sender re-sends the same key (stage 2
-    /// resync), it is rejected without enrolling. The receiver's existing
-    /// local approvals of the key, if any, are untouched.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn refuse_vouched_key(
-        &mut self,
-        cred_id: &str,
-        source_host_id: &str,
-        label: &str,
-        now: i64,
-    ) -> Result<()> {
-        ensure!(valid_key_id(cred_id), "that is not a credential id");
-        ensure!(valid_key_id(source_host_id), "that is not a host id");
-        let label = machine_label(label);
-        self.conn.execute(
-            "INSERT INTO refused_vouched_keys(cred_id, source_host_id, label, refused_at)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(cred_id, source_host_id) DO UPDATE SET label=excluded.label,
-               refused_at=excluded.refused_at",
-            params![cred_id, source_host_id, label, now],
-        )?;
-        Ok(())
-    }
-
-    /// Forget a refusal recorded by [`Store::refuse_vouched_key`]. Used
-    /// by the "undo refusal" path the owner reaches from the local keys
-    /// list (wired in stage 4).
-    #[allow(dead_code)]
-    pub fn clear_vouched_refusal(&mut self, cred_id: &str, source_host_id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM refused_vouched_keys WHERE cred_id=?1 AND source_host_id=?2",
-            params![cred_id, source_host_id],
-        )? > 0)
+        Ok(outcome)
     }
 
     /// The highest sender sequence this host has applied from each
@@ -490,6 +451,9 @@ fn vouchable_browser_keys(
     let mut keys = Vec::new();
     for row in rows {
         let row = row?;
+        if !valid_browser_point(&row.public_key) {
+            continue;
+        }
         let mut current = true;
         for cap in VOUCHED_CAPS {
             let Ok(epoch) =
@@ -556,7 +520,7 @@ pub(super) fn queue_grants(
                 &key.cred_id,
                 &key.public_key,
                 &key.alg,
-                &machine_label(&key.label),
+                &enrollment_label(&key.label),
                 seq,
                 now,
             )?;
@@ -604,7 +568,7 @@ pub(super) fn queue_withdrawals(tx: &rusqlite::Transaction<'_>, now: i64) -> Res
             &kid,
             &key,
             &alg,
-            &machine_label(&label),
+            &enrollment_label(&label),
             seq,
             now,
         )?;
@@ -619,6 +583,28 @@ pub(super) fn queue_withdrawals(tx: &rusqlite::Transaction<'_>, now: i64) -> Res
 }
 
 impl Store {
+    /// Permit the next fresh signed vouch for an exact key the owner
+    /// previously refused locally. Existing access stays revoked here.
+    pub fn allow_future_vouches(&mut self, kid: &str) -> Result<bool> {
+        ensure!(super::envelope::valid_key_id(kid), "invalid credential id");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cleared = tx.execute(
+            "DELETE FROM refused_browser_keys WHERE kid=?1 AND EXISTS(
+                SELECT 1 FROM vouched_browser_keys WHERE cred_id=?1)",
+            [kid],
+        )? != 0;
+        if cleared {
+            tx.execute(
+                "INSERT OR IGNORE INTO vouch_reapproval(cred_id) VALUES(?1)",
+                [kid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(cleared)
+    }
+
     pub fn resync_vouch_grants(&mut self, target: Option<&str>, now: i64) -> Result<()> {
         let tx = self
             .conn
@@ -699,21 +685,6 @@ impl Store {
         let result = effect()?;
         tx.commit()?;
         Ok(result)
-    }
-
-    /// The highest sender-side seq this host used toward `target_host_id`
-    /// (`None` before the first send). Used by tests and by the outbox
-    /// replay to decide whether a queued row is still the latest.
-    #[allow(dead_code)]
-    pub fn last_vouch_tx_seq(&self, target_host_id: &str) -> Result<Option<i64>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT last_seq FROM vouch_tx_seq WHERE target_host_id=?1",
-                params![target_host_id],
-                |r| r.get(0),
-            )
-            .optional()?)
     }
 
     /// Pending rows in receiver sequence order.
@@ -903,11 +874,11 @@ pub fn build_statement(
     );
     let alg = Alg::parse(public_key_alg).context("unsupported key algorithm")?;
     ensure!(
-        alg.valid_public_key(public_key),
+        alg == Alg::Es256 && valid_browser_point(public_key),
         "public key does not match {} shape",
         alg.as_str()
     );
-    let cleaned = machine_label(label);
+    let cleaned = enrollment_label(label);
     ensure!(
         cleaned == label,
         "sender must present the already-cleaned label"
@@ -1023,6 +994,7 @@ fn apply_grant(
                     revoked_at IS NOT NULL,
                     EXISTS(SELECT 1 FROM vouched_browser_keys v WHERE v.cred_id=c.cred_id
                            AND c.approver='pairing:' || v.source_host_id)
+                    OR EXISTS(SELECT 1 FROM vouch_reapproval WHERE cred_id=c.cred_id)
              FROM credentials c WHERE cred_id=?1",
             params![verified.cred_id, verified.key_bytes],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1073,6 +1045,10 @@ fn apply_grant(
                 tx.execute(
                     "UPDATE credentials SET revoked_at=NULL,approver=?2 WHERE cred_id=?1",
                     params![verified.cred_id, approver],
+                )?;
+                tx.execute(
+                    "DELETE FROM vouch_reapproval WHERE cred_id=?1",
+                    [&verified.cred_id],
                 )?;
             }
             let already_vouched: Option<i64> = tx
@@ -1129,6 +1105,8 @@ fn apply_withdraw(
             cred_id: kid.clone(),
         });
     }
+    withdraw_unpaired(tx, now)?;
+    queue_withdrawals(tx, now)?;
     let removed = tx.query_row(
         "SELECT revoked_at IS NOT NULL FROM credentials WHERE cred_id=?1",
         [kid],
@@ -1141,17 +1119,24 @@ fn apply_withdraw(
 }
 
 pub(super) fn withdraw_unpaired(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<()> {
-    let mut rows = tx.prepare(
-        "SELECT v.cred_id,v.source_host_id FROM vouched_browser_keys v JOIN paired_machines p
-           ON p.host_id=v.source_host_id WHERE v.withdrawn_at IS NULL AND p.unpaired_at IS NOT NULL",
-    )?;
-    let rows = rows
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (kid, source) in rows {
-        remove_vouch(tx, &kid, &source, now)?;
+    // A withdrawn credential can itself have approvals. Drain newly
+    // unpaired sources without recursively re-entering this cleanup.
+    loop {
+        let mut rows = tx.prepare(
+            "SELECT v.cred_id,v.source_host_id FROM vouched_browser_keys v JOIN paired_machines p
+               ON p.host_id=v.source_host_id WHERE v.withdrawn_at IS NULL AND p.unpaired_at IS NOT NULL",
+        )?;
+        let rows = rows
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            break;
+        }
+        for (kid, source) in rows {
+            remove_vouch(tx, &kid, &source, now)?;
+        }
     }
     tx.execute(
         "DELETE FROM vouch_outbox WHERE target_host_id IN (SELECT host_id FROM paired_machines WHERE unpaired_at IS NOT NULL)",
@@ -1245,7 +1230,7 @@ fn remove_vouch(tx: &rusqlite::Transaction<'_>, kid: &str, source: &str, now: i6
         |r| r.get(0),
     )?;
     if !any_live {
-        Store::revoke_tree(tx, kid, now)?;
+        Store::revoke_lineage(tx, kid, now)?;
     } else {
         // Preserve a different vouch source as the credential's parent
         // when it still holds a grant authorized by that pairing.
@@ -1333,21 +1318,10 @@ pub(crate) fn sign(
     pair: &ring::signature::Ed25519KeyPair,
     statement: &VouchStatement,
 ) -> (Vec<u8>, Vec<u8>) {
-    use ring::signature::KeyPair;
-    let _ = pair.public_key();
     let payload = serde_json::to_vec(statement).unwrap();
     let message = VouchStatement::signing_bytes(&payload);
     let sig = pair.sign(&message).as_ref().to_vec();
     (payload, sig)
-}
-
-#[allow(dead_code)]
-pub(super) fn now_or(secs: i64) -> i64 {
-    if secs == 0 {
-        now_secs()
-    } else {
-        secs
-    }
 }
 
 #[cfg(test)]
@@ -1404,13 +1378,15 @@ mod tests {
     }
 
     fn fresh_browser_key() -> (Vec<u8>, String) {
-        // Es256 wire form is an uncompressed SEC1 point; we only need a
-        // bit pattern the receiver accepts, not a real P-256 point.
-        let mut raw = [0u8; 65];
-        raw[0] = 0x04;
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw[1..]).unwrap();
-        let cred = key_id(&raw);
-        (raw.to_vec(), cred)
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let encoded = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, encoded.as_ref(), &rng)
+                .unwrap();
+        let public = key.public_key().as_ref().to_vec();
+        let cred = key_id(&public);
+        (public, cred)
     }
 
     fn random_nonce() -> String {
@@ -1602,7 +1578,7 @@ mod tests {
         let pairing = sender.pin(&mut store, now);
         let receiver = store.host_id().unwrap();
         store
-            .refuse_vouched_key(&cred_id, &sender.host_id, "unknown phone", now - 10)
+            .refuse_browser_key(&cred_id, "unknown phone", now - 10)
             .unwrap();
         let (payload, sig) =
             sender.sign(&statement(&sender, &receiver, VouchOp::Grant, &key, 1, now));
@@ -1772,6 +1748,93 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
 
     #[test]
+    fn queued_grant_rechecks_key_and_pairing_at_the_channel_write() {
+        let dir = private_dir();
+        let mut store = open(dir.path());
+        let peer = Sender::new();
+        let now = now_secs();
+        let pairing = peer.pin(&mut store, now);
+        let (key, kid) = fresh_browser_key();
+        let grants: Vec<Grant> = VOUCHED_CAPS
+            .iter()
+            .map(|cap| Grant::parse(cap.as_str()).unwrap())
+            .collect();
+        store
+            .enroll(Kind::Owner, Alg::Es256, &key, "Phone", &grants)
+            .unwrap();
+        let row = store.pending_vouches(&peer.host_id).unwrap().pop().unwrap();
+        let write = || {
+            store.with_current_vouch(
+                &pairing.host_id,
+                &pairing.host_key,
+                &row.payload,
+                &row.signature,
+                || Ok(()),
+            )
+        };
+        assert!(write().is_ok());
+        // Change effective authority after preparing the exact signed row,
+        // leaving that row in place to isolate the final eligibility check.
+        store
+            .conn
+            .execute(
+                "UPDATE credentials SET revoked_at=?2 WHERE cred_id=?1",
+                params![kid, now],
+            )
+            .unwrap();
+        assert!(write().is_err());
+        store
+            .conn
+            .execute(
+                "UPDATE credentials SET revoked_at=NULL WHERE cred_id=?1",
+                [&kid],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE paired_machines SET unpaired_at=?2 WHERE host_id=?1",
+                params![peer.host_id, now],
+            )
+            .unwrap();
+        assert!(write().is_err());
+    }
+
+    #[test]
+    fn invalid_es256_points_neither_queue_nor_enroll_from_vouch() {
+        let dir = private_dir();
+        let mut store = open(dir.path());
+        let peer = Sender::new();
+        let now = now_secs();
+        let pairing = peer.pin(&mut store, now);
+        let mut invalid = [0_u8; 65];
+        invalid[0] = 4;
+        let grants: Vec<Grant> = VOUCHED_CAPS
+            .iter()
+            .map(|cap| Grant::parse(cap.as_str()).unwrap())
+            .collect();
+        // A shape-only enrollment from an earlier host stays locally
+        // stored, but cannot be propagated as a usable browser key.
+        store
+            .enroll(Kind::Owner, Alg::Es256, &invalid, "Invalid point", &grants)
+            .unwrap();
+        assert!(store.pending_vouches(&peer.host_id).unwrap().is_empty());
+        let receiver = store.host_id().unwrap();
+        let (payload, sig) = peer.sign(&statement(
+            &peer,
+            &receiver,
+            VouchOp::Grant,
+            &invalid,
+            1,
+            now,
+        ));
+        assert!(matches!(
+            store.apply_vouch(&payload, &sig, &pairing, now).unwrap(),
+            Err(Reject::InvalidKey)
+        ));
+    }
+
+    #[test]
     fn migration_from_lineage_preserves_existing_pairings() {
         let dir = private_dir();
         let mut store = open(dir.path());
@@ -1781,7 +1844,8 @@ mod tests {
             .conn
             .execute_batch(
                 "DROP TABLE vouch_rx_seq; DROP TABLE vouched_browser_keys;
-             DROP TABLE refused_vouched_keys; DROP TABLE vouch_tx_seq; DROP TABLE vouch_outbox;
+             DROP TABLE vouch_tx_seq; DROP TABLE vouch_outbox;
+             DROP TABLE vouch_reapproval;
              PRAGMA user_version=22;",
             )
             .unwrap();

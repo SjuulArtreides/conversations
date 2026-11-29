@@ -176,6 +176,36 @@ messaging. Hosts running 0.74.x or 0.75.x cannot provide a verified
 directory. If two machines confirm the same session ID, the sender refuses
 the ambiguous route.
 
+## Browser access on paired machines
+
+When you fully approve a browser fingerprint on one host, that host vouches for
+the browser key on the machines paired with it. The key can read session
+history, type, start sessions, and reopen sessions there. The receiving host's
+key list shows which machine vouched for it. This also covers keys you approved
+before pairing or before upgrading, once the source host starts and can reach
+its peers.
+
+Scoped typing keys and other limited approvals stay on the host that approved
+them. Passkeys stay with their enrolling host's relying party. A host only
+vouches for keys it independently approved. If A pairs with B and B pairs with
+C, B does not forward A's browser vouch to C. An existing machine introduction
+may establish a pairing between A and C, allowing A to vouch for the key there.
+
+To remove an approval everywhere, revoke the key on the host that originally
+approved it with `conversations credential revoke <credential-id>`. That host
+keeps retrying the withdrawal across restarts. An offline peer still accepts
+the browser key until it receives the withdrawal. If another host approved
+the key independently, revoke it there as well to remove that access.
+
+Unpairing a machine removes the vouches it made here. The preview lists the
+affected keys, and independent approvals survive. To refuse further vouches
+for a key on this host, revoke it here. In this host's local **Host access**
+page, **Allow future vouches** clears that refusal. The key stays revoked
+until a fresh vouch arrives from a current pairing.
+
+Both hosts need a version with browser vouching. Hosts running 0.80.0 or
+earlier continue using their existing approvals.
+
 ## Unpair
 
 On the local page choose **Unpair**, or run:

@@ -254,20 +254,8 @@ fn change_session_grants(
 pub(super) const SCHEMA_VERSION: i64 = 25;
 const PAIRED_START_SCHEMA_VERSION: i64 = 24;
 
-/// Schema additions for paired-machine browser vouches (stage 1).
-///
-/// Three tables kept together so a renumber is one edit:
-/// * `vouch_rx_seq` — the highest sender sequence applied from each
-///   paired sender, so a replayed older statement cannot add access.
-/// * `vouched_browser_keys` — bookkeeping on which browser keys this
-///   host currently trusts because a paired machine vouched for them,
-///   and which sender vouched. The approver edge that carries revocation
-///   is the existing `credentials.approver = 'pairing:' || host_id` edge,
-///   so unpairing cascades through the lineage code already in place.
-/// * `refused_vouched_keys` — a per-(key, sender) sticky refusal. When
-///   the owner removes a vouched key locally, the sender re-asserting
-///   at next start must not revive it (stage 4 reads this; stage 1 just
-///   records it).
+/// The per-sender watermark, approval history, and durable outbound delivery
+/// for browser vouches. Local refusals use the existing refused_browser_keys table.
 const PAIRED_VOUCH_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS vouch_rx_seq(
   source_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
@@ -276,10 +264,9 @@ CREATE TABLE IF NOT EXISTS vouched_browser_keys(
   label TEXT NOT NULL, seq INTEGER NOT NULL, applied_at INTEGER NOT NULL,
   withdrawn_at INTEGER,
   PRIMARY KEY(cred_id, source_host_id));
-CREATE TABLE IF NOT EXISTS refused_vouched_keys(
-  cred_id TEXT NOT NULL, source_host_id TEXT NOT NULL,
-  label TEXT NOT NULL, refused_at INTEGER NOT NULL,
-  PRIMARY KEY(cred_id, source_host_id));
+-- An explicit local undo permits a fresh vouch after an independent
+-- approval of this key was revoked. It never restores former grants.
+CREATE TABLE IF NOT EXISTS vouch_reapproval(cred_id TEXT PRIMARY KEY);
 -- The counter survives unpairing and re-pairing with the same host key.
 CREATE TABLE IF NOT EXISTS vouch_tx_seq(
   target_host_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
@@ -2882,6 +2869,7 @@ impl Store {
              ON CONFLICT(kid) DO NOTHING",
             params![cred_id, now],
         )?;
+        tx.execute("DELETE FROM vouch_reapproval WHERE cred_id=?1", [cred_id])?;
         let result = Self::revoke_tree(&tx, cred_id, now)?;
         tx.commit()?;
         Ok(result)
@@ -2921,6 +2909,10 @@ impl Store {
                 UNION ALL SELECT 'approval ' || a.approval_id || ' from ' || COALESCE(a.approver,'local owner') || ' for ' || a.cred_id || ' ' || a.session_id || ' ' || a.cap
                     FROM grant_approvals a JOIN grants g USING(cred_id,session_id,cap)
                     WHERE a.epoch=COALESCE(g.epoch,0) AND g.revoked_at IS NULL
+                UNION ALL SELECT 'browser ' || c.label || ' (' || c.cred_id || ') vouched by ' || p.label
+                    FROM vouched_browser_keys v JOIN credentials c USING(cred_id)
+                    JOIN paired_machines p ON p.host_id=v.source_host_id
+                    WHERE v.withdrawn_at IS NULL AND p.unpaired_at IS NULL AND c.revoked_at IS NULL
                 UNION ALL SELECT 'machine ' || host_id || ' ' || label || ' (agent ' || agent_kid || ')' FROM paired_machines WHERE unpaired_at IS NULL")?;
             let rows = stmt
                 .query_map([], |row| row.get(0))?
@@ -2943,7 +2935,14 @@ impl Store {
         Self::preview_in(&tx, kid)
     }
 
-    pub(super) fn revoke_tree(
+    fn revoke_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str, now: i64) -> Result<Revocation> {
+        let result = Self::revoke_lineage(tx, cred_id, now)?;
+        super::vouch::withdraw_unpaired(tx, now)?;
+        super::vouch::queue_withdrawals(tx, now)?;
+        Ok(result)
+    }
+
+    pub(super) fn revoke_lineage(
         tx: &rusqlite::Transaction<'_>,
         cred_id: &str,
         now: i64,
@@ -3026,8 +3025,6 @@ impl Store {
              WHERE withdrawn_at IS NULL AND cred_id IN revoked_tree",
             [now],
         )?;
-        super::vouch::withdraw_unpaired(tx, now)?;
-        super::vouch::queue_withdrawals(tx, now)?;
         Ok(Revocation {
             already: earlier.is_some(),
             grants,
@@ -4544,6 +4541,16 @@ impl Store {
             params![kid, label, now],
         )?;
         Ok(())
+    }
+
+    /// Recheck a startup candidate just before showing its fingerprint.
+    pub fn browser_key_waiting(&self, kid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM credentials WHERE cred_id=?1
+              UNION ALL SELECT 1 FROM refused_browser_keys WHERE kid=?1)",
+            [kid],
+            |row| row.get(0),
+        )?)
     }
 
     /// The browser keys permanently refused here, ordered by label.

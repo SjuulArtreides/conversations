@@ -163,6 +163,49 @@ describe("local host trust in shared Settings", () => {
     ]);
   });
 
+  it("shows the vouching machine and clears a refusal for the selected key", async () => {
+    const user = userEvent.setup();
+    const base = vi.mocked(localRequest).getMockImplementation()!;
+    let refused = true;
+    vi.mocked(localRequest).mockImplementation(async (path, init) => {
+      if (path === "/api/status")
+        return {
+          credentials: [
+            {
+              kid: first.kid,
+              label: "Phone",
+              revoked: false,
+              vouched_by: [{ host_id: "mac-id", label: "Mac" }],
+              grants: [],
+            },
+            {
+              kid: second.kid,
+              label: "Old browser",
+              revoked: true,
+              vouch_refused: refused,
+              grants: [],
+            },
+          ],
+        } as never;
+      if (path === "/api/trust/allow-future-vouches") {
+        refused = false;
+        return { cleared: true } as never;
+      }
+      return base(path, init);
+    });
+    renderWithProviders(<LocalHostTrust />);
+    expect(await screen.findByText("Vouched by Mac")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Allow future vouches" }));
+    expect(localRequest).toHaveBeenCalledWith("/api/trust/allow-future-vouches", {
+      method: "POST",
+      body: JSON.stringify({ kid: second.kid }),
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("Vouches refused on this host")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("Revoked")).toBeInTheDocument();
+  });
+
   it("hides directory candidates that have no published browser keys", async () => {
     const user = userEvent.setup();
     renderWithProviders(<LocalHostTrust />);

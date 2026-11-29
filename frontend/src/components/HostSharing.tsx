@@ -193,7 +193,11 @@ export function HostSharing({
                   value={credential.kid}
                   disabled={credential.revoked}
                 >
-                  {credential.label || credential.kid}{credential.approver && ` · approved by ${credential.approver}`}
+                  {credential.label || credential.kid}
+                  {credential.vouched_by?.length
+                    ? " · vouched by " + credential.vouched_by.map((source) => source.label).join(", ")
+                    : credential.approver && " · approved by " + credential.approver}
+                  {credential.vouch_refused ? " · vouches refused here" : ""}
                   {credential.revoked ? " (revoked)" : ""}
                 </option>
               ))}

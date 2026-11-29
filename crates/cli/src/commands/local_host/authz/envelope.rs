@@ -467,7 +467,7 @@ pub enum Operation {
     /// carries a `VouchStatement` signed under the sender's host identity
     /// key (`conversations-vouch/v1\n` domain) — the key the receiver
     /// pinned at pairing. Both signatures travel in this one operation: the
-    /// receive-side dispatcher calls [`super::vouch::Store::apply_vouch`]
+    /// receive-side dispatcher calls [`super::store::Store::apply_admitted_vouch`]
     /// to re-check pairing-current under the write lock before any effect.
     /// Idempotent: the inner per-sender monotone `seq` makes a replay or a
     /// repeated resync into a no-op.
@@ -652,7 +652,7 @@ impl Operation {
             // sender is checked here (pairing current + agent key signed
             // the envelope + has `browser_trust.manage` host-wide); the
             // inner signature and the pairing-current recheck happen
-            // inside [`super::vouch::Store::apply_vouch`].
+            // inside [`super::store::Store::apply_admitted_vouch`].
             Self::MachineVouch { .. } => Cap::BrowserTrust,
         }
     }

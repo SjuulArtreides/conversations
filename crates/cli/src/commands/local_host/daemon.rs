@@ -4376,7 +4376,7 @@ async fn machine_pair_signed(
 /// pairing is current inside the write transaction, and apply the grant
 /// or withdraw under the lineage edge (`pairing:{sender_host_id}`).
 ///
-/// The receive-side firewall point is [`authz::vouch::Store::apply_vouch`]:
+/// The receive-side firewall point is [`authz::store::Store::apply_admitted_vouch`]:
 /// every refusal (`Reject::*`) is returned without touching local state.
 async fn machine_vouch_signed(
     host: &Host,
@@ -4398,7 +4398,7 @@ async fn machine_vouch_signed(
         // sender's agent key. The pairing is looked up by that agent
         // key, so the inner signature verifies against the host
         // identity key of the same paired machine (both pinned at
-        // pairing); `apply_vouch` then re-reads pairing-current under
+        // pairing); `apply_admitted_vouch` then rechecks the pairing under
         // its own write lock before any local effect.
         let pairing = store
             .paired_machines()?

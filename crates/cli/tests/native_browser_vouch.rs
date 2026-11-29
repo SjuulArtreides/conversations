@@ -166,6 +166,10 @@ async fn unpair_keeps_independent_approval_and_local_removal_sticks() {
     assert!(unpair.status.success());
     let preview = String::from_utf8_lossy(&unpair.stderr);
     assert!(preview.contains(&format!("credential {} Fixture phone", cascaded.kid)));
+    assert!(preview.contains(&format!(
+        "browser Fixture phone ({}) vouched by ",
+        cascaded.kid
+    )));
     assert!(shared.active(&b));
     assert!(approved_later.active(&b));
     assert!(!cascaded.active(&b));
