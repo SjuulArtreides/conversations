@@ -1627,7 +1627,7 @@ fn revoking_a_credential_cancels_its_running_work_and_the_same_agent_takes_a_lat
             .command()
             .args(["--server", &env.server, "credential", "--runtime-dir"])
             .arg(&env.runtime)
-            .args(["revoke", &guest_kid])
+            .args(["revoke", &guest_kid, "--yes"])
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&output.stdout).to_string();
@@ -1725,11 +1725,11 @@ fn credentials_whose_ids_start_with_hyphens_can_be_revoked() {
         let approved = env.add_credential(None, &public, &["session.start".into()]);
         let id = approved.split_whitespace().nth(2).unwrap();
         assert_eq!(id, expected, "{approved}");
-        let first = revoke(&[id, "--json"]);
+        let first = revoke(&[id, "--json", "--yes"]);
         assert_eq!(first["credential"], id, "{first}");
         assert_eq!(first["already_revoked"], false, "{first}");
         assert_eq!(first["grants"], 1, "{first}");
-        let again = revoke(&["--json", id]);
+        let again = revoke(&["--json", id, "--yes"]);
         assert_eq!(again["credential"], id, "{again}");
         assert_eq!(again["already_revoked"], true, "{again}");
     }

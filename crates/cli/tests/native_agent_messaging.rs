@@ -399,7 +399,7 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     // Drop B's unpair notification so A still has its local pairing and tries
     // B again. B must independently refuse the now-revoked requester.
     *central.hostile.reroute_peer.lock().unwrap() = Some((a_id.clone(), c_id));
-    b.cli(&["machine", "unpair", &a_id]);
+    b.cli(&["machine", "unpair", &a_id, "--yes"]);
     *central.hostile.reroute_peer.lock().unwrap() = None;
     assert!(mcp.send_message(T, SECRET, "revoked", None).await.is_err());
     assert_eq!(mcp.status(id).await.unwrap()["stale"], true);

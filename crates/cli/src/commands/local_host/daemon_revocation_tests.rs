@@ -1641,6 +1641,56 @@ fn queued_input_past_its_signed_expiry_is_never_written() {
 /// it re-checks after the commit and is refused. The revocation report does not
 /// wait on the blocked write past its bound; it says the terminal was busy.
 #[test]
+fn paired_tools_wait_for_the_last_admitted_guest_write_to_drain() {
+    if !isolated("write::revocation::paired_tools_wait_for_the_last_admitted_guest_write_to_drain")
+    {
+        return;
+    }
+    runtime().block_on(async {
+        let rig = Rig::start(false, false).await;
+        let guest = Signer::new();
+        let mut store = Store::open(rig.dir()).unwrap();
+        let parent = store
+            .pair_machine(&[1; 32], &[2; 32], "Approver", now_secs())
+            .unwrap();
+        store
+            .pair_machine(&[3; 32], &[4; 32], "Remaining machine", now_secs())
+            .unwrap();
+        rig.w
+            .enroll("agent", &guest, &[format!("session.write:{A}")])
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE grants SET approver=?1 WHERE cred_id=?2",
+                rusqlite::params![parent, guest.kid],
+            )
+            .unwrap();
+        let paired =
+            || store.with_paired_source(A, &authz::envelope::key_id(&[3; 32]), &[3; 32], || Ok(()));
+        assert!(paired().is_err());
+        let barrier = Barrier::install(rig.dir());
+        assert!(ok(&rig.input(&guest, A, "already admitted").await));
+        barrier.entered().await;
+        let (_, interrupted) = cli_revoke(rig.dir(), &parent).await;
+        assert_eq!(
+            outcome_for_a(&interrupted),
+            Some(crate::commands::local_host::protocol::CancelOutcome::WriterBusy)
+        );
+        assert!(refused(&rig.input(&guest, A, "after removal").await));
+        assert!(
+            paired().is_err(),
+            "paired tools opened before the writer drained"
+        );
+        rig.go();
+        barrier.release();
+        rig.host.interrupt_revoked().await.unwrap();
+        paired().unwrap();
+        assert!(!rig.rec().contains("after removal"));
+    });
+}
+
+#[test]
 fn only_the_write_in_progress_at_the_revocation_commit_completes() {
     if !isolated("write::revocation::only_the_write_in_progress_at_the_revocation_commit_completes")
     {

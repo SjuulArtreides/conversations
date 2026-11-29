@@ -528,6 +528,7 @@ mod tests {
 
     fn listed(host_id: &str, label: &str, paired: bool, this_machine: bool) -> Listed {
         Listed {
+            approver: None,
             fingerprint: fingerprint(host_id),
             host_id: host_id.into(),
             label: label.into(),
@@ -540,6 +541,7 @@ mod tests {
 
     fn paired_row(host_id: &str, label: &str) -> PairedMachine {
         PairedMachine {
+            approver: None,
             host_id: host_id.into(),
             host_key: vec![0u8; 32],
             agent_kid: "k".into(),

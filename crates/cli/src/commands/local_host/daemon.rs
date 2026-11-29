@@ -264,6 +264,7 @@ impl LaunchEnv {
 pub(super) struct Interactions {
     recorded: Mutex<std::collections::HashSet<(String, authz::cutover::Authority)>>,
     pending: Mutex<HashMap<String, (String, oneshot::Sender<super::protocol::CancelOutcome>)>>,
+    retry_drain: tokio::sync::Notify,
 }
 
 const CANCEL_WAIT: Duration = Duration::from_secs(3);
@@ -548,6 +549,16 @@ pub async fn run(
     let mut jobs = tokio::task::JoinSet::new();
     jobs.spawn(host.availability.clone().monitor(host.server.clone()));
     jobs.spawn(codex_delivery_loop(host.clone()));
+    let drain_host = host.clone();
+    jobs.spawn(async move {
+        loop {
+            drain_host.interactions.retry_drain.notified().await;
+            tokio::time::sleep(CANCEL_WAIT).await;
+            if let Err(error) = drain_host.interrupt_revoked().await {
+                eprintln!("Cannot finish draining revoked terminal writes: {error:#}");
+            }
+        }
+    });
     // The management UI lives and dies with the host; a running host never
     // needs a second, unmanaged process for it.
     if let Some(server) = web_server {
@@ -1205,20 +1216,6 @@ impl Host {
                     ))
                 }
             };
-            if matches!(sent, Some(Ok(()))) {
-                // Handed to the terminal: these attributions are acted on. Kept
-                // otherwise, for the wrapper's next registration.
-                self.interactions
-                    .recorded
-                    .lock()
-                    .unwrap()
-                    .retain(|(s, a)| *s != session || !revoked.contains(a));
-                if let Err(error) = authz::store::Store::open(&self.dir)
-                    .and_then(|mut store| store.forget_interactions(&session, &revoked))
-                {
-                    eprintln!("Cannot settle interaction attribution of {session}: {error:#}");
-                }
-            }
             waits.push(async move {
                 let outcome = match sent {
                     None => Some(super::protocol::CancelOutcome::AlreadyRequested),
@@ -1232,11 +1229,28 @@ impl Host {
                         .ok()
                         .and_then(Result::ok),
                 };
-                (session, request_id, outcome)
+                (session, request_id, outcome, revoked)
             });
         }
         let mut out = Vec::new();
-        for (session, request_id, outcome) in futures::future::join_all(waits).await {
+        for (session, request_id, outcome, revoked) in futures::future::join_all(waits).await {
+            use super::protocol::CancelOutcome;
+            if matches!(
+                outcome,
+                Some(CancelOutcome::Requested | CancelOutcome::Unsupported | CancelOutcome::Idle)
+            ) {
+                authz::store::Store::open(&self.dir)?.forget_interactions(&session, &revoked)?;
+                self.interactions
+                    .recorded
+                    .lock()
+                    .unwrap()
+                    .retain(|(s, a)| *s != session || !revoked.contains(a));
+            } else if matches!(
+                outcome,
+                Some(CancelOutcome::WriterBusy | CancelOutcome::AlreadyRequested)
+            ) {
+                self.interactions.retry_drain.notify_one();
+            }
             self.interactions
                 .pending
                 .lock()
@@ -1303,24 +1317,13 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                     // a removal commits the grant and the message's state together,
                     // so a message still deliverable after this read was sent under
                     // this activation (a re-grant after a removal never revives it).
-                    let kid = store.inbox_sender(&id, &message_id)?;
-                    let epoch = match &kid {
-                        Some(kid) => store.current_epoch(
-                            &authz::cutover::Authority::sender(kid, &id, None, None),
-                            now,
-                        )?,
-                        None => None,
-                    };
-                    let row = store.inbox_message(&id, &message_id, now)?;
                     let deadline = now + PEER_INPUT_WAIT.as_secs() as i64;
-                    row.filter(|row| Some(&row.kid) == kid.as_ref() && epoch.is_some())
-                        .map(|row| {
-                            let authority = authz::cutover::Authority::sender(
-                                &row.kid,
-                                &id,
-                                epoch,
-                                Some(deadline),
-                            );
+                    let authority = store.inbox_authority(&id, &message_id, now, deadline)?;
+                    store
+                        .inbox_message(&id, &message_id, now)?
+                        .zip(authority)
+                        .filter(|(row, authority)| row.kid == authority.kid)
+                        .map(|(row, authority)| {
                             crate::commands::conversations_delivery::reply_text(
                                 &row.into_agent_message(),
                             )
@@ -3228,7 +3231,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList
-        | authz::envelope::Operation::AccessList
+        | authz::envelope::Operation::AccessList { .. }
         | authz::envelope::Operation::LinearList { .. }
         | authz::envelope::Operation::SessionProjectGet { .. }
         | authz::envelope::Operation::SessionInput { .. }
@@ -3858,8 +3861,9 @@ async fn passkey_channel(
     authz::dispatch::begin(&host.dir, op)?;
     let dir = host.dir.clone();
     let server = host.server.clone();
+    let op = op.clone();
     tokio::task::spawn_blocking(move || {
-        authz::passkey::handle_channel(&dir, &server, request, authz::store::now_secs())
+        authz::passkey::handle_channel(&dir, &server, request, authz::store::now_secs(), Some(&op))
     })
     .await?
 }
@@ -3974,7 +3978,15 @@ async fn machine_pair_signed(
         if signer.as_ref().is_some_and(|m| m.host_id == card.host_id) {
             return Ok((card, Next::Spread));
         }
-        machines::pair_card(&dir, &card)?;
+        let mut store = authz::store::Store::open(&dir)?;
+        store.pair_machine_approved(
+            &card.host_key,
+            &card.agent_key,
+            &card.label,
+            authz::store::now_secs(),
+            Some(&verified),
+        )?;
+        store.clear_machine_refusal(&card.host_id)?;
         Ok((
             card,
             if signer.is_none() {

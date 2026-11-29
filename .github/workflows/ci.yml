@@ -178,8 +178,8 @@ jobs:
           # Both invocations use the same workspace build. Buffer the browser
           # output so its evidence can be read separately from the regular suite.
           browser_log="$RUNNER_TEMP/private-transport-test.log"
-          cargo nextest run --locked --workspace --profile ci --run-ignored only \
-            --no-tests fail --no-capture -E 'binary(=private_files_terminal)' > "$browser_log" 2>&1 &
+          cargo nextest run --locked --workspace --profile ci --run-ignored only --test-threads 1 \
+            --no-tests fail --no-capture -E 'binary(=private_files_terminal) | binary(=private_transport)' > "$browser_log" 2>&1 &
           browser_pid=$!
 
           suite_status=0

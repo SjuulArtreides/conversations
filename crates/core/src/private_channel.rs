@@ -63,6 +63,8 @@ pub struct SessionProjectSetArgs {
 /// Metadata for an already-enrolled host credential; contains no key material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessCredential {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<String>,
     pub kid: String,
     pub label: String,
     pub alg: String,

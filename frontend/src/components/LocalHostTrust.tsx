@@ -15,6 +15,7 @@ interface LocalStatus {
     kid: string;
     label: string;
     revoked: boolean;
+    approver?: string;
     grants: Array<{ cap: string; session: string }>;
   }>;
 }
@@ -323,6 +324,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                         </span>
                       )}
                     </div>
+                    {credential.approver && <p className="break-all text-xs">Approved by {credential.approver}</p>}
                     <p className="text-xs text-muted-foreground">{displayed}</p>
 
                     {!credential.revoked && missing.length > 0 && (

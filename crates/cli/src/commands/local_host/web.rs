@@ -253,6 +253,10 @@ pub(super) fn router(state: Arc<WebState>) -> Router {
         .route("/api/trust/upgrade", post(upgrade_owner))
         .route("/api/machines", get(machine_pairing::list))
         .route("/api/machines/pair", post(machine_pairing::pair))
+        .route(
+            "/api/machines/unpair-preview",
+            post(machine_pairing::preview),
+        )
         .route("/api/machines/unpair", post(machine_pairing::unpair))
         .route(
             "/api/app",

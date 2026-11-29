@@ -76,6 +76,17 @@ pub(super) async fn pair(State(state): State<Arc<WebState>>, Json(input): Json<P
 #[serde(deny_unknown_fields)]
 pub(super) struct Unpair {
     host_id: String,
+    confirmed: Option<Vec<String>>,
+}
+
+pub(super) async fn preview(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<Unpair>,
+) -> Response {
+    match machines::unpair_preview(&state.dir, &input.host_id) {
+        Ok((_, preview)) => Json(json!({"preview":preview})).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
 }
 
 /// `POST /api/machines/unpair`: unpair here, tell the other machine, and
@@ -90,7 +101,17 @@ pub(super) async fn unpair(
         server: &state.server,
         cookie: cookie.as_deref(),
     };
-    match machines::unpair(&net, &state.dir, &input.host_id).await {
+    let (machine, _) = match machines::unpair_preview(&state.dir, &input.host_id) {
+        Ok(value) => value,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let Some(expected) = input.confirmed else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Review the revocation scope first.",
+        );
+    };
+    match machines::unpair_confirmed(&net, &state.dir, machine, expected).await {
         Ok(unpaired) => {
             let _ = super::super::request(&state.dir, ClientMessage::AuthorityChanged).await;
             Json(json!({

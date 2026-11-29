@@ -2428,7 +2428,7 @@ mod passkey {
         let fixture = Fixture::new(dir.path());
         rt().block_on(async {
             let mut passkey = SoftPasskey::new(true);
-            approved(&fixture, &mut passkey, &["browser_trust.manage", "passkey.manage", "history.read"]).await;
+            let approver = approved(&fixture, &mut passkey, &["browser_trust.manage", "passkey.manage", "history.read"]).await;
             let signer = Signer::new();
             let (signer_kid, host_id) = authz::enroll_from_cli(
                 dir.path(), "owner", "ed25519", &STANDARD.encode(&signer.public),
@@ -2539,6 +2539,13 @@ mod passkey {
             let (status, detail) = execute_signed(&host, sign_delegated("browser_trust.finish", &finish, 11)).await;
             assert_eq!(status, OpStatus::Executed, "{detail:?}");
             assert_eq!(count(dir.path(), "SELECT COUNT(*) FROM credentials WHERE label = 'Second recipient' AND ceiling = 'history.read'"), 1);
+            let mut store = Store::open(dir.path()).unwrap();
+            let preview = store.revocation_preview(&approver).unwrap();
+            for label in ["Recipient", "Second recipient"] {
+                assert!(preview.iter().any(|item| item.ends_with(label)), "{preview:?}");
+            }
+            store.revoke_confirmed(&approver, now_secs(), Some(&preview)).unwrap();
+            assert_eq!(count(dir.path(), "SELECT COUNT(*) FROM credentials WHERE label IN ('Recipient','Second recipient') AND revoked_at IS NULL"), 0);
         });
     }
 
@@ -2967,6 +2974,95 @@ mod passkey {
             let typed: Vec<_> = std::iter::from_fn(|| terminals[0].try_recv().ok()).collect();
             assert_eq!(typed.len(), 1, "only the first frame was ever typed: {typed:?}");
             assert!(terminals[1].try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn locally_enrolled_browser_and_passkey_ceremony_have_independent_approvals() {
+        if !isolated(
+            "passkey::locally_enrolled_browser_and_passkey_ceremony_have_independent_approvals",
+        ) {
+            return;
+        }
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        rt().block_on(async {
+            for direct_first in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let fixture = Fixture::new(dir.path());
+                let mut authenticator = SoftPasskey::new(true);
+                let parent = approved(&fixture, &mut authenticator, &["host.settings_read"]).await;
+                let rng = ring::rand::SystemRandom::new();
+                let secret =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+                let key = EcdsaKeyPair::from_pkcs8(
+                    &ECDSA_P256_SHA256_FIXED_SIGNING,
+                    secret.as_ref(),
+                    &rng,
+                )
+                .unwrap();
+                let public = STANDARD.encode(key.public_key().as_ref());
+                let (kid, _) = authz::enroll_from_cli(
+                    dir.path(),
+                    "owner",
+                    "es256",
+                    &public,
+                    "Browser",
+                    &["host.settings_read".into()],
+                )
+                .unwrap();
+                let dlg = "00112233445566778899aabbccddeeff";
+                let (challenge, options) = started(
+                    call(
+                        &fixture,
+                        PasskeyRequest::DelegateStart {
+                            browser_pub: public,
+                            dlg: dlg.into(),
+                            caps: vec!["host.settings_read".into()],
+                            nonce: "0123456789abcdef0123456789abcdef".into(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let response = assert_(&mut authenticator, ORIGIN, options).unwrap();
+                assert!(matches!(
+                    call(
+                        &fixture,
+                        PasskeyRequest::DelegateFinish {
+                            challenge,
+                            response
+                        }
+                    )
+                    .await
+                    .unwrap(),
+                    PasskeyResponse::Delegated { .. }
+                ));
+                let mut store = Store::open(dir.path()).unwrap();
+                let check = |store: &Store, direct: bool, delegated: bool| {
+                    assert_eq!(
+                        store.signing_key(&kid, None, now_secs()).unwrap().is_some(),
+                        direct
+                    );
+                    assert_eq!(
+                        store
+                            .signing_key(&kid, Some(dlg), now_secs())
+                            .unwrap()
+                            .is_some(),
+                        delegated
+                    );
+                };
+                check(&store, true, true);
+                let (first, last) = if direct_first {
+                    (&kid, &parent)
+                } else {
+                    (&parent, &kid)
+                };
+                store.revoke_credential(first, now_secs()).unwrap();
+                check(&store, !direct_first, direct_first);
+                store.revoke_credential(last, now_secs()).unwrap();
+                check(&store, false, false);
+            }
         });
     }
 
@@ -6566,7 +6662,56 @@ exit 0
             let machines = Store::open(receiver.dir()).unwrap().paired_machines().unwrap();
             assert_eq!(machines.len(), 1);
             assert_eq!(machines[0].host_id, other.host_id);
+            let mut store = Store::open(receiver.dir()).unwrap();
+            let parent = super::authz::envelope::key_id(&browser.public);
+            assert_eq!(machines[0].approver.as_ref(), Some(&parent));
+            store.revoke_credential(&parent, now_secs()).unwrap();
+            assert!(store.paired_machines().unwrap().is_empty());
+            assert!(!store.holds_full_control(&other_kid).unwrap());
         });
+    }
+
+    #[test]
+    fn independent_machine_and_session_approvals_in_both_removal_orders() {
+        if !isolated("write::independent_machine_and_session_approvals_in_both_removal_orders") {
+            return;
+        }
+        use super::authz::store::{Grant, FULL_CONTROL};
+        runtime().block_on(async {
+                for (version,machine_first) in [None,Some(18),Some(19),Some(20)].into_iter().flat_map(|v|[(v,true),(v,false)]) {
+                    let (receiver, _t) = world();
+                    let (other, _o) = world();
+                    let card = machine_card(other.dir());
+                    let mut store = Store::open(receiver.dir()).unwrap();
+                    if let Some(version)=version { store.install_legacy_test_schema(version); drop(store); store=Store::open(receiver.dir()).unwrap(); }
+                    let guest = store.enroll(authz::store::Kind::Agent, authz::envelope::Alg::Ed25519,
+                        &card.agent_key, "independent agent", &[Grant::parse("ceiling:session.write").unwrap()]).unwrap();
+                    let full:Vec<_> = FULL_CONTROL.iter().map(|c| c.as_str().to_owned()).collect();
+                    let grant_owner = Signer::new();
+                    let pair_owner = Signer::new();
+                    for owner in [&grant_owner,&pair_owner] {
+                        receiver.enroll("owner",owner,&full).unwrap();
+                    }
+                    let args = json!({"session":A,"recipient":guest,"caps":["session.write"]}).to_string();
+                    assert_eq!(receiver.send(receiver.frame(&grant_owner,"grant.add",A,&args,60)).await.0,OpStatus::Executed);
+                    let args = json!({"host_key":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&card.host_key),"card":card.signed}).to_string();
+                    assert_eq!(receiver.send(receiver.frame(&pair_owner,"machine.pair","host",&args,60)).await.0,OpStatus::Executed);
+                    let check = |store:&Store, paired:bool, scoped:bool| {
+                        assert_eq!(store.paired_machine(&card.host_id).unwrap().is_some(),paired);
+                        assert_eq!(store.holds_full_control(&guest).unwrap(),paired);
+                        let live:bool=store.connection().query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND session_id=?2 AND cap='session.write' AND revoked_at IS NULL)",
+                            rusqlite::params![guest,A],|r| r.get(0)).unwrap();
+                        assert_eq!(live,scoped);
+                        assert_eq!(store.connection().query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.write' AND session_id IN ('*',?2) AND revoked_at IS NULL)", rusqlite::params![guest,A],|r|r.get::<_,bool>(0)).unwrap(),paired || scoped);
+                    };
+                    check(&store,true,true);
+                    let (first,last) = if machine_first { (&pair_owner,&grant_owner) } else { (&grant_owner,&pair_owner) };
+                    store.revoke_credential(&first.kid,now_secs()).unwrap();
+                    check(&store,!machine_first,machine_first);
+                    store.revoke_credential(&last.kid,now_secs()).unwrap();
+                    check(&store,false,false);
+                }
+            });
     }
 
     #[test]
@@ -6604,8 +6749,17 @@ exit 0
             let net = machines::Net { http: &http, server: &central, cookie: None };
             let (old, mine, new) = (&worlds[0], &worlds[1], &worlds[2]);
 
-            // Two machines are already paired with each other.
-            machines::pair_card(old.dir(), &machine_card(mine.dir())).unwrap();
+            // A verified owner device pairs the first machine on this host.
+            let owner = Signer::new();
+            let caps = super::authz::store::FULL_CONTROL.map(|cap| cap.as_str().to_owned());
+            old.enroll("owner", &owner, &caps).unwrap();
+            let card = machine_card(mine.dir());
+            let args = json!({"host_key": URL_SAFE_NO_PAD.encode(card.host_key), "card": card.signed});
+            let now = now_secs();
+            let approval = owner.sign_bytes(owner.op_payload(&old.host_id, "machine.pair", "host",
+                &args.to_string(), "0123456789abcdef0123456789abcde1", now, now + 60).as_bytes());
+            let receiver = relay.routes.lock().unwrap()[&old.host_id].clone();
+            assert_eq!(deliver_signed(&receiver, approval).await.0, conversations_core::host_relay::OpStatus::Executed);
             machines::pair_card(mine.dir(), &machine_card(old.dir())).unwrap();
 
             // The new machine is paired with just one of them, from each side.
@@ -6627,6 +6781,36 @@ exit 0
             let rename = json!({"session": A, "title": "Renamed by the new machine"});
             assert_eq!(machine_op(&net, new.dir(), old.dir(), A, "session.rename", rename.clone()).await, "executed");
             assert_eq!(machine_op(&net, old.dir(), new.dir(), A, "session.rename", rename).await, "executed");
+            let mut store = Store::open(old.dir()).unwrap();
+            let intro = store.paired_machines().unwrap().into_iter().find(|p| p.host_id == new.host_id).unwrap();
+            assert_eq!(intro.approver, Some(kid(mine)));
+            let (independent, _temp) = world();
+            machines::pair_card(old.dir(), &machine_card(independent.dir())).unwrap();
+            // Hold a private read on the already-connected native machine
+            // immediately before delivery. Withhold every subsequent relay
+            // request while the host locally revokes its approving owner.
+            let barrier = tempfile::tempdir().unwrap();
+            std::env::set_var("CONVERSATIONS_TEST_DELIVERY_BARRIER", barrier.path());
+            std::fs::write(barrier.path().join("hold"), b"").unwrap();
+            let revoke = async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while !barrier.path().join("held").exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }).await.expect("native machine has a live read awaiting delivery");
+                relay.routes.lock().unwrap().clear();
+                store.revoke_credential(&owner.kid, now_secs()).unwrap();
+                std::fs::write(barrier.path().join("release"), b"").unwrap();
+            };
+            let (status, ()) = tokio::join!(
+                machine_op(&net, mine.dir(), old.dir(), "host", "settings.get", json!({})),
+                revoke,
+            );
+            assert_eq!(status, "refused");
+            std::env::remove_var("CONVERSATIONS_TEST_DELIVERY_BARRIER");
+            assert!(!trusts(old, mine));
+            assert!(!trusts(old, new));
+            assert!(trusts(old, &independent));
             drop(terminals);
         });
     }

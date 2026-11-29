@@ -296,7 +296,7 @@ def main():
                 assert alice.tool("sessions_list")["sessions"] == []
                 # Discovery membership is not authority: local grants still permit a send.
                 alice.tool("messages_send", dict(outgoing, idempotency_key="project-moved"))
-                host.credential("revoke", "--json", "--", credential)
+                host.credential("revoke", "--yes", "--json", "--", credential)
                 alice.tool("messages_send", dict(outgoing, idempotency_key="revoked"), error=True)
                 assert bob.tool("messages_receive")["messages"] == []
             except Exception:
