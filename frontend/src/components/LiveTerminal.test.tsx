@@ -4373,10 +4373,14 @@ describe("LiveTerminal automatic grid fitting", () => {
     expect(interactions[1]).toBeLessThan(interactions[2]);
   });
 
-  it("records the last interaction when two viewers open together", async () => {
+  it.each(["pointer", "touch"] as const)("records the last %s interaction when two viewers open together", async (interaction) => {
     const phone = openViewer("together", 400);
     openViewer("together", 1240);
-    fireEvent.pointerDown(phone.box);
+    if (interaction === "touch") {
+      fireEvent.touchStart(phone.box, { touches: [{ clientX: 40, clientY: 80 }] });
+    } else {
+      fireEvent.pointerDown(phone.box);
+    }
     await waitFor(() => expect(mockFitInteraction).toHaveBeenCalledTimes(2));
     const requests = mockFitInteraction.mock.calls.map(([time], index) => ({
       time, cols: mockResizeLive.mock.calls[index][1],
