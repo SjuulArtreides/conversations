@@ -64,6 +64,27 @@ fn paired_message_operations_require_the_current_source_machine() {
     let Decision::Execute(admitted) = message(&machine.kid) else {
         panic!("paired message was refused");
     };
+    let guest = Signer::new();
+    enroll(
+        dir.path(),
+        "agent",
+        &guest,
+        &[&format!("session.write:{SESSION}")],
+    )
+    .unwrap();
+    assert!(store
+        .with_paired_source(SESSION, &machine.kid, &machine.public, || Ok(()))
+        .unwrap_err()
+        .to_string()
+        .contains("Tell the human"));
+    assert!(matches!(message(&machine.kid), Decision::Refused(_)));
+    assert!(store
+        .inbox_admit(&admitted, SESSION, &machine.kid, "hello", None, now)
+        .is_err());
+    store.revoke_credential(&guest.kid, now).unwrap();
+    store
+        .with_paired_source(SESSION, &machine.kid, &machine.public, || Ok(()))
+        .unwrap();
     store.unpair_machine(&machine.kid, now).unwrap();
     assert!(store
         .inbox_admit(&admitted, SESSION, &machine.kid, "hello", None, now)
