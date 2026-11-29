@@ -15,6 +15,10 @@ pub enum AppError {
     #[error("not found")]
     NotFound,
 
+    /// Peer discovery requires a source session known to this server.
+    #[error("This server has no record of session {0} and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this.")]
+    UnknownDiscoverySource(String),
+
     /// The request was malformed in a way the handler rejects.
     #[error("{0}")]
     BadRequest(String),
@@ -66,7 +70,7 @@ impl AppError {
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
-            AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::UnknownDiscoverySource(_) | AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AppError::Database(_) | AppError::Serde(_) | AppError::Internal(_) => {
@@ -83,7 +87,10 @@ impl IntoResponse for AppError {
         if status.is_server_error() {
             tracing::error!(error = %self, "request failed");
         }
-        let body = Json(json!({ "error": self.to_string() }));
+        let mut body = Json(json!({ "error": self.to_string() }));
+        if matches!(self, AppError::UnknownDiscoverySource(_)) {
+            body.0["reason"] = json!("unknown_source_session");
+        }
         (status, body).into_response()
     }
 }

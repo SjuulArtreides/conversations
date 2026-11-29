@@ -56,6 +56,40 @@ enum Mode {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrapped_private_session_cannot_list_peers() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    // Give the directory a stored destination even though the calling wrapper is private.
+    use conversations_server::{Repository, SqliteRepo};
+    let repo = SqliteRepo::connect(&format!("sqlite://{}", central.db.display()))
+        .await
+        .unwrap();
+    let peer = conversations_core::parse_session_str(
+        None,
+        &json!({
+            "type": "user", "sessionId": T, "uuid": "fixture-message",
+            "message": {"role": "user", "content": "fixture"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    repo.upsert_session(
+        "fixture@example.com",
+        None,
+        Some("fixture@example.com"),
+        &peer,
+    )
+    .await
+    .unwrap();
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, json!({}));
+    host.start().await;
+    host.start_session(S).await;
+    let mut mcp = host.mcp(S, false, &[]).await;
+    let error = mcp.tool("sessions_list", json!({})).await.unwrap_err();
+    assert_eq!(error, format!("Session {S} is private, so the server at {}/ has no record of it and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this. sessions_handoff can still start a session on this machine.", central.url));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_agent_messages_cross_only_the_private_channel_and_are_typed_once() {
     journey(Mode::Direct, None).await;
 }

@@ -165,14 +165,17 @@ the call is safe, but do not treat it as a successful task result.
 
 ## Approve two sessions for messaging
 
-Discovery and message delivery are separate. `sessions_list` can discover
-your sessions, project peers and sessions shared for communication. A
-connected result does not prove that its agent is consuming messages, and
-discovery grants no transcript or terminal access.
+Both the calling session and any peer returned by `sessions_list` must have
+records on the configured server. The directory includes eligible sessions
+you own across computers and peers authorized by communication shares.
+A newly started private session has no server record. The tool cannot list
+peers for it or search paired machines. Discovery grants no transcript or
+terminal access. The server cannot observe private host attachment.
 
-**Between your own machines**, pair them instead: see
-[Pair your own machines](pair-your-machines.md). Agents on paired machines
-can then message every session on each other with no per-session steps.
+**Between your own machines**, see [Pair your own machines](pair-your-machines.md).
+Pairing authorizes delivery, but the sender still needs a route to the
+recipient. An explicit session pin supplies that route. For an unpinned
+recipient the sender looks up its publication host on the server.
 The steps below are for sessions on someone else's machine.
 
 For a message from **A to B**:

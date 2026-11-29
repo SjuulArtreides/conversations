@@ -13,12 +13,13 @@ use crate::{
     AppState,
 };
 
-async fn owned(state: &AppState, viewer: Option<&str>, id: &str) -> Result<()> {
-    let owner = state
-        .repo
-        .get_session_owner(id)
-        .await?
-        .ok_or(AppError::NotFound)?;
+async fn active(
+    state: &AppState,
+    viewer: Option<&str>,
+    id: &str,
+    missing: AppError,
+) -> Result<AgentPeer> {
+    let owner = state.repo.get_session_owner(id).await?.ok_or(missing)?;
     if let Some(viewer) = viewer {
         if owner.as_deref() != Some(viewer) {
             return Err(AppError::Forbidden(
@@ -26,11 +27,6 @@ async fn owned(state: &AppState, viewer: Option<&str>, id: &str) -> Result<()> {
             ));
         }
     }
-    Ok(())
-}
-
-async fn active(state: &AppState, viewer: Option<&str>, id: &str) -> Result<AgentPeer> {
-    owned(state, viewer, id).await?;
     state
         .repo
         .agent_messaging_context(id)
@@ -43,7 +39,13 @@ pub(crate) async fn peers(
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let context = active(&state, viewer.as_deref(), &id).await?;
+    let context = active(
+        &state,
+        viewer.as_deref(),
+        &id,
+        AppError::UnknownDiscoverySource(id.clone()),
+    )
+    .await?;
     let peers = state.repo.agent_messaging_peers(&id).await?;
     let mut sessions = Vec::with_capacity(peers.len());
     for peer in peers {
@@ -83,7 +85,7 @@ pub(crate) async fn communications(
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let context = active(&state, viewer.as_deref(), &id).await?;
+    let context = active(&state, viewer.as_deref(), &id, AppError::NotFound).await?;
     let mut peers = state.repo.agent_messaging_peers(&id).await?;
     let summaries = state.repo.agent_conversation_summaries(&id).await?;
     // The directory is capped; a conversation partner beyond the cap is still

@@ -490,6 +490,14 @@ impl MessagingClient {
                 return Err(error).context("Conversations returned a non-JSON response")
             }
         };
+        if segments == ["peers"] {
+            if status.as_u16() == 409 && body["reason"] == "unknown_source_session" {
+                bail!("Session {} is private, so the server at {} has no record of it and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this. sessions_handoff can still start a session on this machine.", self.session, self.origin);
+            }
+            if status.as_u16() == 404 {
+                bail!("Peer discovery for session {} failed at {} (HTTP 404). The cause cannot be determined from this response.", self.session, self.origin);
+            }
+        }
         if !status.is_success() {
             bail!(
                 "Conversations HTTP {}: {}",
@@ -723,6 +731,22 @@ mod tests {
             .to_string()
     }
 
+    async fn central_response(response: String, path: &'static str) -> (String, Result<Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let listen_origin = origin.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = MessagingClient::with_cookie(&origin, "fresh-session", None).unwrap();
+        let result = client.central_request(Method::GET, &[path], None).await;
+        (listen_origin, result)
+    }
+
     fn plain_text_422(body: &str) -> String {
         format!("HTTP/1.1 422 Unprocessable Entity\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
     }
@@ -868,5 +892,18 @@ mod tests {
             !error.contains("update the Conversations server"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_peers_404_preserves_uncertainty() {
+        let body = r#"{"error":"not found"}"#;
+        let (origin, result) = central_response(
+            format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+            "peers",
+        ).await;
+        assert_eq!(result.unwrap_err().to_string(), format!("Peer discovery for session fresh-session failed at {origin}/ (HTTP 404). The cause cannot be determined from this response."));
     }
 }

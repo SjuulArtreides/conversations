@@ -411,6 +411,73 @@ async fn communication_rail_sqlite() {
 }
 
 #[tokio::test]
+async fn discovery_distinguishes_missing_foreign_ineligible_and_eligible_sources() {
+    let sqlite = Arc::new(SqliteRepo::connect("sqlite::memory:").await.unwrap());
+    let repo: Arc<dyn Repository> = sqlite.clone();
+    let config = Config {
+        auth_enabled: true,
+        password_auth_enabled: true,
+        cookie_secure: false,
+        ..Config::default()
+    };
+    let state = AppState::new(repo.clone(), Arc::new(config));
+    let app = build_router_with_auth(state).await.unwrap();
+    let alice = login(&app, "alice@example.com").await;
+
+    let fresh = "11111111-2222-3333-4444-555555555555";
+    let (status, body) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/{fresh}/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "unknown_source_session");
+    upload(&repo, "bob-session", "bob@example.com").await;
+    let (status, denied) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/bob-session/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 403, "{denied}");
+
+    upload(&repo, "source", "alice@example.com").await;
+    upload(&repo, "child", "alice@example.com").await;
+    let (status, peers) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/source/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(row(&peers, "child").is_some(), "{peers}");
+
+    let project = repo
+        .create_project(Some("alice@example.com"), "fixture", None)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO agent_handoffs(session_id,source_session_id,project_id,agent,brief,idempotency_key,status,created_at) VALUES ('child','source',?,'claude','test','key','failed',CURRENT_TIMESTAMP)")
+        .bind(project.id).execute(sqlite.pool()).await.unwrap();
+    let (status, denied) = request(
+        &app,
+        &alice,
+        "GET",
+        &format!("{BASE}/child/peers"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(denied, json!({"error":"session does not exist"}));
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable empty Postgres database in MESSAGING_TEST_DATABASE_URL"]
 async fn communication_rail_postgres() {
     let url = std::env::var("MESSAGING_TEST_DATABASE_URL").unwrap();
