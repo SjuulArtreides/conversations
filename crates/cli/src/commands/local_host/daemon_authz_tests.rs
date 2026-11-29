@@ -8316,7 +8316,7 @@ exit 0
         host.pending.lock().unwrap().insert(A.into(), registered);
         let host = host.clone();
         tokio::spawn(async move {
-            let _ = session(host, socket, registration).await;
+            let _ = session(host, socket, registration, None).await;
         });
         tokio::time::timeout(Duration::from_secs(5), ready)
             .await
@@ -8772,6 +8772,7 @@ mod lifecycle {
         write_message(
             &mut socket,
             &ClientMessage::Register {
+                paired_start_token: None,
                 registration: Registration {
                     launch: Launch {
                         id: SESSION.into(),

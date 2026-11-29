@@ -470,6 +470,8 @@ pub enum ClientMessage {
     },
     Register {
         registration: Registration,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired_start_token: Option<String>,
     },
     Frame {
         frame: Frame,

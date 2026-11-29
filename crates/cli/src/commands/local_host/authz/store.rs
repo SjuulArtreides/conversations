@@ -313,6 +313,12 @@ CREATE TABLE IF NOT EXISTS paired_start_sends(
   PRIMARY KEY(source_session, idem));
 CREATE UNIQUE INDEX IF NOT EXISTS paired_start_sends_by_child
   ON paired_start_sends(child_session_id);"#;
+const PAIRED_START_ADMISSIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS paired_start_admissions(
+  kid TEXT NOT NULL, jti TEXT NOT NULL, kind TEXT NOT NULL,
+  source_host TEXT NOT NULL, source_session TEXT NOT NULL, idem TEXT NOT NULL,
+  launch_token TEXT NOT NULL UNIQUE,
+  PRIMARY KEY(kid, jti),
+  FOREIGN KEY(kid, jti) REFERENCES op_journal(kid, jti) ON DELETE CASCADE)";
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS host_identity(
   id INTEGER PRIMARY KEY CHECK(id = 1), pkcs8 BLOB NOT NULL, public_key BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -1390,6 +1396,15 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
+            // Schema 24 was used before paired-start admissions were added on
+            // this unreleased branch. Preserve those databases without deriving
+            // authority for old rows that lack launch evidence.
+            if !conn
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='paired_start_admissions'")?
+                .exists([])?
+            {
+                conn.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
+            }
             return Ok(());
         }
         // v21 only existed on unreleased branches, in two different layouts
@@ -1407,6 +1422,8 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
+            tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
+            tx.commit()?;
             return Ok(());
         }
         ensure!(
@@ -1441,6 +1458,7 @@ impl Store {
             )?;
         }
         tx.execute_batch(PAIRED_START_SCHEMA)?;
+        tx.execute_batch(PAIRED_START_ADMISSIONS_SCHEMA)?;
         if version == 22 || version == 23 {
             // v22 (lineage, PR #43) is the full v22 schema; v23 is v22 plus the
             // earlier paired-start tables which were dropped just above. The
@@ -2179,10 +2197,12 @@ impl Store {
                         // is claimed. Recover that exact refusal from the
                         // signer's journal without creating any origin record.
                         let failed: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM op_journal
-                             WHERE kid=?1 AND session_id=?2 AND payload_sha256=?3
-                               AND cap='session.start' AND state='failed' AND dlg IS NULL)",
-                            params![op.kid, session, start_sha256.as_slice()],
+                            "SELECT EXISTS(SELECT 1 FROM op_journal j JOIN paired_start_admissions a USING(kid,jti)
+                             WHERE j.kid=?1 AND j.session_id=?2 AND j.payload_sha256=?3
+                               AND j.cap='session.start' AND j.state='failed' AND j.dlg IS NULL
+                               AND a.kind='agent.paired.start' AND a.source_host=?4
+                               AND a.source_session=?5 AND a.idem=?6)",
+                            params![op.kid, session, start_sha256.as_slice(), source_host, source, idem],
                             |row| row.get(0),
                         )?;
                         if failed {
@@ -2362,6 +2382,19 @@ impl Store {
                 parent
             ],
         )?;
+        if let Operation::PairedAgentStart {
+            source_host,
+            source,
+            idem,
+            ..
+        } = &op.op
+        {
+            tx.execute(
+                "INSERT INTO paired_start_admissions(kid,jti,kind,source_host,source_session,idem,launch_token)
+                 VALUES(?1,?2,'agent.paired.start',?3,?4,?5,?6)",
+                params![op.kid, op.jti, source_host, source, idem, uuid::Uuid::new_v4().to_string()],
+            )?;
+        }
         let epoch = current_grant(
             &tx,
             &parent,
@@ -3042,7 +3075,7 @@ impl Store {
              SET result = CASE state WHEN 'uncertain' THEN 'registered_after_deadline' ELSE 'started' END,
                  state = 'done'
              WHERE session_id = ?1 AND cap = 'session.start' AND state IN ('dispatching', 'uncertain')
-               AND NOT EXISTS (SELECT 1 FROM paired_session_starts p WHERE p.child_session_id = ?1 AND p.state='pending')
+               AND NOT EXISTS (SELECT 1 FROM paired_session_starts p WHERE p.child_session_id = ?1)
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = ?1
                            AND s.origin = 'signed_start' AND s.agent = ?2 AND s.cwd = ?3)",
             params![session_id, agent.as_str(), cwd],
@@ -4720,8 +4753,89 @@ impl Store {
         Ok(Ok(()))
     }
 
+    pub fn paired_start_token(&self, op: &Verified) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT launch_token FROM paired_start_admissions WHERE kid=?1 AND jti=?2",
+            params![op.kid, op.jti],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Authenticate the registering wrapper against the original launch.
+    /// For a model handoff, keep both records pending until its plugin confirms.
+    /// Returns `None` for an unrelated or already settled registration,
+    /// `Some(false)` while waiting for the plugin, or `Some(true)` after settlement.
+    pub(in crate::commands::local_host) fn reconcile_paired_start(
+        &mut self,
+        launch: &crate::commands::local_host::protocol::Launch,
+        token: &str,
+        plugin: Option<&std::result::Result<(), super::super::opencode_bridge::PluginFailure>>,
+        restore_server: Option<&str>,
+    ) -> Result<Option<bool>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let evidence: Option<(String, String, bool)> = tx.query_row(
+            "SELECT j.kid, j.jti, s.agent='opencode' AND s.handoff_model IS NOT NULL
+             FROM paired_start_admissions a JOIN op_journal j USING(kid,jti)
+             JOIN paired_session_starts p ON p.source_host=a.source_host
+                 AND p.source_session=a.source_session AND p.idem=a.idem AND p.child_session_id=j.session_id
+             JOIN sessions s ON s.session_id=p.child_session_id
+             WHERE a.launch_token=?1 AND a.kind='agent.paired.start' AND j.cap='session.start'
+               AND s.session_id=?2 AND s.agent=?3 AND s.cwd=?4
+               AND s.origin='signed_start' AND p.state='pending'
+               AND j.state IN ('dispatching','uncertain')",
+            params![token, launch.id, launch.agent.as_str(), launch.cwd.to_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((kid, jti, requires_plugin)) = evidence else {
+            return Ok(None);
+        };
+        if let Some(server) = restore_server {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_restore(session_id, server) VALUES (?1,?2)",
+                params![launch.id, server.trim_end_matches('/')],
+            )?;
+        }
+        let failure = match (requires_plugin, plugin) {
+            (false, _) | (true, Some(Ok(()))) => None,
+            (true, Some(Err(failure))) if !failure.session_exists => Some(failure.message.as_str()),
+            (true, _) => {
+                tx.commit()?;
+                return Ok(Some(false));
+            }
+        };
+        if let Some(detail) = failure {
+            tx.execute(
+                "DELETE FROM local_restore WHERE session_id=?1",
+                [&launch.id],
+            )?;
+            tx.execute(
+                "UPDATE paired_session_starts SET state='failed', failed_detail=?2
+                WHERE child_session_id=?1",
+                params![launch.id, detail],
+            )?;
+            tx.execute(
+                "UPDATE op_journal SET state='failed', result=?3 WHERE kid=?1 AND jti=?2",
+                params![kid, jti, detail],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE paired_session_starts SET state='started', confirmed_at=?2
+                WHERE child_session_id=?1",
+                params![launch.id, now_secs()],
+            )?;
+            tx.execute("UPDATE op_journal SET state='done',
+                result=CASE state WHEN 'uncertain' THEN 'registered_after_deadline' ELSE 'started' END
+                WHERE kid=?1 AND jti=?2", params![kid, jti])?;
+        }
+        tx.commit()?;
+        Ok(Some(true))
+    }
+
     /// Mark a `pending` reservation as `started` once the local launch has
     /// been recorded. End authority and the origin APIs accept only `started`.
+    #[cfg(test)]
     pub fn paired_start_confirm(&mut self, child: &str, now: i64) -> Result<()> {
         let updated = self.conn.execute(
             "UPDATE paired_session_starts
@@ -4754,6 +4868,17 @@ impl Store {
     /// `paired_source` field in session listings. A bare `pending` reservation
     /// is not attributed: a session launched locally must never be shown as
     /// paired-originated just because a failed paired start reserved its UUID.
+    pub fn paired_start_state(&self, child: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state FROM paired_session_starts WHERE child_session_id=?1",
+                [child],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn paired_start_by_child(&self, child: &str) -> Result<Option<PairedStartRecord>> {
         Ok(self
             .conn
@@ -5327,6 +5452,7 @@ fn upgraded_v22_host_can_record_paired_starts() {
         .execute_batch(
             "DROP TABLE paired_session_starts;
              DROP TABLE paired_start_sends;
+             DROP TABLE paired_start_admissions;
              PRAGMA user_version=22",
         )
         .unwrap();

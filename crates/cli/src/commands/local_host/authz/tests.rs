@@ -217,6 +217,90 @@ fn paired_agent_start_requires_a_currently_paired_source_machine() {
 }
 
 #[test]
+fn expired_preflight_outcome_requires_original_start_kind_and_origin() {
+    let dir = private_dir();
+    let signer = Signer::new();
+    let machine = Signer::new();
+    let host = enroll(dir.path(), "owner", &signer, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1003";
+    let different_source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1004";
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .pair_machine(&machine.public, &signer.public, "machine", now)
+        .unwrap();
+    let sign = |kind: &str, args: serde_json::Value, time, expiry| {
+        let jti = uuid::Uuid::new_v4().simple().to_string();
+        let payload =
+            signer.op_payload(&host, kind, SESSION, &args.to_string(), &jti, time, expiry);
+        signer.sign_bytes(payload.as_bytes())
+    };
+    let frame = sign(
+        "agent.paired.start",
+        serde_json::json!({
+            "session": SESSION, "source": source, "source_host": machine.kid,
+            "agent": "claude", "launcher": null, "brief": "preflight", "idem": "original"
+        }),
+        now,
+        now + 5,
+    );
+    let Decision::Execute(start) = decide(dir.path(), &frame, now).unwrap() else {
+        panic!("preflight start was not admitted");
+    };
+    dispatch::finish(
+        dir.path(),
+        &start,
+        &Err(anyhow::anyhow!("invalid working directory")),
+    )
+    .unwrap();
+    let lookup = |source: &str, idem: &str| {
+        let time = now + 6;
+        let frame = sign(
+            "agent.paired.start.outcome",
+            serde_json::json!({
+                "session": SESSION, "source": source, "source_host": machine.kid, "idem": idem,
+                "start_sha256": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&start.payload_sha256),
+            }),
+            time,
+            time + 60,
+        );
+        decide(dir.path(), &frame, time).unwrap()
+    };
+    assert!(matches!(
+        lookup(source, "original"),
+        Decision::PairedStartOutcome(_, "failed")
+    ));
+    assert!(matches!(
+        lookup(different_source, "original"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    assert!(matches!(
+        lookup(source, "different"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    store
+        .conn
+        .execute(
+            "UPDATE paired_start_admissions SET kind='session.start'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        lookup(source, "original"),
+        Decision::PairedStartOutcome(_, "uncertain")
+    ));
+    store
+        .unpair_machine(&machine.kid, now + 6)
+        .unwrap()
+        .unwrap();
+    assert!(store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grants WHERE cred_id=?1 AND cap='session.start' AND revoked_at IS NULL)",
+        [&signer.kid], |row| row.get::<_, bool>(0),
+    ).unwrap());
+    assert!(matches!(lookup(source, "original"), Decision::Refused(_)));
+}
+
+#[test]
 fn paired_agent_end_requires_the_source_that_started_the_child() {
     let dir = private_dir();
     let owner = Signer::new();

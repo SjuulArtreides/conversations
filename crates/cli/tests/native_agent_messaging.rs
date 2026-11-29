@@ -1239,6 +1239,320 @@ async fn first_paired_start_reply_is_withheld_after_target_unpair() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_replay_and_expired_lookup_require_pairing_at_reply_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    let barrier = root.join("release");
+    let markers = root.join("sender");
+    for dir in [&barrier, &markers] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let short = markers.join("short");
+    a.start().await;
+    b.start_with_env(&[("CONVERSATIONS_TEST_DELIVERY_BARRIER", &barrier)])
+        .await;
+    let (a_id, b_id) = (a.id(), b.id());
+    let (public, a_key) = a.agent_key();
+    b.cli(&[
+        "credential",
+        "add",
+        "--kind",
+        "owner",
+        "--alg",
+        "ed25519",
+        "--public-key",
+        &public,
+        "--label",
+        "independent capability",
+        "--grant",
+        "session.start",
+    ]);
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    a.start_session(S).await;
+    let mut mcp = a
+        .mcp(
+            S,
+            false,
+            &[
+                ("CONVERSATIONS_TEST_PEER_DROP_REPLY", &markers),
+                ("CONVERSATIONS_TEST_SHORT_PAIRED_START", &short),
+            ],
+        )
+        .await;
+    for (key, expired, preflight) in [
+        ("guard-duplicate-reply", false, false),
+        ("guard-expired-started", true, false),
+        ("guard-expired-failed", true, true),
+    ] {
+        if expired {
+            std::fs::write(&short, b"short").unwrap();
+        }
+        let mut request = json!({
+            "brief": "reconcile without a second start",
+            "idempotency_key": key,
+            "agent": "claude",
+            "machine": b_id,
+        });
+        if preflight {
+            request["cwd"] = json!(b.root.join("missing"));
+        }
+        let drop = markers.join("drop");
+        std::fs::write(&drop, b"drop").unwrap();
+        assert!(mcp
+            .tool("sessions_handoff", request.clone())
+            .await
+            .unwrap_err()
+            .contains("no signed answer"));
+        assert!(!drop.exists());
+        if expired {
+            std::fs::remove_file(&short).unwrap();
+            let expiry: i64 = rusqlite::Connection::open(a.runtime.join("authz.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT exp FROM paired_start_sends WHERE source_session=?1 AND idem=?2",
+                    [S, key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            wait_until("the original start expired", 10, || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    > expiry
+            })
+            .await;
+        }
+        let hold = barrier.join("hold");
+        std::fs::write(&hold, b"hold").unwrap();
+        let (result, ()) = tokio::join!(mcp.tool("sessions_handoff", request), async {
+            wait_until("the saved outcome is prepared", 8, || {
+                barrier.join("held").exists()
+            })
+            .await;
+            b.authz_sql(&format!(
+                "UPDATE paired_machines SET unpaired_at=unixepoch() WHERE host_id='{a_id}'"
+            ));
+            assert_eq!(b.authz_count(&format!("SELECT COUNT(*) FROM grants WHERE cred_id='{a_key}' AND cap='session.start' AND revoked_at IS NULL")), 1);
+            std::fs::remove_file(&hold).unwrap();
+            std::fs::write(barrier.join("release"), b"release").unwrap();
+        });
+        assert!(
+            result.unwrap_err().contains("no signed answer"),
+            "{key}: an outcome crossed the withdrawn pairing"
+        );
+        b.authz_sql(&format!(
+            "UPDATE paired_machines SET unpaired_at=NULL WHERE host_id='{a_id}'"
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_paired_wrapper_settles_after_timeout_and_model_plugin_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    let barrier = root.join("register");
+    std::fs::create_dir(&barrier).unwrap();
+    let hold = barrier.join("hold");
+    let ready = barrier.join("ready");
+    let opencode = b.stubs.join("opencode");
+    std::fs::write(
+        &opencode,
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+from pathlib import Path
+if '--version' in sys.argv:
+    print('2.0.0')
+    sys.exit(0)
+if sys.argv[1:2] in (['db'], ['debug']) or 'CONVERSATIONS_WRAPPED' not in os.environ:
+    sys.exit(1)
+root = Path(__file__).parent
+(root / 'opencode-argv').write_text(json.dumps(sys.argv[1:]))
+session = os.environ['CONVERSATIONS_WRAPPED']
+launch_dir = Path(os.environ['CONVERSATIONS_HOST_DIR']) / 'opencode' / session
+(launch_dir / 'report.json').write_text(json.dumps({'launchID': session, 'nativeID': 'ses_fixture'}))
+(root / 'opencode-running').write_text('running')
+while root.exists() and not (root / 'stop').exists():
+    time.sleep(0.05)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o700)).unwrap();
+    a.start().await;
+    b.start_with_env(&[("CONVERSATIONS_TEST_BEFORE_PAIRED_REGISTER", &barrier)])
+        .await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    a.start_session(S).await;
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let default_settings = std::fs::read(&b.settings).unwrap();
+    let mut adk_settings: Value = serde_json::from_slice(&default_settings).unwrap();
+    adk_settings["launch"] = json!({"default_launcher": "adk"});
+    std::fs::write(&b.settings, adk_settings.to_string()).unwrap();
+    let adk = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "explicit target directory",
+                "idempotency_key": "explicit-adk",
+                "agent": "opencode",
+                "cwd": b.work,
+                "machine": b_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(adk.contains("omit cwd"), "{adk}");
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts"),
+        0
+    );
+
+    adk_settings["launch"] = json!({"default_launcher": "opencode"});
+    std::fs::write(&b.settings, adk_settings.to_string()).unwrap();
+
+    for (key, agent, model) in [
+        ("late-wrapper", "claude", "sonnet"),
+        ("late-plugin", "opencode", "vendor/model"),
+    ] {
+        let request = json!({
+            "brief": "recover the original child",
+            "idempotency_key": key,
+            "agent": agent,
+            "machine": b_id,
+            "model": model,
+        });
+        std::fs::write(&hold, b"hold").unwrap();
+        let first = mcp
+            .tool("sessions_handoff", request.clone())
+            .await
+            .unwrap_err();
+        assert!(first.contains("uncertain"), "{key}: {first}\n{}", b.log());
+        wait_until("wrapper reached its registration barrier", 8, || {
+            ready.exists()
+        })
+        .await;
+        let child: String = rusqlite::Connection::open(b.runtime.join("authz.db")).unwrap()
+            .query_row("SELECT child_session_id FROM paired_session_starts WHERE idem=?1 AND state='pending'",
+                [key], |row| row.get(0)).unwrap();
+        assert_eq!(
+            b.authz_count(&format!(
+                "SELECT COUNT(*) FROM op_journal WHERE session_id='{child}' AND state='uncertain'"
+            )),
+            1
+        );
+        if agent == "opencode" {
+            b.crash_daemon();
+            b.start().await;
+        }
+        std::fs::remove_file(&ready).unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        if agent == "opencode" {
+            wait_until("OpenCode reached its plugin fixture", 8, || {
+                b.stubs.join("opencode-running").exists()
+            })
+            .await;
+            let early_end = mcp
+                .tool("sessions_end", json!({"session_id": child}))
+                .await
+                .unwrap_err();
+            assert!(
+                early_end.contains("did not start the session"),
+                "{early_end}"
+            );
+            assert_eq!(b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE idem='late-plugin' AND state='pending'"), 1);
+            let model_value: String = rusqlite::Connection::open(b.runtime.join("authz.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT handoff_model FROM sessions WHERE session_id=?1",
+                    [&child],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&model_value).unwrap()["model"],
+                model
+            );
+            let launch_dir = b.runtime.join("opencode").join(&child);
+            std::fs::write(launch_dir.join("handoff.claim"), b"fixture").unwrap();
+            let result = launch_dir.join("result.new");
+            std::fs::write(&result, br#"{"ok":true}"#).unwrap();
+            std::fs::rename(result, launch_dir.join("handoff-result.json")).unwrap();
+        }
+        wait_until("registration settled the journal together with provenance", 8, || {
+            b.authz_count(&format!("SELECT COUNT(*) FROM paired_session_starts p JOIN op_journal j ON j.session_id=p.child_session_id
+                WHERE p.child_session_id='{child}' AND p.state='started' AND j.state='done'")) == 1
+        }).await;
+        let recovered = mcp.tool("sessions_handoff", request).await.unwrap();
+        assert_eq!(recovered["session_id"], child);
+        let resume = if agent == "opencode" {
+            "ses_fixture"
+        } else {
+            &child
+        };
+        wait_until("the wrapper published a native resume identity", 8, || {
+            b.authz_count(&format!(
+                "SELECT COUNT(*) FROM sessions WHERE session_id='{child}' AND resume_id='{resume}'"
+            )) == 1
+        })
+        .await;
+        let ended = mcp
+            .tool("sessions_end", json!({"session_id": child}))
+            .await
+            .unwrap();
+        assert_eq!(ended["status"], "ending");
+        let args_path = if agent == "opencode" {
+            b.stubs.join("opencode-argv")
+        } else {
+            b.stubs.join(format!("claude.argv.{child}"))
+        };
+        std::fs::remove_file(&args_path).unwrap();
+        let reopened = native::ask_host(
+            &b.runtime.join("host.sock"),
+            json!({
+                "type": "local_action", "action": {"type": "reopen", "session": child},
+            }),
+        );
+        assert_eq!(reopened["type"], "started", "{reopened}");
+        wait_until("the reopened agent received its argv", 8, || {
+            args_path.exists()
+        })
+        .await;
+        let argv: Vec<String> = serde_json::from_slice(&std::fs::read(args_path).unwrap()).unwrap();
+        if agent == "opencode" {
+            assert!(
+                argv.windows(2).any(|pair| pair == ["--session", resume]),
+                "{argv:?}"
+            );
+        } else {
+            assert!(
+                argv.windows(2).any(|pair| pair == ["--model", model]),
+                "{argv:?}"
+            );
+        }
+        let ended = native::ask_host(
+            &b.runtime.join("host.sock"),
+            json!({
+                "type": "local_action", "action": {"type": "end", "session": child},
+            }),
+        );
+        assert_eq!(ended["type"], "started", "{ended}");
+    }
+}
+
 /// End-to-end real-host test that a paired-machine handoff starts a session on
 /// the paired target, honours idempotency, expands `~`, uses the target's
 /// default cwd when none is given, lists candidates for an ambiguous label,

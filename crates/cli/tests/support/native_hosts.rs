@@ -321,7 +321,11 @@ impl NativeHost {
             std::fs::create_dir_all(dir).unwrap();
         }
         let settings = root.join("local-host.json");
-        std::fs::write(&settings, json!({ "transport": transport }).to_string()).unwrap();
+        std::fs::write(
+            &settings,
+            json!({ "transport": transport, "web": {"enabled": false} }).to_string(),
+        )
+        .unwrap();
         std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
         let stub = STUB.replace("__STUBS__", &serde_json::to_string(&stubs).unwrap());
         std::fs::write(stubs.join("claude"), stub).unwrap();

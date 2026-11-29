@@ -562,6 +562,7 @@ async fn run_with(
     command.env("CONVERSATIONS_CLI", std::env::current_exe()?);
     command.env("CONVERSATIONS_HOST_DIR", dir);
     command.env("CONVERSATIONS_WRAPPER_PID", std::process::id().to_string());
+    command.env_remove("CONVERSATIONS_PAIRED_START_TOKEN");
     command.env_remove("COLUMNS");
     command.env_remove("LINES");
     // A cmux command shell may already have consumed its ZDOTDIR bootstrap.
@@ -1056,6 +1057,7 @@ struct TerminalExit {
 struct ConnectionState {
     sharing: Arc<AtomicBool>,
     ever_connected: bool,
+    paired_start_token: Option<String>,
     marker: std::path::PathBuf,
     peer_results: broadcast::Receiver<ClientMessage>,
 }
@@ -1069,9 +1071,17 @@ async fn connect_loop(
     mut local_input: broadcast::Receiver<Vec<u8>>,
     peer_results: broadcast::Receiver<ClientMessage>,
 ) {
+    let paired_start_token = std::env::var("CONVERSATIONS_PAIRED_START_TOKEN").ok();
+    if paired_start_token.is_some() {
+        let _ = super::private_peer::test_hooks::pause_at_barrier(
+            "CONVERSATIONS_TEST_BEFORE_PAIRED_REGISTER",
+        )
+        .await;
+    }
     let mut state = ConnectionState {
         sharing: Arc::new(AtomicBool::new(true)),
         ever_connected: false,
+        paired_start_token,
         marker: release_marker(&dir, &registration.launch.id, std::process::id()),
         peer_results,
     };
@@ -1138,6 +1148,7 @@ async fn connection(
     write_message(
         &mut write,
         &ClientMessage::Register {
+            paired_start_token: state.paired_start_token.clone(),
             registration: Registration {
                 reconnecting: state.ever_connected,
                 ..registration.clone()

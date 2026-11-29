@@ -594,7 +594,7 @@ impl Cmux {
         &self,
         runtime_dir: &Path,
         launch: &Launch,
-        op: Option<&super::authz::envelope::Verified>,
+        paired: Option<(&super::authz::envelope::Verified, &str)>,
     ) -> Result<()> {
         // Nothing has been sent to cmux until the workspace RPC below: a failure
         // here is a definite non-start, unlike a failure of the RPC itself.
@@ -619,6 +619,15 @@ impl Cmux {
             "--".into(),
         ];
         argv.extend(launch.command.clone());
+        if let Some((_, token)) = paired {
+            argv.splice(
+                ..0,
+                [
+                    "env".into(),
+                    format!("CONVERSATIONS_PAIRED_START_TOKEN={token}"),
+                ],
+            );
+        }
         // initial_command replaces the terminal's process, rather than typing into
         // an arbitrary focused shell. Every argument is quoted as a POSIX word.
         let mut initial = vec!["env".into(), "CONVERSATIONS_CAPTURE=0".into()];
@@ -644,7 +653,7 @@ impl Cmux {
                 "workspace_env": {"GHOSTTY_ZSH_ZDOTDIR": bootstrap, "CONVERSATIONS_CAPTURE": "1", "CONVERSATIONS_HOST_DIR": runtime_dir},
                 "focus": false,
             }),
-            op.map(|op| (runtime_dir, op)),
+            paired.map(|(op, _)| (runtime_dir, op)),
         )
         .await?;
         let workspace = created["workspace_id"]
