@@ -84,7 +84,7 @@ fn shared_spa_headless_owner_journey() {
                             while let Ok(input)=read_message::<_,LocalTerminalInput>(&mut stream).await {
                                 match input {
                                     LocalTerminalInput::Input {b64} => captured.lock().unwrap().extend(STANDARD.decode(b64).unwrap()),
-                                    LocalTerminalInput::Repaint|LocalTerminalInput::Resize {..} => {if write_message(&mut stream,&frame()).await.is_err() {break;}},
+                                    LocalTerminalInput::Repaint|LocalTerminalInput::Resize {..}|LocalTerminalInput::Fit {..} => {if write_message(&mut stream,&frame()).await.is_err() {break;}},
                                 }
                             }
                         }

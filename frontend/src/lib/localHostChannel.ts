@@ -425,7 +425,9 @@ export const localHostChannel: PrivateChannel = {
         send(session, { type: "input", b64: args.b64 });
         return done();
       case "session.resize":
-        send(session, { type: "resize", cols: args.cols, rows: args.rows });
+        send(session, args.interaction_ms === undefined
+          ? { type: "resize", cols: args.cols, rows: args.rows }
+          : { type: "fit", ch: args.ch, interaction_ms: args.interaction_ms, cols: args.cols, rows: args.rows });
         return done();
       case "session.repaint":
         send(session, { type: "repaint" });

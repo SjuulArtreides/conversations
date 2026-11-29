@@ -586,11 +586,39 @@ fn headless_program_receives_sigwinch_and_the_new_pty_grid() {
         );
         assert!(!rig.host.sessions.lock().unwrap()[A].registration.local_terminal);
         let (owner, _) = guest_and_owner(&rig);
-        let args = serde_json::json!({
-            "session": A, "ch": CH, "seq": rig.w.next_seq(), "cols": 155, "rows": 22
+        let phone = "1111111111111111";
+        let desktop = "2222222222222222";
+        let now = (authz::store::now_secs() as u64) * 1000;
+        let resize = |session: &str, ch: &str, time, cols, rows| {
+            let args = serde_json::json!({
+                "session": session, "ch": ch, "seq": rig.w.next_seq(),
+                "cols": cols, "rows": rows, "interaction_ms": time
+            });
+            rig.w.frame(&owner, "session.resize", session, &args.to_string(), 20)
+        };
+        // Host and wrapper see the phone fit first, then the later desktop fit.
+        assert!(ok(&rig.send(resize(A, phone, now, 50, 30)).await));
+        assert!(rig.received("30 50").await);
+        assert!(ok(&rig.send(resize(A, desktop, now + 2, 155, 22)).await));
+        assert!(rig.received("22 155").await, "SIGWINCH did not report the desktop grid");
+
+        // A prior interaction arrives after the desktop's signed resize, as
+        // when two viewers opened concurrently and one connection was slower.
+        let (status, detail) = rig.send(resize(A, phone, now + 1, 40, 35)).await;
+        assert_eq!(status, OpStatus::Failed);
+        assert_eq!(detail.as_deref(), Some("another viewer controls automatic terminal size"));
+        assert!(ok(&rig.send(resize(A, phone, now + 3, 40, 35)).await));
+        assert!(rig.received("35 40").await, "the active phone must be able to shrink the terminal");
+
+        // The same signed automatic request on the locally attached session B
+        // must leave the local pane in charge. Manual requests omit the timestamp.
+        let (status, _) = rig.send(resize(B, phone, now + 4, 120, 35)).await;
+        assert_eq!(status, OpStatus::Failed);
+        let manual = serde_json::json!({
+            "session": B, "ch": phone, "seq": rig.w.next_seq(), "cols": 120, "rows": 35
         });
-        assert!(ok(&rig.send(rig.w.frame(&owner, "session.resize", A, &args.to_string(), 20)).await));
-        assert!(rig.received("22 155").await, "SIGWINCH did not report the requested PTY grid");
+        assert!(ok(&rig.send(rig.w.frame(&owner, "session.resize", B, &manual.to_string(), 20)).await));
+
     });
 }
 

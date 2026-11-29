@@ -3,6 +3,7 @@ import {
   useSessionLinearSource,
 } from "@/lib/sessionLinearSource";
 import { SessionPrProvider, useSessionPrSource } from "@/lib/sessionPrSource";
+import { privateProjects } from "@/lib/privateProjects";
 import { privateTerminalGenerationKey } from "@/lib/privateSessionLifecycle";
 import { PrivateSessionActionsMenu } from "./PrivateSessionActionsMenu";
 import type { SessionEntry } from "@/lib/privateChannel";
@@ -176,6 +177,15 @@ const WINDOW_FIT_MARGIN_PX = 12;
  * A top scrolled above the window counts as 0, so the result is never taller
  * than the window.
  */
+const GRID_FIT_DEBOUNCE_MS = 120;
+// At most four automatic sends in any half-open one-second interval.
+const GRID_FIT_MIN_INTERVAL_MS = 250;
+let lastTerminalInteraction = 0;
+
+function terminalForeground(): boolean {
+  return document.visibilityState === "visible" && document.hasFocus();
+}
+
 function windowedFitHeight(el: HTMLElement): number {
   const top = Math.max(0, el.getBoundingClientRect().top);
   return Math.max(0, layoutViewportHeight() - top - WINDOW_FIT_MARGIN_PX);
@@ -618,6 +628,14 @@ export function LiveTerminal({
 
   // The grid request still waiting for the session to redraw at its size.
   const autoResizeInFlight = React.useRef<Promise<void> | null>(null);
+  const scheduleAutoFitRef = React.useRef(() => {});
+  const interactWithFitRef = React.useRef(() => {});
+  const autoFitAttemptRef = React.useRef<{
+    interaction: number;
+    layout: string;
+    sentAt: number;
+    superseded?: boolean;
+  } | null>(null);
   const manualFitOverride = React.useRef(false);
   const attachedRef = React.useRef(false);
   const gridRequestRef = React.useRef<GridRequest | null>(null);
@@ -625,11 +643,13 @@ export function LiveTerminal({
     const pending = gridRequestRef.current;
     if (pending?.timer != null) window.clearTimeout(pending.timer);
     gridRequestRef.current = null;
+    scheduleAutoFitRef.current();
   }, []);
   React.useEffect(() => {
     manualFitOverride.current = false;
+    autoFitAttemptRef.current = null;
     return settleGridRequest;
-  }, [id, settleGridRequest]);
+  }, [id, privateHostId, privateGeneration, settleGridRequest]);
 
   // Called for every frame with the source grid it carries.
   const observeSourceGrid = React.useCallback(
@@ -654,8 +674,8 @@ export function LiveTerminal({
   // a frame after entering fullscreen, when the closure value would still say
   // "windowed". Never touches zoom: the two scaling modes stay independent.
   const postFittedGrid = React.useCallback(
-    (quiet = false, force = false) => {
-      if (quiet && (manualFitOverride.current || gridRequestRef.current || !attachedRef.current || !dimsRef.current)) {
+    (quiet = false, force = false, interaction?: number) => {
+      if (quiet && (manualFitOverride.current || gridRequestRef.current || !attachedRef.current || !dimsRef.current || !terminalForeground())) {
         return false;
       }
       const term = termRef.current;
@@ -674,9 +694,31 @@ export function LiveTerminal({
         return false;
       }
 
-      const availableWidth = viewport.clientWidth || outer.clientWidth;
+      let availableWidth = viewport.clientWidth || outer.clientWidth;
       let availableHeight = fullscreenRef.current ? viewport.clientHeight : 0;
       if (availableHeight <= 0) availableHeight = windowedFitHeight(viewport);
+
+      if (interaction !== undefined && window.visualViewport) {
+        const visual = window.visualViewport;
+        const rect = viewport.getBoundingClientRect();
+        const right = Math.min(rect.left + availableWidth, visual.offsetLeft + visual.width);
+        const bottom = Math.min(
+          rect.top + availableHeight,
+          visual.offsetTop + visual.height - (fullscreenRef.current ? 0 : WINDOW_FIT_MARGIN_PX),
+        );
+        availableWidth = right - Math.max(rect.left, visual.offsetLeft);
+        availableHeight = bottom - Math.max(rect.top, visual.offsetTop);
+      }
+
+      const targetFontPx =
+        isTouchDevice() && fitRef.current && preferredFontPx === null
+          ? RESIZE_TARGET_FONT_PX
+          : baseFontRef.current;
+      const layout = `${availableWidth}:${availableHeight}:${targetFontPx}`;
+      const previous = autoFitAttemptRef.current;
+      const sameInteraction = interaction === previous?.interaction;
+      if (interaction !== undefined && sameInteraction &&
+          (previous?.superseded || previous?.layout === layout)) return true;
 
       const currentFontPx =
         typeof term.options.fontSize === "number"
@@ -690,16 +732,15 @@ export function LiveTerminal({
         currentFontPx,
         availableWidth,
         availableHeight,
-        targetFontPx:
-          isTouchDevice() && fitRef.current && preferredFontPx === null
-            ? RESIZE_TARGET_FONT_PX
-            : baseFontRef.current,
+        targetFontPx,
       });
       if (!grid) {
         if (!quiet) toast("Could not measure the terminal size yet.", "error");
         return false;
       }
-      if (!force && grid.cols === dims.cols && grid.rows === dims.rows) {
+      // A newly active viewer claims authority even if its grid already fits.
+      if (!force && (interaction === undefined || sameInteraction) &&
+          grid.cols === dims.cols && grid.rows === dims.rows) {
         if (!quiet)
           toast(
             `Terminal already fits this screen at ${grid.cols}×${grid.rows}.`,
@@ -708,8 +749,16 @@ export function LiveTerminal({
       }
       if (quiet) {
         if (autoResizeInFlight.current) return false;
-        const sending = hostControl.resizeSession(id, grid.cols, grid.rows, privateHostId)
-          .catch(() => {});
+        const attempt = interaction === undefined ? null : { interaction, layout, sentAt: performance.now(), superseded: false };
+        if (attempt) autoFitAttemptRef.current = attempt;
+        const sending = hostControl.resizeSession(id, grid.cols, grid.rows, privateHostId,
+          interaction === undefined ? {} : { interaction_ms: interaction },
+        ).catch((error: unknown) => {
+          if (attempt && error instanceof Error &&
+              error.message.includes("another viewer controls automatic terminal size")) {
+            attempt.superseded = true;
+          }
+        });
         autoResizeInFlight.current = sending;
         void sending.then(() => {
           if (autoResizeInFlight.current === sending) autoResizeInFlight.current = null;
@@ -735,7 +784,7 @@ export function LiveTerminal({
           }
           pending.timer = window.setTimeout(() => {
             if (!current()) return;
-            gridRequestRef.current = null;
+            settleGridRequest();
             const now = dimsRef.current ?? dims;
             const unconfirmed = `Resize to ${grid.cols}×${grid.rows} was not confirmed. Current size is ${now.cols}×${now.rows}`;
             const unchanged = now.cols === dims.cols && now.rows === dims.rows;
@@ -801,38 +850,109 @@ export function LiveTerminal({
     (headless ?? fitNewSession) &&
     (autoFitCanWrite === true || (autoFitCanWrite === null && fitNewSession));
   React.useEffect(() => {
-    if (!canAutoFit || autoFitIdRef.current === id) return;
-    // Wait for replay and layout, and use fullscreen before measuring on touch.
-    if (isTouchDevice() && !fullscreenRef.current)
-      setFullscreen(true);
-    let frame: number;
+    if (headless !== undefined || !canAutoFit) return;
+    let frame = 0;
     let attempts = 0;
+    let disposed = false;
+    let checkingGrant = false;
     const fitWhenMeasured = () => {
+      frame = 0;
       if (postFittedGrid(true)) {
         autoFitIdRef.current = id;
-      } else if (++attempts < 10) {
+      } else if (++attempts < 10 && terminalForeground()) {
         frame = requestAnimationFrame(fitWhenMeasured);
       }
     };
-    let disposed = false;
     const schedule = () => {
-      if (disposed) return;
+      if (disposed || !terminalForeground()) return;
+      if (isTouchDevice() && !fullscreenRef.current) setFullscreen(true);
       frame = requestAnimationFrame(() => {
         frame = requestAnimationFrame(fitWhenMeasured);
       });
     };
-    if (autoFitCanWrite === null) {
-      // Older hosts do not report the result. Repaint has the same scoped
-      // session.write check as resize and does not change the terminal grid.
-      void hostControl.repaintSession(id, privateHostId).then(schedule, () => {});
-    } else {
-      schedule();
-    }
+    const fitLegacySession = () => {
+      if (checkingGrant || frame || autoFitIdRef.current === id ||
+          !terminalForeground() || !attachedRef.current || manualFitOverride.current) return;
+      attempts = 0;
+      if (autoFitCanWrite === null) {
+        // The older host can prove the same scoped session.write permission
+        // through its read-only project-membership query.
+        checkingGrant = true;
+        void privateProjects.membership(privateHostId, id).then(schedule, () => {})
+          .finally(() => { checkingGrant = false; });
+      } else {
+        schedule();
+      }
+    };
+    window.addEventListener("focus", fitLegacySession);
+    document.addEventListener("visibilitychange", fitLegacySession);
+    fitLegacySession();
     return () => {
       disposed = true;
       cancelAnimationFrame(frame);
+      window.removeEventListener("focus", fitLegacySession);
+      document.removeEventListener("visibilitychange", fitLegacySession);
     };
-  }, [id, privateHostId, canAutoFit, autoFitCanWrite, fitNewSession, postFittedGrid, setFullscreen]);
+  }, [id, privateHostId, headless, canAutoFit, autoFitCanWrite, postFittedGrid, setFullscreen]);
+
+  const interactionRef = React.useRef<number | undefined>(undefined);
+  React.useEffect(() => {
+    if (!active || headless !== true || !autoFitCanWrite) return;
+    const interact = () => {
+      if (!terminalForeground() || manualFitOverride.current) return;
+      lastTerminalInteraction = Math.max(lastTerminalInteraction + 1, Date.now());
+      interactionRef.current = lastTerminalInteraction;
+      scheduleAutoFitRef.current();
+    };
+    interactWithFitRef.current = interact;
+    window.addEventListener("focus", interact);
+    document.addEventListener("visibilitychange", interact);
+    interact();
+    return () => {
+      window.removeEventListener("focus", interact);
+      document.removeEventListener("visibilitychange", interact);
+      interactWithFitRef.current = () => {};
+      interactionRef.current = undefined;
+    };
+  }, [active, autoFitCanWrite, headless, id, privateHostId]);
+
+  React.useEffect(() => {
+    if (headless !== true || !canAutoFit) return;
+    let timer: number | undefined;
+    let waitingFor: Promise<void> | null = null;
+    let disposed = false;
+    const run = () => {
+      timer = undefined;
+      const interaction = interactionRef.current;
+      if (interaction === undefined || !terminalForeground() || !attachedRef.current ||
+          manualFitOverride.current || gridRequestRef.current) return;
+      const pending = autoResizeInFlight.current;
+      if (pending) {
+        if (pending !== waitingFor) {
+          waitingFor = pending;
+          void pending.then(schedule);
+        }
+        return;
+      }
+      postFittedGrid(true, false, interaction);
+    };
+    function schedule() {
+      if (disposed) return;
+      window.clearTimeout(timer);
+      const lastSend = autoFitAttemptRef.current?.sentAt ?? -Infinity;
+      timer = window.setTimeout(run, Math.ceil(Math.max(
+        GRID_FIT_DEBOUNCE_MS,
+        lastSend + GRID_FIT_MIN_INTERVAL_MS - performance.now(),
+      )));
+    }
+    scheduleAutoFitRef.current = schedule;
+    schedule();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      scheduleAutoFitRef.current = () => {};
+    };
+  }, [canAutoFit, fit, fullscreen, headless, postFittedGrid]);
 
   // The viewer's saved inline-code colour (per-user setting), used by the
   // Slack-friendly copy handler. Shared cache key with Settings / HostActions.
@@ -1302,13 +1422,24 @@ export function LiveTerminal({
     // jsdom has no ResizeObserver; guard so tests don't blow up.
     let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => rescale());
+      ro = new ResizeObserver(() => {
+        rescale();
+        scheduleAutoFitRef.current();
+      });
       ro.observe(outer);
+      if (boxRef.current) ro.observe(boxRef.current);
+      if (rootRef.current) ro.observe(rootRef.current);
     }
     // A taller or shorter window changes what a zoomed windowed terminal can
     // fill without changing the terminal's own width.
-    const onWindowResize = () => rescale();
+    const onWindowResize = () => {
+      rescale();
+      scheduleAutoFitRef.current();
+    };
     window.addEventListener("resize", onWindowResize);
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", onWindowResize);
+    visualViewport?.addEventListener("scroll", onWindowResize);
 
     const controller = new AbortController();
     let connectAttempt = 0;
@@ -1384,6 +1515,7 @@ export function LiveTerminal({
       if (!sawOutputRef.current) {
         sawOutputRef.current = true;
         setConn("live");
+        scheduleAutoFitRef.current();
       }
     };
 
@@ -1460,7 +1592,10 @@ export function LiveTerminal({
         initializeFromCache();
       },
       onAttachment(attached: boolean) {
+        const previous = autoFitAttemptRef.current;
+        if (attached && !attachedRef.current && previous) previous.layout = "";
         attachedRef.current = attached;
+        if (attached) scheduleAutoFitRef.current();
       },
       onReplayComplete() {
         acceptEvent({ type: "replay_complete" });
@@ -1574,6 +1709,8 @@ export function LiveTerminal({
       ptyControllerRef.current = null;
       ro?.disconnect();
       window.removeEventListener("resize", onWindowResize);
+      visualViewport?.removeEventListener("resize", onWindowResize);
+      visualViewport?.removeEventListener("scroll", onWindowResize);
       onDataRef.current?.dispose();
       onDataRef.current = null;
       // `term.dispose()` disposes loaded addons (incl. WebGL); just drop our ref
@@ -2237,7 +2374,10 @@ export function LiveTerminal({
     canResize: viewerIsAuthor || viewerCanWrite,
     fit,
     onToggleFit: () => {
-      if (!fit) manualFitOverride.current = false;
+      if (!fit && manualFitOverride.current) {
+        manualFitOverride.current = false;
+        interactWithFitRef.current();
+      }
       setFit(!fit);
     },
     fullscreen,
@@ -2444,6 +2584,11 @@ export function LiveTerminal({
           // child shrink below its content so the overflow actually engages.
           // Windowed: clip to the rounded card; the page itself scrolls.
           {...fileDrop.handlers}
+          onPointerDownCapture={() => interactWithFitRef.current()}
+          onTouchStartCapture={() => interactWithFitRef.current()}
+          onFocusCapture={() => interactWithFitRef.current()}
+          onKeyDownCapture={() => interactWithFitRef.current()}
+          onClickCapture={() => interactWithFitRef.current()}
           className={`rounded-lg min-w-0 flex-1 ${
             fullscreen ? "min-h-0 overflow-auto" : "overflow-hidden"
           }${fileDrop.dragging ? " ring-2 ring-inset ring-emerald-400" : ""}`}

@@ -1792,6 +1792,7 @@ impl Store {
             seq: 0,
             cols: 80,
             rows: 24,
+            interaction_ms: None,
         };
         Ok(current(&self.conn.transaction()?, &probe, now)?.is_ok())
     }

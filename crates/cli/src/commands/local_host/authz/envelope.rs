@@ -250,6 +250,7 @@ pub enum Operation {
         seq: u64,
         cols: u16,
         rows: u16,
+        interaction_ms: Option<u64>,
     },
     /// Idempotent keyframe request. Replay-protected by `jti`; no ordering.
     SessionRepaint {
@@ -887,6 +888,7 @@ struct ResizeArgs {
     seq: u64,
     cols: u16,
     rows: u16,
+    interaction_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1172,7 +1174,7 @@ struct RepaintArgs {
 }
 
 /// A stream channel id: random, chosen by the signer, 16–64 hex characters.
-fn valid_channel(ch: &str) -> bool {
+pub(in crate::commands::local_host) fn valid_channel(ch: &str) -> bool {
     (16..=64).contains(&ch.len()) && ch.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1716,6 +1718,7 @@ pub fn verify_as(
                 seq: a.seq,
                 cols: a.cols,
                 rows: a.rows,
+                interaction_ms: a.interaction_ms,
             }))
         }
         "session.repaint" => {
