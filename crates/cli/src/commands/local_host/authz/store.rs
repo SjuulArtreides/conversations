@@ -1670,7 +1670,7 @@ impl Store {
             };
             // Resolve both direct and delegated authority through normal admission.
             // Missing/revoked write access stays unbound and cannot poll later.
-            let epoch = super::cutover::current_epoch(&tx, &authority, now_secs())?;
+            let epoch = super::cutover::current_epoch(tx, &authority, now_secs())?;
             tx.execute(
                 "UPDATE session_pr_targets SET cap='session.write',epoch=?5
                  WHERE session_id=?1 AND owner=?2 AND repo=?3 AND number=?4",
