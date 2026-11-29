@@ -182,9 +182,23 @@ pub fn record_started(dir: &Path, session: &sessions::LocalSession) -> Result<bo
     Store::open(dir)?.insert_session(session, "signed_start")
 }
 
+/// A session this host is starting on behalf of a paired machine, labelled as
+/// such so the origin shown in the UI points back to the pairing. The
+/// (`source_host`, `source_session`) lineage itself lives in
+/// `paired_session_starts`; this origin tag is only how the local session index
+/// finds that row.
+pub fn record_paired_started(dir: &Path, session: &sessions::LocalSession) -> Result<bool> {
+    Store::open(dir)?.insert_session(session, "paired_start")
+}
+
 /// Drop the record created by a start that failed before any terminal existed.
 pub fn forget_started(dir: &Path, session_id: &str) -> Result<()> {
     Store::open(dir)?.delete_session(session_id, "signed_start")
+}
+
+/// Drop the record created by a failed paired start.
+pub fn forget_paired_started(dir: &Path, session_id: &str) -> Result<()> {
+    Store::open(dir)?.delete_session(session_id, "paired_start")
 }
 
 /// Canonical record for a terminal that registered with this host. Every

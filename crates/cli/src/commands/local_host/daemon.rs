@@ -3070,6 +3070,7 @@ async fn execute_signed_operation(
             .await
             .map(|state| status_detail = Some(state)),
         authz::envelope::Operation::SessionStart { .. } => start_signed(host, &op).await,
+        authz::envelope::Operation::PairedAgentStart { .. } => paired_start_signed(host, &op).await,
         authz::envelope::Operation::SessionReopen { .. } => reopen_signed(host, &op).await,
         authz::envelope::Operation::LinearUnlink { .. } => {
             let (dir, op) = (host.dir.clone(), op.clone());
@@ -4238,6 +4239,161 @@ async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()>
         // refused above), and no terminal was created.
         if let Err(error) = authz::forget_started(&host.dir, &launch.id) {
             eprintln!("Cannot remove failed session record: {error:#}");
+        }
+    }
+    result
+}
+
+/// Launch a session another paired machine asked this host to start. The target
+/// validates the working directory, reserves (source_host, source, idem) → the
+/// signed child session UUID, and uses the existing handoff-style launch path.
+///
+/// Authority has already been checked in admission: `authority_denial` refuses
+/// the operation unless the signing machine is currently paired and signed
+/// directly (never through a browser delegation), and `admit` refuses a repeat
+/// of a start that already took effect for the same child session UUID.
+async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
+    use authz::envelope::Operation;
+    use conversations_core::{AgentKind, AgentLauncher};
+    let Operation::PairedAgentStart {
+        session,
+        source,
+        source_host,
+        agent,
+        launcher,
+        brief,
+        cwd,
+        idem,
+        model,
+    } = &op.op
+    else {
+        anyhow::bail!("not a paired start");
+    };
+    let agent = *agent;
+    // The target resolves the working directory against its own filesystem,
+    // expanding a leading `~`. When the caller supplied none, the target uses
+    // its own default startup folder.
+    let resolved_cwd: PathBuf = match cwd.as_deref() {
+        None => host.cwd.clone(),
+        Some(requested) => {
+            let home = dirs::home_dir();
+            let candidate = if let Some(rest) = requested
+                .strip_prefix("~/")
+                .or_else(|| (requested == "~").then_some(""))
+            {
+                let home =
+                    home.context(PrivateFailure("the target home directory is unavailable"))?;
+                home.join(rest)
+            } else {
+                PathBuf::from(requested)
+            };
+            ensure!(
+                candidate.is_absolute(),
+                "working directory {requested} is not absolute on this host"
+            );
+            ensure!(
+                candidate.is_dir(),
+                "working directory {requested} does not exist on this host"
+            );
+            candidate
+        }
+    };
+    let cwd_str = resolved_cwd
+        .to_str()
+        .context("target working directory is not UTF-8")?
+        .to_owned();
+    let settings = super::settings::Settings::load(&host.dir).context(PrivateFailure(
+        "the host settings could not be read; check the host settings",
+    ))?;
+    let launcher = match launcher {
+        Some(l) if l.supports(agent) => *l,
+        _ if settings.launch.default_launcher.supports(agent) => settings.launch.default_launcher,
+        _ => AgentLauncher::default(),
+    };
+    // Durable reservation keyed by (source_host, source_session, idem) — survives
+    // a lost reply: a retry with the same key returns this same child and starts
+    // nothing twice. The signed child UUID, agent and resolved cwd must all
+    // match the stored row, else the start is refused without launching.
+    let reservation = {
+        let dir = host.dir.clone();
+        let (sh, src, id, child, agent_s, cwd_s) = (
+            source_host.clone(),
+            source.clone(),
+            idem.clone(),
+            session.clone(),
+            agent.as_str().to_owned(),
+            cwd_str.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            authz::store::Store::open(&dir)?.paired_start_reserve(
+                &sh,
+                &src,
+                &id,
+                &child,
+                &agent_s,
+                &cwd_s,
+                authz::store::now_secs(),
+            )
+        })
+        .await??
+    };
+    // A retry whose signed bytes travel again under the same (kid, jti) is
+    // already a journal duplicate handled by `decide`. A retry under a fresh
+    // jti that reuses (source_host, source_session, idem) with the same child
+    // reaches here as `Err(prior)`: the launch is idempotent, so a second call
+    // with a matching reservation is a no-op and reports success.
+    if reservation.is_err() {
+        return Ok(());
+    }
+    let command = ControlCommand::Handoff {
+        session_id: session.clone(),
+        source_session_id: source.clone(),
+        brief: brief.clone(),
+        model: model.clone(),
+        agent,
+        agent_args: settings.launch.agent_args(agent)?,
+        launcher,
+        adk_statusline: launcher == AgentLauncher::Adk && settings.launch.adk_statusline,
+    };
+    let launch = launch_from_control_with_id(
+        command,
+        &resolved_cwd,
+        Some(&host.server),
+        None,
+        &host.launch_env,
+    )?;
+    ensure!(
+        !host.sessions.lock().unwrap().contains_key(&launch.id)
+            && !host.pending.lock().unwrap().contains_key(&launch.id)
+            && !wrapper_alive(&host.dir, &launch.id).await
+            && authz::lookup(&host.dir, &launch.id)?.is_none(),
+        "session {} already exists on this host",
+        launch.id
+    );
+    authz::dispatch::begin(&host.dir, op)?;
+    let recorded = authz::record_paired_started(
+        &host.dir,
+        &authz::sessions::LocalSession {
+            session_id: launch.id.clone(),
+            agent: launch.agent,
+            cwd: launch.cwd.to_string_lossy().into_owned(),
+            resume_id: (launch.agent == AgentKind::Claude).then(|| launch.id.clone()),
+            launcher,
+            adk_statusline: launcher == AgentLauncher::Adk && settings.launch.adk_statusline,
+        },
+    )?;
+    ensure!(recorded, "a local record for this session already exists");
+    if host.cmux.is_some() {
+        authz::store::Store::open(&host.dir)?.open_for_restore(&launch.id, &host.server)?;
+    }
+    let result = host.launch(&launch).await;
+    let definite_failure = result
+        .as_ref()
+        .err()
+        .is_some_and(|error| !authz::dispatch::is_uncertain(error));
+    if definite_failure {
+        if let Err(error) = authz::forget_paired_started(&host.dir, &launch.id) {
+            eprintln!("Cannot remove failed paired session record: {error:#}");
         }
     }
     result

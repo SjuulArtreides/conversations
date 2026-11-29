@@ -92,6 +92,92 @@ fn paired_message_operations_require_the_current_source_machine() {
 }
 
 #[test]
+fn paired_agent_start_requires_a_currently_paired_source_machine() {
+    let dir = private_dir();
+    // The target's agent key (used here as the host's owner cred so pairing has an
+    // owner to install credentials against) and a would-be source machine.
+    let owner = Signer::new();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let host = enroll(dir.path(), "owner", &owner, &["session.start"]).unwrap();
+    let now = store::now_secs();
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406279";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1001";
+    let start = |source_host: &str, jti: &str, session: &str| {
+        let args = serde_json::json!({
+            "session": session,
+            "source": source,
+            "source_host": source_host,
+            "agent": "claude",
+            "brief": "write a poem",
+            "idem": "poem-1",
+        });
+        let payload = machine_agent.op_payload(
+            &host,
+            "agent.paired.start",
+            session,
+            &args.to_string(),
+            jti,
+            now,
+            now + 60,
+        );
+        decide(
+            dir.path(),
+            &machine_agent.sign_bytes(payload.as_bytes()),
+            now,
+        )
+        .unwrap()
+    };
+    let jti = |n: u8| {
+        format!(
+            "{n:02x}{}",
+            "00000000000000000000000000000000".get(2..).unwrap()
+        )
+    };
+    // Unpaired signer: refused even though the key is nominally enrolled as
+    // nothing yet.
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(1), child),
+        Decision::Refused(_)
+    ));
+    // Pair the machine: machine_identity.public becomes its host key and
+    // machine_agent.public its agent key.
+    Store::open(dir.path())
+        .unwrap()
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "other",
+            now,
+        )
+        .unwrap();
+    // A paired source claiming the wrong host id is refused.
+    assert!(matches!(
+        start(&owner.kid, &jti(2), child),
+        Decision::Refused(_)
+    ));
+    // The real paired source is admitted.
+    let Decision::Execute(_) = start(&machine_identity.kid, &jti(3), child) else {
+        panic!("paired start was refused");
+    };
+    // The same child session id cannot start twice.
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(4), child),
+        Decision::Refused(_)
+    ));
+    // Unpairing stops further starts.
+    Store::open(dir.path())
+        .unwrap()
+        .unpair_machine(&machine_identity.kid, now)
+        .unwrap();
+    let fresh_child = "5e1aeb93-5aba-419e-8856-a7c721406280";
+    assert!(matches!(
+        start(&machine_identity.kid, &jti(5), fresh_child),
+        Decision::Refused(_)
+    ));
+}
+
+#[test]
 fn migration_requires_source_read_and_destination_creation_authority_on_every_chunk() {
     use conversations_core::migration::{MigrationImport, MigrationManifest};
     let dir = private_dir();

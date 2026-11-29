@@ -410,6 +410,23 @@ pub enum Operation {
         challenge: String,
         cred_id: String,
     },
+    /// A paired machine starts a session on this host. The signer is a currently
+    /// paired machine's agent key (`source_host` is that machine's host id); the
+    /// target host validates the working directory, reserves the child session
+    /// id signed in `session` under (`source_host`, `source`, `idem`) and
+    /// launches `agent`. A retry under the same key returns the recorded child
+    /// rather than starting again. Travels only on the encrypted private channel.
+    PairedAgentStart {
+        session: String,
+        source: String,
+        source_host: String,
+        agent: AgentKind,
+        launcher: Option<AgentLauncher>,
+        brief: String,
+        cwd: Option<String>,
+        idem: String,
+        model: Option<conversations_core::messaging::HandoffModel>,
+    },
     /// Host-scoped: pair another of the owner's machines here with full
     /// control. `host_key` is the machine's identity key, vouched for by the
     /// signer, and `card` the statement it signed naming its agent key. Only a
@@ -456,6 +473,7 @@ impl Operation {
         match self {
             Self::MigrationExport { session, .. }
             | Self::SessionStart { session, .. }
+            | Self::PairedAgentStart { session, .. }
             | Self::SessionReopen { session }
             | Self::SessionRename { session, .. }
             | Self::CommunicationsList { session, .. }
@@ -529,9 +547,10 @@ impl Operation {
 
     pub fn capability(&self) -> Cap {
         match self {
-            Self::StartupFolder | Self::SessionStart { .. } | Self::MigrationImport { .. } => {
-                Cap::SessionStart
-            }
+            Self::StartupFolder
+            | Self::SessionStart { .. }
+            | Self::PairedAgentStart { .. }
+            | Self::MigrationImport { .. } => Cap::SessionStart,
             Self::SessionReopen { .. } => Cap::SessionReopen,
             Self::GrantAdd { .. }
             | Self::GrantRemove { .. }
@@ -864,6 +883,32 @@ struct AgentMessageArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PairedStartArgs {
+    session: String,
+    source: String,
+    source_host: String,
+    agent: String,
+    #[serde(default, deserialize_with = "required")]
+    launcher: Option<AgentLauncher>,
+    brief: String,
+    #[serde(default, deserialize_with = "required")]
+    cwd: Option<String>,
+    idem: String,
+    #[serde(default, deserialize_with = "required")]
+    model: Option<conversations_core::messaging::HandoffModel>,
+}
+
+/// Largest brief one paired start may carry. Chosen so the full signed envelope
+/// (together with `cwd`, `idem`, and the common fields) fits in one
+/// `MAX_PAYLOAD_BYTES` frame.
+pub const MAX_PAIRED_BRIEF_BYTES: usize = 8 * 1024;
+/// Largest working directory one paired start may carry.
+pub const MAX_PAIRED_CWD_BYTES: usize = 4096;
+/// Idempotency key size for paired start (matches the local handoff bound).
+pub const MAX_PAIRED_IDEM_BYTES: usize = 128;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AgentStatusArgs {
     #[serde(default)]
     source: Option<String>,
@@ -1060,6 +1105,7 @@ pub fn channel_only(op: &str) -> bool {
             | "publication.status"
             | "agent.message"
             | "agent.paired.message"
+            | "agent.paired.start"
             | "agent.paired.status"
             | "agent.status"
             | "passkey.enroll_start"
@@ -1674,6 +1720,65 @@ pub fn verify_as(
                 source: a.source,
                 session: a.session,
                 message: a.message,
+            }))
+        }
+        "agent.paired.start" => {
+            let envelope: Envelope<PairedStartArgs> = expect.envelope()?;
+            check_session(&envelope.sess, &envelope.args.session)?;
+            let a = &envelope.args;
+            if !valid_session_id(&a.source) || !valid_key_id(&a.source_host) {
+                return Err(Reject::BadIdentifier("source or source host"));
+            }
+            if a.source == a.session {
+                return Err(Reject::Malformed("source equals target".into()));
+            }
+            let agent = [AgentKind::Claude, AgentKind::Codex, AgentKind::OpenCode]
+                .into_iter()
+                .find(|kind| kind.as_str() == a.agent)
+                .ok_or_else(|| {
+                    Reject::Malformed("unsupported agent; choose Claude, Codex, or OpenCode".into())
+                })?;
+            if let Some(launcher) = a.launcher {
+                if !launcher.supports(agent) {
+                    return Err(Reject::Malformed("launcher".into()));
+                }
+            }
+            if !valid_text(&a.brief, MAX_PAIRED_BRIEF_BYTES) {
+                return Err(Reject::Malformed("brief".into()));
+            }
+            if !(1..=MAX_PAIRED_IDEM_BYTES).contains(&a.idem.len())
+                || a.idem.contains('\0')
+                || a.idem.chars().any(char::is_control)
+            {
+                return Err(Reject::Malformed("idempotency key".into()));
+            }
+            if let Some(cwd) = &a.cwd {
+                if cwd.is_empty()
+                    || cwd.len() > MAX_PAIRED_CWD_BYTES
+                    || cwd.contains('\0')
+                    || cwd.chars().any(char::is_control)
+                {
+                    return Err(Reject::Malformed("cwd".into()));
+                }
+            }
+            if let Some(model) = &a.model {
+                conversations_core::messaging::validate_handoff_model(
+                    agent,
+                    Some(&model.model),
+                    model.variant.as_deref(),
+                )
+                .map_err(Reject::Malformed)?;
+            }
+            Ok(verified(envelope, frame, |a| Operation::PairedAgentStart {
+                session: a.session,
+                source: a.source,
+                source_host: a.source_host,
+                agent,
+                launcher: a.launcher,
+                brief: a.brief,
+                cwd: a.cwd,
+                idem: a.idem,
+                model: a.model,
             }))
         }
         "agent.message" | "agent.paired.message" => {
@@ -2535,6 +2640,7 @@ mod tests {
             ("session.reply", s, format!(r#""session":"{s}","text":"hi""#), Cap::SessionWrite, false),
             ("agent.status", s, format!(r#""session":"{s}","message":"{JTI}""#), Cap::SessionWrite, false),
             ("agent.message", s, format!(r#""session":"{s}","source":"{other}","source_host":"{kid}","text":"hi","reply_to":null"#), Cap::SessionWrite, false),
+            ("agent.paired.start", s, format!(r#""session":"{s}","source":"{other}","source_host":"{kid}","agent":"claude","brief":"work on the poem","idem":"start-1""#), Cap::SessionStart, false),
             ("session.resize", s, format!(r#""session":"{s}","ch":"{ch}","seq":1,"cols":80,"rows":24"#), Cap::SessionWrite, true),
             ("session.repaint", s, format!(r#""session":"{s}""#), Cap::SessionWrite, true),
             ("session.paste_image", s, format!(r#""session":"{s}","transfer":"{ch}","mime":"image/png","size":10,"sha256":"{sha}""#), Cap::SessionWrite, false),
@@ -2604,6 +2710,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn paired_start_binds_target_source_and_signed_payload() {
+        let signer = Signer::new();
+        let other = "5e1aeb93-5aba-419e-8856-a7c721406279";
+        let kid = &signer.kid;
+        let args = format!(
+            r#""session":"{SESSION}","source":"{other}","source_host":"{kid}","agent":"claude","brief":"write a poem","idem":"poem-1""#
+        );
+        let payload = |args: &str| {
+            signer.op_payload(
+                HOST,
+                "agent.paired.start",
+                SESSION,
+                &format!("{{{args}}}"),
+                JTI,
+                NOW - 5,
+                NOW + 25,
+            )
+        };
+        let good = payload(&args);
+        let verified = check(&signer, &good).unwrap();
+        assert_eq!(verified.op.capability(), Cap::SessionStart);
+        assert_eq!(verified.op.session_id(), SESSION);
+        match verified.op {
+            Operation::PairedAgentStart {
+                ref session,
+                ref source,
+                ref source_host,
+                agent,
+                launcher,
+                ref brief,
+                ref cwd,
+                ref idem,
+                ref model,
+            } => {
+                assert_eq!(session, SESSION);
+                assert_eq!(source, other);
+                assert_eq!(source_host, kid);
+                assert_eq!(agent, AgentKind::Claude);
+                assert_eq!(launcher, None);
+                assert_eq!(brief, "write a poem");
+                assert!(cwd.is_none());
+                assert_eq!(idem, "poem-1");
+                assert!(model.is_none());
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+        // Source may not equal target.
+        let same = args.replace(
+            &format!(r#""source":"{other}""#),
+            &format!(r#""source":"{SESSION}""#),
+        );
+        assert!(matches!(
+            check(&signer, &payload(&same)),
+            Err(Reject::Malformed(_))
+        ));
+        // A bare shell is never remotely started.
+        let bare = args.replace("claude", "zsh");
+        assert!(matches!(
+            check(&signer, &payload(&bare)),
+            Err(Reject::Malformed(_))
+        ));
+        // The brief cannot be empty.
+        let empty = args.replace("write a poem", "");
+        assert!(matches!(
+            check(&signer, &payload(&empty)),
+            Err(Reject::Malformed(_))
+        ));
+        // Idempotency key is bounded.
+        let huge = args.replace("poem-1", &"k".repeat(MAX_PAIRED_IDEM_BYTES + 1));
+        assert!(matches!(
+            check(&signer, &payload(&huge)),
+            Err(Reject::Malformed(_))
+        ));
+        // An explicitly empty cwd is refused — absent uses the target default.
+        let empty_cwd = format!(r#"{args},"cwd":"""#);
+        assert!(matches!(
+            check(&signer, &payload(&empty_cwd)),
+            Err(Reject::Malformed(_))
+        ));
+        // A launcher incompatible with the signed agent is refused.
+        let bad_launcher = format!(r#"{args},"launcher":"adk""#);
+        assert!(matches!(
+            check(&signer, &payload(&bad_launcher)),
+            Err(Reject::Malformed(_))
+        ));
     }
 
     #[test]

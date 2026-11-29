@@ -250,7 +250,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 22;
+pub(super) const SCHEMA_VERSION: i64 = 23;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -277,6 +277,17 @@ const PAIRED_MESSAGING_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS agent_messag
 CREATE TABLE IF NOT EXISTS paired_session_routes(
   source TEXT NOT NULL, target TEXT NOT NULL, host_id TEXT NOT NULL,
   PRIMARY KEY(source, target, host_id));"#;
+/// Target-side durable record of every paired-machine start admitted here:
+/// (source_host, source_session, idem) returns the same child session id on
+/// every retry, and the row doubles as an audit trail of remote starts. The
+/// child session UUID is also unique so no two records can name the same child.
+const PAIRED_START_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS paired_session_starts(
+  source_host TEXT NOT NULL, source_session TEXT NOT NULL, idem TEXT NOT NULL,
+  child_session_id TEXT NOT NULL, agent TEXT NOT NULL, cwd TEXT NOT NULL,
+  admitted_at INTEGER NOT NULL,
+  PRIMARY KEY(source_host, source_session, idem));
+CREATE UNIQUE INDEX IF NOT EXISTS paired_session_starts_by_child
+  ON paired_session_starts(child_session_id);"#;
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS host_identity(
   id INTEGER PRIMARY KEY CHECK(id = 1), pkcs8 BLOB NOT NULL, public_key BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -660,6 +671,31 @@ pub struct HandoffRow {
     pub error: Option<String>,
 }
 
+/// A matched (source_host, source_session, idem) reservation on the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedStartRow {
+    pub child: String,
+    pub agent: String,
+    pub cwd: String,
+    pub admitted_at: i64,
+}
+
+/// The full durable record of a remote start on this host, used for origin
+/// lookups and end authority. Fields are read by callers added in later stages
+/// (`sessions_end` authority, the UI origin row); allowed here so the shape is
+/// settled by the migration that writes the table.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedStartRecord {
+    pub source_host: String,
+    pub source_session: String,
+    pub idem: String,
+    pub child: String,
+    pub agent: String,
+    pub cwd: String,
+    pub admitted_at: i64,
+}
+
 pub struct Store {
     pub(super) conn: Connection,
 }
@@ -883,6 +919,18 @@ fn authority_denial(
         if via_delegation || !paired {
             return Ok(Some(
                 "only a currently paired machine may message a private session",
+            ));
+        }
+    }
+    if let Operation::PairedAgentStart { source_host, .. } = &op.op {
+        // The signer must be the currently paired machine whose `source_host` it
+        // claims: the agent key ties to the identity key pinned at pairing.
+        let paired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_machines WHERE agent_kid=?1 AND unpaired_at IS NULL AND host_id=?2)",
+            params![cred_id, source_host], |row| row.get(0))?;
+        if via_delegation || !paired {
+            return Ok(Some(
+                "only a currently paired machine may start a session here",
             ));
         }
     }
@@ -1229,19 +1277,26 @@ impl Store {
             PRIMARY KEY(cred_id, session_id, cap, epoch))")?;
         tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
         tx.execute_batch(PAIRED_MESSAGING_SCHEMA)?;
-        if version >= 18 {
-            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials;
-                INSERT INTO pairing_activations(host_id) SELECT host_id FROM paired_machines WHERE unpaired_at IS NULL")?;
-            tx.execute_batch("ALTER TABLE session_interactions ADD COLUMN drain_pending INTEGER NOT NULL DEFAULT 0")?;
-        }
-        if version == 21 {
+        tx.execute_batch(PAIRED_START_SCHEMA)?;
+        // v22 (lineage, PR #43) is the full v22 schema; the only step to v23 is
+        // the paired_session_starts table, which the unconditional
+        // PAIRED_START_SCHEMA above has already created on this transaction.
+        if version == 22 {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
         }
         if version >= 18 {
-            // These schemas already contain the authority tables. NULL preserves
-            // legacy approvals whose signer was never durably recorded.
+            tx.execute_batch("INSERT INTO legacy_credentials SELECT cred_id FROM credentials;
+                INSERT INTO pairing_activations(host_id) SELECT host_id FROM paired_machines WHERE unpaired_at IS NULL")?;
+            tx.execute_batch("ALTER TABLE session_interactions ADD COLUMN drain_pending INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if version >= 18 {
+            // v18..v21: PR #43 added the approver columns and the legacy-grant
+            // epoch table at v22. v21 came from the first revision of this
+            // branch (paired-machine start) and did not include that work, so
+            // every v18..v21 database still needs these additions. v22 was
+            // short-circuited above.
             tx.execute_batch(
                 "ALTER TABLE credentials ADD COLUMN approver TEXT;
                               ALTER TABLE grants ADD COLUMN approver TEXT;",
@@ -1928,7 +1983,10 @@ impl Store {
         // (under a fresh operation id) must not run unless the earlier one
         // never took effect.
         // Migration chunks use creation authority, but are not terminal starts.
-        if matches!(op.op, Operation::SessionStart { .. }) {
+        if matches!(
+            op.op,
+            Operation::SessionStart { .. } | Operation::PairedAgentStart { .. }
+        ) {
             let earlier: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM op_journal WHERE session_id = ?1 AND cap = 'session.start' AND state != 'failed'",
                 params![op.op.session_id()],
@@ -4138,6 +4196,93 @@ impl Store {
         Ok(())
     }
 
+    /// Reserve (source_host, source_session, idem) → `child` on the target.
+    /// A later call with the same key that names the same `child`, `agent` and
+    /// `cwd` is `Ok(Err(row))`: callers return the prior outcome rather than
+    /// starting again. Any mismatch is a hard error (the signed request named a
+    /// child the host already assigned to another key, or named a key already
+    /// bound to a different child); nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paired_start_reserve(
+        &mut self,
+        source_host: &str,
+        source_session: &str,
+        idem: &str,
+        child: &str,
+        agent: &str,
+        cwd: &str,
+        now: i64,
+    ) -> Result<std::result::Result<(), PairedStartRow>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior: Option<PairedStartRow> = tx
+            .query_row(
+                "SELECT child_session_id, agent, cwd, admitted_at FROM paired_session_starts
+                 WHERE source_host = ?1 AND source_session = ?2 AND idem = ?3",
+                params![source_host, source_session, idem],
+                |r| {
+                    Ok(PairedStartRow {
+                        child: r.get(0)?,
+                        agent: r.get(1)?,
+                        cwd: r.get(2)?,
+                        admitted_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(prior) = prior {
+            ensure!(
+                prior.child == child && prior.agent == agent && prior.cwd == cwd,
+                "idempotency key already used for a different paired start"
+            );
+            tx.commit()?;
+            return Ok(Err(prior));
+        }
+        let child_taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_session_starts WHERE child_session_id = ?1)",
+            params![child],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !child_taken,
+            "child session id already assigned to another paired start"
+        );
+        tx.execute(
+            "INSERT INTO paired_session_starts(source_host, source_session, idem, child_session_id, agent, cwd, admitted_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![source_host, source_session, idem, child, agent, cwd, now],
+        )?;
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    /// The reservation row for `child`, when one exists. Used to resolve a
+    /// child's remote origin and to check that an end request names a child
+    /// this source actually started.
+    #[allow(dead_code)]
+    pub fn paired_start_by_child(&self, child: &str) -> Result<Option<PairedStartRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_host, source_session, idem, child_session_id, agent, cwd, admitted_at
+                 FROM paired_session_starts WHERE child_session_id = ?1",
+                params![child],
+                |r| {
+                    Ok(PairedStartRecord {
+                        source_host: r.get(0)?,
+                        source_session: r.get(1)?,
+                        idem: r.get(2)?,
+                        child: r.get(3)?,
+                        agent: r.get(4)?,
+                        cwd: r.get(5)?,
+                        admitted_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Fixed host identity so signatures captured from a real browser can be
     /// replayed against a host whose audience id is known in advance.
     #[cfg(test)]
@@ -4575,4 +4720,179 @@ fn queued_paired_message_cannot_use_a_surviving_session_grant() {
         .unwrap();
     assert!(store.authority_denial(&admitted, 5).unwrap().is_some());
     assert!(store.inbox_message(SESSION, "paired", 5).unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn upgraded_v22_host_can_record_paired_starts() {
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    // v22 shipped the approval-lineage tables and paired-messaging tables, but
+    // not the paired-starts table that v23 adds.
+    store
+        .conn
+        .execute_batch("DROP TABLE paired_session_starts; PRAGMA user_version=22")
+        .unwrap();
+    drop(store);
+    // Re-opening upgrades to v23: the paired-starts table is created so a
+    // v22 host picks up the feature without manual intervention.
+    let mut upgraded = Store::open(temp.path()).unwrap();
+    assert!(upgraded
+        .paired_start_by_child("df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0001")
+        .unwrap()
+        .is_none());
+    let reservation = upgraded
+        .paired_start_reserve(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0002",
+            "k",
+            "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0003",
+            "claude",
+            "/tmp",
+            1,
+        )
+        .unwrap();
+    assert_eq!(reservation, Ok(()));
+}
+
+#[cfg(test)]
+#[test]
+fn upgraded_v21_host_adds_lineage_and_paired_starts() {
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    // Simulate a database that was running the first Stage 1 revision of this
+    // feature as v21: the paired-starts table existed, but the v22
+    // approval-lineage work (the `approver` columns on credentials/grants and
+    // the related rows) had not landed yet.
+    store
+        .conn
+        .execute_batch(
+            "DROP TABLE paired_session_starts;
+             DELETE FROM legacy_credentials;
+             DELETE FROM pairing_activations;
+             ALTER TABLE credentials DROP COLUMN approver;
+             ALTER TABLE grants DROP COLUMN approver;
+             DELETE FROM legacy_grant_epochs;
+             ALTER TABLE session_interactions DROP COLUMN drain_pending;
+             PRAGMA user_version=21",
+        )
+        .unwrap();
+    drop(store);
+    // Re-opening upgrades v21 → v23: the paired-starts table is created and
+    // the lineage columns are added.
+    let mut upgraded = Store::open(temp.path()).unwrap();
+    assert!(upgraded
+        .paired_start_by_child("df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0001")
+        .unwrap()
+        .is_none());
+    let reservation = upgraded
+        .paired_start_reserve(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0002",
+            "k",
+            "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c0003",
+            "claude",
+            "/tmp",
+            1,
+        )
+        .unwrap();
+    assert_eq!(reservation, Ok(()));
+    let has_approver: bool = upgraded
+        .conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('credentials') WHERE name = 'approver'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_approver);
+}
+
+#[cfg(test)]
+#[test]
+fn paired_start_reserve_is_idempotent_and_refuses_key_or_child_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut store = Store::open(temp.path()).unwrap();
+    let source_host = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1001";
+    let child = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1002";
+    assert_eq!(
+        store
+            .paired_start_reserve(source_host, source, "k", child, "claude", "/project", 10)
+            .unwrap(),
+        Ok(())
+    );
+    // Same inputs: idempotent, returns the prior row.
+    let repeat = store
+        .paired_start_reserve(source_host, source, "k", child, "claude", "/project", 11)
+        .unwrap();
+    match repeat {
+        Err(row) => {
+            assert_eq!(row.child, child);
+            assert_eq!(row.agent, "claude");
+            assert_eq!(row.cwd, "/project");
+            assert_eq!(row.admitted_at, 10);
+        }
+        other => panic!("expected replay, got {other:?}"),
+    }
+    // Same key, mismatched agent: refused, no write.
+    assert!(store
+        .paired_start_reserve(source_host, source, "k", child, "codex", "/project", 12)
+        .is_err());
+    // Same key, mismatched cwd: refused.
+    assert!(store
+        .paired_start_reserve(source_host, source, "k", child, "claude", "/other", 13)
+        .is_err());
+    // Same key, mismatched child: refused.
+    let other_child = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1003";
+    assert!(store
+        .paired_start_reserve(
+            source_host,
+            source,
+            "k",
+            other_child,
+            "claude",
+            "/project",
+            14
+        )
+        .is_err());
+    // A fresh key but a child id already claimed by another key: refused.
+    let other_source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c1004";
+    assert!(store
+        .paired_start_reserve(
+            source_host,
+            other_source,
+            "k",
+            child,
+            "claude",
+            "/project",
+            15
+        )
+        .is_err());
+    // A fresh key with a fresh child is reserved on its own row.
+    assert_eq!(
+        store
+            .paired_start_reserve(
+                source_host,
+                other_source,
+                "k",
+                other_child,
+                "claude",
+                "/project",
+                16
+            )
+            .unwrap(),
+        Ok(())
+    );
+    let record = store.paired_start_by_child(child).unwrap().unwrap();
+    assert_eq!(record.source_host, source_host);
+    assert_eq!(record.source_session, source);
+    assert_eq!(record.idem, "k");
+    assert_eq!(record.admitted_at, 10);
 }
