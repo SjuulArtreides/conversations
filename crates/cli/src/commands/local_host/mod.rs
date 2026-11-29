@@ -3,6 +3,7 @@
 mod access_metadata;
 pub(crate) mod agent_link;
 pub(crate) mod authz;
+mod browser_pairing;
 mod cmux;
 mod codex;
 mod communication;

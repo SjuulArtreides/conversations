@@ -453,6 +453,9 @@ pub async fn run(
     } else {
         None
     };
+    // Port captured before `web_server` is moved into its serve task below,
+    // so the browser approval hint can point the owner at the running UI.
+    let web_port = web_server.as_ref().map(|server| server.port());
     let listener = tokio::net::UnixListener::bind(&guard.socket)?;
     std::fs::set_permissions(&guard.socket, std::fs::Permissions::from_mode(0o600))?;
     let host = Arc::new(Host {
@@ -590,6 +593,12 @@ pub async fn run(
     // and that shell never read the same stdin. The two interactive prompts
     // serialize on a shared process mutex.
     let _machine_prompt = super::machine_pairing::offer(dir, &host.server);
+    // Browser approval prompt runs after the machine one: both acquire the
+    // same process terminal mutex (see `machine_pairing::terminal_lock`), and
+    // the machine thread is spawned first, so it enters the lock first and
+    // the browser thread blocks until it is done. Serialised with the shell
+    // handed to `host ... shell -- …` through the same termios-restore guard.
+    let _browser_prompt = super::browser_pairing::offer(dir, &host.server, web_port);
     loop {
         tokio::select! {
             _ = interrupt.recv() => break,

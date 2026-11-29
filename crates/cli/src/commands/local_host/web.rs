@@ -720,7 +720,15 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
         );
     }
     match authz::enroll_from_cli(&state.dir,"owner","es256",&input.public_key,&input.label,&input.grants) {
-        Ok((kid,_)) => Json(json!({"kid":kid})).into_response(),
+        Ok((kid,_)) => {
+            // Approving a key from this page always clears a matching startup
+            // refusal: it is the recovery path for a permanent refusal made at
+            // the terminal prompt. A missing row is not an error.
+            if let Ok(mut store) = Store::open(&state.dir) {
+                let _ = store.clear_browser_key_refusal(&kid);
+            }
+            Json(json!({"kid":kid})).into_response()
+        }
         Err(e) if e.to_string().contains("already enrolled") => error(StatusCode::CONFLICT,"This key is already enrolled. Its existing permissions were not changed."),
         Err(_) => error(StatusCode::BAD_REQUEST,"Could not trust this key. Use a label of 1–64 printable characters and valid permissions."),
     }
