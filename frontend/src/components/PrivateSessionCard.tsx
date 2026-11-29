@@ -71,7 +71,11 @@ export function PrivateSessionCard({
   return (
     <SessionCardFrame
       to={to}
-      title={privateSessionTitle(session)}
+      title={
+        session.resume_mode === "migration_pending"
+          ? `Migrated copy (not started) · ${privateSessionTitle(session)}`
+          : privateSessionTitle(session)
+      }
       badges={
         <>
           {session.running && <LiveBadge size="sm" />}

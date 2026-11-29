@@ -113,6 +113,8 @@ pub struct SessionsListArgs {
     pub readiness: bool,
     #[serde(default)]
     pub terminal_fit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migration_status: bool,
 }
 fn required_list_cursor<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

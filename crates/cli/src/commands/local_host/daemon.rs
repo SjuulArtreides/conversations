@@ -875,6 +875,8 @@ impl Host {
             "terminal is already running"
         );
         let mut managed_launch = launch.clone();
+        let migration_pending =
+            authz::store::Store::open(&self.dir)?.pending_migration(&launch.id)?;
         pin_native_executable(&mut managed_launch, &self.launch_env)?;
         let (registered, registration) = oneshot::channel();
         {
@@ -897,6 +899,11 @@ impl Host {
             }
         }
         let _pending = Pending(self, launch.id.clone());
+        let diagnostic = if migration_pending && self.cmux.is_none() {
+            Some(tempfile::NamedTempFile::new_in(&self.dir)?)
+        } else {
+            None
+        };
         let mut child = if let Some(cmux) = &self.cmux {
             if paired.is_none()
                 && !authz::store::Store::open(&self.dir)?
@@ -969,6 +976,9 @@ impl Host {
             if let Some((_, token)) = paired {
                 process.env("CONVERSATIONS_PAIRED_START_TOKEN", token);
             }
+            if let Some(file) = &diagnostic {
+                process.env(super::migration::START_DIAGNOSTIC, file.path());
+            }
             // A failed spawn created no process: a definite non-start.
             let mut spawn = || process.spawn().context("starting headless wrapper");
             let child = match paired {
@@ -990,7 +1000,13 @@ impl Host {
                         if paired.is_some() {
                             return Err(authz::dispatch::EffectUncertain("the terminal wrapper exited before registration was confirmed".into()).into());
                         }
-                        Err(PrivateFailure("the agent exited before the terminal started; check the destination host log").into())
+                        let reason = diagnostic.as_ref()
+                            .and_then(|file| std::fs::read_to_string(file.path()).ok())
+                            .filter(|reason| !reason.is_empty());
+                        Err(match reason {
+                            Some(reason) => super::migration::StartFailure::new(&reason).into(),
+                            None => PrivateFailure("the agent exited before the terminal started; check the destination host log").into(),
+                        })
                     }
                 },
                 None => Ok(registration.await),
@@ -1011,7 +1027,31 @@ impl Host {
         } else {
             self.tuning.registration_deadline
         };
-        let result = tokio::time::timeout(registration_deadline, registration).await;
+        let mut result =
+            tokio::time::timeout(registration_deadline, registration).await;
+        if migration_pending && matches!(result, Ok(Ok(Ok(())))) {
+            let exited = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&launch.id)
+                .map(|session| session.exited.clone());
+            let early = async {
+                if let Some(mut exited) = exited {
+                    exited.wait_for(|reaped| *reaped).await.is_ok()
+                } else {
+                    false
+                }
+            };
+            if let Ok(reaped) = tokio::time::timeout(Duration::from_millis(400), early).await {
+                let error = if reaped {
+                    PrivateFailure("the agent exited during migration startup").into()
+                } else {
+                    uncertain("the migration terminal disconnected before startup was confirmed")
+                };
+                result = Ok(Err(error));
+            }
+        }
         if let Some(mut child) = child {
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -3267,8 +3307,7 @@ async fn execute_signed_operation(
         authz::envelope::Operation::MigrationImport { input } => {
             let (dir, op, input) = (host.dir.clone(), op.clone(), input.clone());
             tokio::task::spawn_blocking(move || {
-                authz::dispatch::begin(&dir, &op)?;
-                super::migration::import(&dir, &op.kid, &input).map(|done| {
+                super::migration::import_signed(&dir, &op, &input).map(|done| {
                     if done {
                         "copied".to_owned()
                     } else {
@@ -3519,6 +3558,11 @@ async fn execute_signed_operation(
                 let message = error
                     .downcast_ref::<PrivateFailure>()
                     .map(ToString::to_string)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<super::migration::StartFailure>()
+                            .map(ToString::to_string)
+                    })
                     .or_else(|| {
                         error
                             .downcast_ref::<MissingAgent>()
@@ -4770,6 +4814,40 @@ async fn reopen_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()
 }
 
 async fn reopen_prepared(
+    host: &Host,
+    store: authz::store::Store,
+    settings: super::settings::Settings,
+    session: authz::sessions::LocalSession,
+) -> Result<()> {
+    let pending = store.pending_migration(&session.session_id)?;
+    let id = session.session_id.clone();
+    let agent = session.agent;
+    let result = launch_reopen(host, store, settings, session).await;
+    if pending {
+        match &result {
+            Ok(()) => {
+                authz::store::Store::open(&host.dir)?.confirm_migration(&id)?;
+                eprintln!(
+                    "Migration destination={id} agent={} outcome=started",
+                    agent.as_str()
+                );
+            }
+            Err(error) => eprintln!(
+                "Migration destination={id} agent={} outcome={} reason={:?}",
+                agent.as_str(),
+                if authz::dispatch::is_uncertain(error) {
+                    "uncertain"
+                } else {
+                    "start_failed"
+                },
+                error.to_string(),
+            ),
+        }
+    }
+    result
+}
+
+async fn launch_reopen(
     host: &Host,
     store: authz::store::Store,
     settings: super::settings::Settings,

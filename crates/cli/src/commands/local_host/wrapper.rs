@@ -545,6 +545,7 @@ async fn run_with(
     // injecting cmux's additional config can move them out of the shared Codex
     // daemon and leave their existing thread writer locked in that daemon.
     let mut command = agent_command(&launch);
+    command.env_remove(super::migration::START_DIAGNOSTIC);
     let mut args = launch.command[1..].to_vec();
     let _codex_binding = super::codex::prepare(dir, &launch, &mut args, server)?;
     super::super::claude_channel::prepare(&launch.command[0], &mut args, server)?;

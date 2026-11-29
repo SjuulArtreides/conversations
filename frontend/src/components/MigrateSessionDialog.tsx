@@ -205,7 +205,7 @@ export function MigrateSessionDialog({
               onClick={() => onOpenChange(false)}
               className="text-sm underline"
             >
-              Open destination session
+              {canRetryStart ? "Open migrated copy" : "Check destination"}
             </Link>
           )}
           <div className="flex justify-end gap-2">

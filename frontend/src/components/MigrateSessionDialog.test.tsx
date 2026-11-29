@@ -108,7 +108,7 @@ it("shows the destination error and retries the same copy", async () => {
   );
   expect(await screen.findByRole("alert")).toHaveTextContent("The session was copied, but could not resume: offline");
   expect(
-    screen.getByRole("link", { name: "Open destination session" }),
+    screen.getByRole("link", { name: "Open migrated copy" }),
   ).toHaveAttribute("href", "/private/saved?host=target");
   await userEvent.click(screen.getByRole("button", { name: "Retry start" }));
   await waitFor(() => expect(close).toHaveBeenCalledWith(false));

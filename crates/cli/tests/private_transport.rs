@@ -331,13 +331,19 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
     let dir = root.join("static");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/lib");
-    for module in ["hostAuth", "hostStatements", "types", "privateChannel"] {
+    for module in [
+        "hostAuth",
+        "hostStatements",
+        "types",
+        "privateChannel",
+        "sessionMigration",
+    ] {
         let source = lib.join(format!("{module}.ts"));
         let output = Command::new(node)
             .args([
                 "--input-type=module",
                 "-e",
-                "import { stripTypeScriptTypes } from 'node:module'; import { readFileSync } from 'node:fs'; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1], 'utf8'), { mode: 'strip' }));",
+                "import { stripTypeScriptTypes } from 'node:module'; import { readFileSync } from 'node:fs'; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1], 'utf8'), { mode: 'transform' }));",
             ])
             .arg(&source)
             .output()
@@ -348,7 +354,7 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
             String::from_utf8_lossy(&output.stderr)
         );
         let mut js = String::from_utf8(output.stdout).unwrap();
-        for import in ["hostAuth", "hostStatements", "types"] {
+        for import in ["hostAuth", "hostStatements", "types", "hostControl"] {
             js = js.replace(
                 &format!("from \"./{import}\""),
                 &format!("from \"./{import}.js\""),
@@ -357,10 +363,34 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
         std::fs::write(dir.join("lib").join(format!("{module}.js")), js).unwrap();
     }
     std::fs::write(
+        dir.join("lib/hostControl.js"),
+        r#"
+export class HostControlError extends Error {}
+const delay = () => window.pt.migrationDelay ? new Promise(resolve => setTimeout(resolve, window.pt.migrationDelay)) : Promise.resolve();
+async function operation(host, op, session, args) {
+  await delay();
+  const result = await window.pt.channels[host].operation(op, session, args);
+  await delay();
+  if (result.status !== "executed") throw Error(JSON.stringify(result));
+  return result;
+}
+export const hostControl = {
+  migrationWindow: async host => window.pt.legacyMigration ? 1 : window.pt.channels[host].migrationWindow ?? 1,
+  exportSessionChunk: async (host, session, transfer, offset) =>
+    (await operation(host, "migration.export", session, {session, transfer, offset})).body,
+  importSessionChunk: async (host, args) =>
+    (await operation(host, "migration.import", "host", args)).detail === "copied",
+  reopenSession: () => {},
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
         dir.join("harness.js"),
         r#"
 import * as channel from "./lib/privateChannel.js";
 import * as auth from "./lib/hostAuth.js";
+import { migrateSession } from "./lib/sessionMigration.js";
 const keys = {};
 const channels = {};
 // Extra synthetic browser keys, made the same way the production key is.
@@ -375,7 +405,7 @@ async function mainKey() {
   keys.main = await auth.loadBrowserKey();
   return { kid: keys.main.kid, public: auth.toBase64(keys.main.publicRaw) };
 }
-window.pt = { channel, auth, keys, channels, extraKey, mainKey, host: null };
+window.pt = { migrateSession, channel, auth, keys, channels, extraKey, mainKey, host: null };
 "#,
     )
     .unwrap();
@@ -1432,7 +1462,11 @@ async fn migration_copies_one_small_session_from_large_history() {
         (
             "target",
             &target,
-            vec!["session.start".into(), "session.reopen".into()],
+            vec![
+                "session.start".into(),
+                "session.reopen".into(),
+                "history.read".into(),
+            ],
         ),
     ] {
         let key = browser
@@ -1458,15 +1492,23 @@ async fn migration_copies_one_small_session_from_large_history() {
         .open(&transcript)
         .unwrap();
     use std::io::Write;
-    writeln!(
-        file,
-        "{}",
-        json!({
-            "type":"user","uuid":"migration-fixture","sessionId":SESSION,
-            "cwd":source.work,"message":{"role":"user","content":TRANSCRIPT_MARK.repeat(10_000)}
-        })
-    )
-    .unwrap();
+    let large = std::env::var_os("CONVERSATIONS_TEST_MIGRATION_LARGE").is_some();
+    let legacy = std::env::var_os("CONVERSATIONS_TEST_MIGRATION_LEGACY").is_some();
+    let delay = std::env::var("CONVERSATIONS_TEST_MIGRATION_DELAY")
+        .map_or(80, |value| value.parse::<u64>().unwrap());
+    let records = if large { 91 } else { 1 };
+    let content = TRANSCRIPT_MARK.repeat(10_000);
+    for index in 0..records {
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type":"user","uuid":format!("migration-fixture-{index}"),"sessionId":SESSION,
+                "cwd":source.work,"message":{"role":"user","content":content}
+            })
+        )
+        .unwrap();
+    }
     drop(file);
 
     let path = source.runtime.join("history.db");
@@ -1488,46 +1530,44 @@ async fn migration_copies_one_small_session_from_large_history() {
     let metrics = browser
         .run(&format!(
             r#"
-        const transfer = crypto.randomUUID();
-        const check = result => {{
-            if (result.status !== 'executed') throw Error(JSON.stringify(result));
-            return result;
-        }};
-        let offset = 0;
-        const began = performance.now();
-        const read = offset => pt.channels.source.operation('migration.export', {SESSION:?},
-            {{session:{SESSION:?}, transfer, offset}}).then(check);
-        let pending = read(offset);
-        let first, finalImport, copy;
-        while (pending) {{
-            const {{body}} = await pending;
-            first ??= performance.now() - began;
-            pending = body.next === null ? null : read(body.next);
-            const importing = performance.now();
-            check(await pt.channels.target.operation('migration.import', 'host', {{
-                transfer, destination:{SESSION_B:?}, cwd:{:?},
-                manifest:body.manifest, offset, b64:body.b64
-            }}));
-            offset = body.next;
-            if (!pending) {{
-                finalImport = performance.now() - importing;
-                copy = importing - began;
-            }}
+        pt.migrationDelay = {delay};
+        pt.legacyMigration = {legacy};
+        let active = 0, maxActive = 0, exports = 0, imports = 0;
+        for (const [host, channel] of Object.entries(pt.channels)) {{
+            const operation = channel.operation;
+            channel.operation = async (...args) => {{
+                if (host === 'source') exports++; else imports++;
+                maxActive = Math.max(maxActive, ++active);
+                try {{ return await operation(...args); }} finally {{ active--; }}
+            }};
         }}
-        return {{first, copy, finalImport}};
+        const began = performance.now();
+        const destination = await pt.migrateSession({{
+            sourceHost: 'source', sourceSession: {SESSION:?},
+            destinationHost: 'target', cwd: {:?},
+        }});
+        return {{destination, exports, imports, maxActive, elapsed: performance.now()-began}};
     "#,
             target.work.to_string_lossy()
         ))
         .await;
-    eprintln!("Migration loopback phase timings (milliseconds): {metrics}");
-    let copy = metrics["copy"]
-        .as_f64()
-        .unwrap_or_else(|| panic!("{metrics}"));
-    let import = metrics["finalImport"].as_f64().unwrap();
-    assert!(
-        copy + import < 500.0,
-        "copy and import exceeded 500 ms: {metrics}"
+    assert!(metrics.get("error").is_none(), "{metrics}");
+    let destination = metrics["destination"].as_str().unwrap();
+    let chunks = std::fs::metadata(&transcript)
+        .unwrap()
+        .len()
+        .div_ceil(6 * 1024);
+    eprintln!(
+        "Migration timing with {delay} ms each way, legacy={legacy} (milliseconds): {metrics}"
     );
+    assert_eq!(metrics["exports"], chunks);
+    assert_eq!(metrics["imports"], chunks);
+    if !legacy {
+        let concurrent = metrics["maxActive"].as_u64().unwrap();
+        assert!((5..=96).contains(&concurrent), "{metrics}");
+    }
+    let ceiling = if large { 85_000.0 } else { 8_000.0 };
+    assert!(metrics["elapsed"].as_f64().unwrap() < ceiling, "{metrics}");
 
     // A failed reopen must report the real host reason. Putting the binary
     // back must let a fresh signed reopen start the same imported identity.
@@ -1535,7 +1575,7 @@ async fn migration_copies_one_small_session_from_large_history() {
     let hidden = binary.with_extension("hidden");
     std::fs::rename(&binary, &hidden).unwrap();
     let reopen = format!(
-        "const t=performance.now(); const result=await pt.channels.target.operation('session.reopen', {SESSION_B:?}, {{session:{SESSION_B:?}}}); return {{result, ms:performance.now()-t}};"
+        "const t=performance.now(); const result=await pt.channels.target.operation('session.reopen', {destination:?}, {{session:{destination:?}}}); return {{result, ms:performance.now()-t}};"
     );
     let refused = browser.run(&reopen).await;
     assert_eq!(refused["result"]["status"], "failed", "{refused}");
@@ -1547,9 +1587,40 @@ async fn migration_copies_one_small_session_from_large_history() {
         "{refused}"
     );
     assert!(!target.stubs.join("claude.runs").exists());
+    std::fs::write(&binary, "#!/bin/sh\nsleep 0.08\nexit 2\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let exited = browser.run(&reopen).await;
+    assert_eq!(exited["result"]["status"], "failed", "{exited}");
+    assert!(
+        exited["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("exited"),
+        "{exited}"
+    );
+    let list =
+        "const response = await pt.channels.target.sessionsList(); return response.body.sessions;";
+    let listed = browser.run(list).await;
+    let pending = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == destination)
+        .unwrap();
+    assert_eq!(pending["resume_mode"], "migration_pending");
+    assert_eq!(pending["running"], false);
     std::fs::rename(&hidden, &binary).unwrap();
     let resumed = browser.run(&reopen).await;
     assert_eq!(resumed["result"]["status"], "executed", "{resumed}");
+    let listed = browser.run(list).await;
+    let running = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == destination)
+        .unwrap();
+    assert_eq!(running["resume_mode"], "native");
+    assert_eq!(running["running"], true);
     eprintln!("Migration agent startup (milliseconds): {}", resumed["ms"]);
     assert_eq!(
         central.recorded.containing(TRANSCRIPT_MARK),
@@ -1566,7 +1637,16 @@ async fn migration_copies_one_small_session_from_large_history() {
         .join(target.work.to_string_lossy().replace(['.', '/'], "-"))
         .join(format!("{SESSION}.jsonl"));
     let imported = std::fs::read_to_string(&destination_transcript).unwrap();
-    assert!(imported.contains("migration-fixture"));
+    let copied: Vec<Value> = imported
+        .lines()
+        .filter(|line| line.contains("migration-fixture-"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(copied.len(), records);
+    for (index, row) in copied.iter().enumerate() {
+        assert_eq!(row["uuid"], format!("migration-fixture-{index}"));
+        assert_eq!(row["message"]["content"].as_str(), Some(content.as_str()));
+    }
     assert!(imported.contains(target.work.to_str().unwrap()));
     std::fs::write(target.stubs.join(format!("mutate.{SESSION}")), b"1").unwrap();
     wait("destination stub to extend the imported history", || {

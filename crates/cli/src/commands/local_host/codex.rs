@@ -407,6 +407,14 @@ fn rpc(ws: &mut WebSocket<UnixStream>, id: u64, method: &str, params: Value) -> 
             let reply: Value = serde_json::from_str(&text)?;
             if reply["id"] == id && reply.get("method").is_none() {
                 if let Some(error) = reply.get("error") {
+                    if method == "thread/resume" {
+                        return Err(super::migration::StartFailure::new(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused to resume the thread"),
+                        )
+                        .into());
+                    }
                     bail!("Codex {method}: {error}");
                 }
                 return Ok(reply["result"].clone());

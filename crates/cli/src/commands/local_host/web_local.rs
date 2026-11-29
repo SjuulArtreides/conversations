@@ -17,6 +17,8 @@ pub(super) struct Page {
     readiness: bool,
     #[serde(default)]
     terminal_fit: bool,
+    #[serde(default)]
+    migration_status: bool,
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -53,6 +55,15 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                         session_id: rec.source_session,
                     }
                 });
+                let pending = store.pending_migration(&row.session_id)?;
+                let title = if pending && !page.migration_status {
+                    Some(format!(
+                        "Migrated copy (not started): {}",
+                        summary.title.as_deref().unwrap_or("Untitled")
+                    ))
+                } else {
+                    summary.title
+                };
                 Ok(SessionEntry {
                     readiness: page
                         .readiness
@@ -73,14 +84,18 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                                 .map(|(_, _, headless)| *headless)
                         })
                         .flatten(),
-                    running: running.contains(&row.session_id),
+                    running: !pending && running.contains(&row.session_id),
                     reopenable: Some(store.can_reopen_import(&row.session_id)?),
-                    resume_mode: store.import_resume_mode(&row.session_id)?,
+                    resume_mode: if pending && page.migration_status {
+                        Some("migration_pending".into())
+                    } else {
+                        store.import_resume_mode(&row.session_id)?
+                    },
                     prs: history.listed_prs(&row.session_id)?,
                     id: row.session_id,
                     agent: row.agent,
                     cwd: row.cwd,
-                    title: summary.title,
+                    title,
                     messages: summary.messages,
                     last_activity: summary
                         .last_updated

@@ -156,16 +156,48 @@ impl Store {
 
     /// Only explicit local import creates these records; it never changes an existing binding.
     pub fn insert_imported_session(&mut self, session: &LocalSession, mode: &str) -> Result<bool> {
+        self.session_transaction(|store| store.insert_imported_session_row(session, mode))
+    }
+
+    pub(in super::super) fn insert_migrated_session(
+        &mut self,
+        session: &LocalSession,
+    ) -> Result<bool> {
         self.session_transaction(|store| {
-            if !store.insert_session(session, "adopted")? {
+            if !store.insert_imported_session_row(session, "native")? {
                 return Ok(false);
             }
             store.conn.execute(
-                "INSERT INTO remote_imports(session_id,resume_mode) VALUES(?1,?2)",
-                params![session.session_id, mode],
+                "INSERT INTO pending_migrations(session_id) VALUES(?1)",
+                [&session.session_id],
             )?;
             Ok(true)
         })
+    }
+
+    fn insert_imported_session_row(&mut self, session: &LocalSession, mode: &str) -> Result<bool> {
+        if !self.insert_session(session, "adopted")? {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO remote_imports(session_id,resume_mode) VALUES(?1,?2)",
+            params![session.session_id, mode],
+        )?;
+        Ok(true)
+    }
+
+    pub(in super::super) fn pending_migration(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_migrations WHERE session_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(in super::super) fn confirm_migration(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM pending_migrations WHERE session_id=?1", [id])?;
+        Ok(())
     }
 
     pub fn import_resume_mode(&self, id: &str) -> Result<Option<String>> {

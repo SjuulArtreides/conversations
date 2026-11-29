@@ -1073,6 +1073,9 @@ export async function pairMachine(
 }
 
 export const hostControl = {
+  migrationWindow(hostId: string) {
+    return withPrivateChannel(hostOrActive(hostId), async (channel) => channel.migrationWindow ?? 1, true);
+  },
   async startupFolder(hostId: string) {
     const result = await withPrivateChannel(
       hostId,

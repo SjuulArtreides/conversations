@@ -57,9 +57,9 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const PEER_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// Requests waiting behind the one being handled; more closes the channel.
-const MAX_QUEUED: usize = 4;
+const MAX_QUEUED: usize = 48;
 /// Unsent reply bytes the channel may hold before it is closed as stuck.
-const MAX_BUFFERED: usize = 256 * 1024;
+const MAX_BUFFERED: usize = 768 * 1024;
 /// Room for the statement envelope around a history page.
 const PAGE_BYTES: usize = MAX_REPLY_PAYLOAD - 4 * 1024;
 
@@ -237,6 +237,8 @@ pub(super) async fn offer(host: &Arc<Host>, p: &str, s: &str, k: &str, sdp: Stri
             return refused("the host could not set up the connection");
         }
     };
+    // The SDP hash in the signed answer also authenticates this capability.
+    let answer = format!("{answer}a=x-conversations-migration-window:{MAX_QUEUED}\r\n");
     let dir = host.dir.clone();
     let statement = {
         let (offer, answer, local) = (offer.clone(), answer.clone(), local.clone());
@@ -403,7 +405,7 @@ struct Subscription {
 }
 
 /// Withheld frames while the connection has this many unsent bytes.
-const TERMINAL_BACKLOG: usize = MAX_BUFFERED / 2;
+const TERMINAL_BACKLOG: usize = 128 * 1024;
 
 /// Include the next piece: terminal data leaves the upper half for replies.
 fn room_for_terminal_piece(buffered: usize, next_piece: usize) -> bool {
@@ -1846,6 +1848,7 @@ fn answer_read(
             after,
             limit,
             running_only,
+            migration_status,
             paired_source,
             include_paired_origin,
             terminal_fit,
@@ -1873,6 +1876,16 @@ fn answer_read(
                 } else {
                     None
                 };
+                let pending =
+                    paired_source.is_none() && store.pending_migration(&row.session_id)?;
+                let title = if pending && !migration_status {
+                    Some(format!(
+                        "Migrated copy (not started): {}",
+                        summary.title.as_deref().unwrap_or("Untitled")
+                    ))
+                } else {
+                    summary.title
+                };
                 sessions.push(SessionEntry {
                     readiness: None,
                     headless: None,
@@ -1881,13 +1894,15 @@ fn answer_read(
                     } else {
                         None
                     },
-                    running: running.contains(&row.session_id),
+                    running: !pending && running.contains(&row.session_id),
                     reopenable: if paired_source.is_none() {
                         Some(store.can_reopen_import(&row.session_id)?)
                     } else {
                         None
                     },
-                    resume_mode: if paired_source.is_none() {
+                    resume_mode: if pending && *migration_status {
+                        Some("migration_pending".into())
+                    } else if paired_source.is_none() {
                         store.import_resume_mode(&row.session_id)?
                     } else {
                         None
@@ -1900,7 +1915,7 @@ fn answer_read(
                     id: row.session_id,
                     agent: row.agent,
                     cwd: row.cwd,
-                    title: summary.title.map(|t| cut_utf8(&t, MAX_LIST_TITLE)),
+                    title: title.map(|t| cut_utf8(&t, MAX_LIST_TITLE)),
                     messages: summary.messages,
                     last_activity: summary
                         .last_updated
