@@ -645,7 +645,7 @@ export function LiveTerminal({
   // a frame after entering fullscreen, when the closure value would still say
   // "windowed". Never touches zoom: the two scaling modes stay independent.
   const postFittedGrid = React.useCallback(
-    (quiet = false) => {
+    (quiet = false, growOnly = false) => {
       const term = termRef.current;
       const outer = outerRef.current;
       const screen = screenRef.current;
@@ -692,6 +692,14 @@ export function LiveTerminal({
           toast(
             `Terminal already fits this screen at ${grid.cols}×${grid.rows}.`,
           );
+        return true;
+      }
+      // Grow-only: never SHRINK a session someone else may be viewing larger.
+      // The auto-fit on first open uses this so a phone (or any smaller viewer)
+      // opening a session already sized for a desktop does not clobber the
+      // desktop's grid; we only post when the proposed grid is at least as big
+      // in BOTH axes AND strictly bigger in at least one.
+      if (growOnly && (grid.cols < dims.cols || grid.rows < dims.rows)) {
         return true;
       }
 
@@ -774,16 +782,33 @@ export function LiveTerminal({
   }, [cancelPendingFit, postFittedGrid, setFullscreen]);
 
   const autoFitIdRef = React.useRef<string | null>(null);
+  // A viewer who can type is also allowed to ask the host for a grid size — the
+  // same gate `session.resize` is checked against on the host (see the capability
+  // list in `authz/envelope.rs`). Read-only viewers never auto-fit.
+  const canAutoFit =
+    active && !loading && (viewerIsAuthor || viewerCanWrite) && cliAttached;
   React.useEffect(() => {
-    if (!fitNewSession || !active || loading || autoFitIdRef.current === id)
-      return;
-    // New sessions opened from the browser should start at the viewer's grid.
+    if (!canAutoFit || autoFitIdRef.current === id) return;
+    // A browser-opened session should fit the screen it is viewed on. Two
+    // paths reach here:
+    //   - The viewer clicked "New session" (`fitNewSession` carries the fresh
+    //     id). That session has no other viewers yet, so we fit EXACTLY —
+    //     growing or shrinking from the default 80x24 to this viewer's space.
+    //   - Any other first open: handoff that landed headless, reopen, sharee
+    //     joining, tab restored. The session may already be sized for another
+    //     viewer, so we GROW ONLY — if the proposed grid is smaller in either
+    //     axis we leave it alone (a phone opening a desktop session must not
+    //     shrink it; two viewers must not fight by alternately resizing). The
+    //     wrapper's own "browser override" rule (see wrapper.rs) still lets a
+    //     fresh local SIGWINCH override the browser.
+    const exactFit = fitNewSession;
     // Wait for replay and layout, and use fullscreen before measuring on touch.
-    if (isTouchDevice() && !fullscreenRef.current) setFullscreen(true);
+    if (exactFit && isTouchDevice() && !fullscreenRef.current)
+      setFullscreen(true);
     let frame: number;
     let attempts = 0;
     const fitWhenMeasured = () => {
-      if (postFittedGrid(true)) {
+      if (postFittedGrid(true, !exactFit)) {
         autoFitIdRef.current = id;
       } else if (++attempts < 10) {
         frame = requestAnimationFrame(fitWhenMeasured);
@@ -795,7 +820,7 @@ export function LiveTerminal({
     return () => {
       cancelAnimationFrame(frame);
     };
-  }, [id, fitNewSession, active, loading, postFittedGrid, setFullscreen]);
+  }, [id, canAutoFit, fitNewSession, postFittedGrid, setFullscreen]);
 
   // The viewer's saved inline-code colour (per-user setting), used by the
   // Slack-friendly copy handler. Shared cache key with Settings / HostActions.

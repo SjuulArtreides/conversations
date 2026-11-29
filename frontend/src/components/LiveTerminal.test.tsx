@@ -4113,6 +4113,287 @@ describe("LiveTerminal", () => {
   });
 });
 
+describe("LiveTerminal first-open auto-fit", () => {
+  // Proves the behaviour the screenshot in the bug report lacked: a session
+  // the browser just opened must grow to the screen it is viewed on. Each
+  // test proves one property of the rule and is designed to FAIL if that
+  // property is broken (see each note for what change would break it).
+
+  it("grows a headless (e.g. handoff) session to fit the viewer's space on first open", async () => {
+    // Sessions started by an MCP handoff or reopened from another device land
+    // at the default 80x24; `fitNewSession` navigation state is never set. A
+    // regression that again gated auto-fit on that state (as the first fix
+    // did, see PR #200) would break this test: the resize would never fire.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-handoff",
+              agent: "claude",
+              cwd: "/work",
+              title: "Handoff from Conversations session: …",
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-handoff"
+          viewerCanWrite
+        />,
+        { route: "/private/sess-handoff" },
+      );
+      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
+      await waitFor(() => expect(mockWrite).toHaveBeenCalled());
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 8 && !mockResizeLive.mock.calls.length; i++) {
+        act(() => clock.advance());
+      }
+      // 80x24 rendered at 640x384 with a 13px font projects to 100x47 at the
+      // desktop base font inside the 800x600 windowed viewport (height is the
+      // layout viewport, not `clientHeight`, when not fullscreen).
+      await waitFor(() =>
+        expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith(
+          "sess-handoff",
+          100,
+          47,
+        ),
+      );
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not auto-fit for a read-only viewer", async () => {
+    // The host rejects `session.resize` without a `session.write` grant (see
+    // authz/envelope.rs), so a read-only viewer must not post one. Dropping
+    // the `(viewerIsAuthor || viewerCanWrite)` gate would break this test:
+    // the read-only viewer would send a resize the host would refuse.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-readonly",
+              agent: "claude",
+              cwd: "/work",
+              title: null,
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-readonly"
+        />,
+        { route: "/private/sess-readonly" },
+      );
+      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 8; i++) act(() => clock.advance());
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not shrink a session that is already larger than the viewer's space", async () => {
+    // A phone opening a session already sized for a desktop must not clobber
+    // the desktop's grid. Dropping the grow-only check from `postFittedGrid`
+    // would break this test: the phone would post a resize that shrinks it.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-big",
+              agent: "claude",
+              cwd: "/work",
+              title: null,
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-big"
+          viewerCanWrite
+        />,
+        { route: "/private/sess-big" },
+      );
+      // 200x60 source grid, rendered 1600x960 at the 13px base font
+      // (8x16 px cells). The 400x700 viewport fits 50 cols × 43 rows at the
+      // same cell size — shrinks cols.
+      measureTerminal({
+        viewportWidth: 400,
+        viewportHeight: 700,
+        renderedWidth: 1600,
+        renderedHeight: 960,
+      });
+      act(() => capturedHandlers?.onFrame(200, 60, new Uint8Array([72, 105])));
+      await waitFor(() => expect(mockWrite).toHaveBeenCalled());
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 8; i++) act(() => clock.advance());
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not auto-fit when no CLI host is attached", async () => {
+    // A detached session cannot act on resize; don't send a request only to
+    // be refused. Dropping the `cliAttached` gate would break this test: the
+    // auto-fit would fire and hit the "no CLI host" rejection path.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-detached",
+              agent: "claude",
+              cwd: "/work",
+              title: null,
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-detached"
+          viewerCanWrite
+          cliAttached={false}
+        />,
+        { route: "/private/sess-detached" },
+      );
+      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 8; i++) act(() => clock.advance());
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not post a grid resize when the window resizes", async () => {
+    // A desktop drag that stretches the window rescales the font via
+    // ResizeObserver but must NOT fan out as host-bound grid resize messages.
+    // Calling `postFittedGrid` from the window-resize listener would break
+    // this test: 20 `resize` events would produce 20 host requests.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-window-resize",
+              agent: "claude",
+              cwd: "/work",
+              title: null,
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-window-resize"
+          viewerCanWrite
+        />,
+        { route: "/private/sess-window-resize" },
+      );
+      measureTerminal({ viewportWidth: 800, viewportHeight: 600 });
+      act(() => capturedHandlers?.onFrame(80, 24, new Uint8Array([72, 105])));
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      // Let the single first-open auto-fit settle.
+      for (let i = 0; i < 8 && !mockResizeLive.mock.calls.length; i++) {
+        act(() => clock.advance());
+      }
+      await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+      act(() => capturedHandlers?.onFrame(100, 47, new Uint8Array([33])));
+
+      for (let i = 0; i < 20; i++) {
+        act(() => {
+          window.dispatchEvent(new Event("resize"));
+        });
+        act(() => clock.advance());
+      }
+      expect(mockResizeLive).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not auto-fit a second viewer at the same size the session already has", async () => {
+    // Once viewer A has grown a session to 100×47 on this viewport, a second
+    // viewer B opening at the same dimensions must NOT send a second resize
+    // — the "already fits" short-circuit in `postFittedGrid` protects this.
+    // A regression that recomputed and re-posted on every open would break
+    // this test with a second call.
+    const clock = installAnimationFrameClock();
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={[
+            {
+              id: "sess-settled",
+              agent: "claude",
+              cwd: "/work",
+              title: null,
+              messages: 1,
+              last_activity: null,
+              running: true,
+            },
+          ]}
+          id="sess-settled"
+          viewerCanWrite
+        />,
+        { route: "/private/sess-settled" },
+      );
+      // Session dims already match what the 800×600 viewport projects at 13px
+      // (100 cols × 47 rows). Render metrics chosen so cell size stays 8×16.
+      measureTerminal({
+        viewportWidth: 800,
+        viewportHeight: 600,
+        renderedWidth: 800,
+        renderedHeight: 752,
+      });
+      act(() => capturedHandlers?.onFrame(100, 47, new Uint8Array([72, 105])));
+      await waitFor(() => expect(mockWrite).toHaveBeenCalled());
+      act(() => capturedHandlers?.onReplayComplete?.());
+      await waitFor(() =>
+        expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument(),
+      );
+      for (let i = 0; i < 8; i++) act(() => clock.advance());
+      expect(mockResizeLive).not.toHaveBeenCalled();
+    } finally {
+      clock.restore();
+    }
+  });
+});
+
 // Touch-device behaviour is gated on `navigator.maxTouchPoints`; drive it here.
 describe("LiveTerminal (touch device)", () => {
   let original: PropertyDescriptor | undefined;
@@ -6141,6 +6422,10 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
+    // First-open auto-fit fires once; let it settle before the test's own
+    // explicit resize.
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+    mockResizeLive.mockClear();
     const answer = deferResize();
 
     await fitGridFromMenu();
@@ -6184,6 +6469,10 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
+    // First-open auto-fit fires once at this grid; let it settle before the
+    // test drives its own explicit resize so the two don't race.
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+    mockResizeLive.mockClear();
     const answer = deferResize();
 
     await fitGridFromMenu();
@@ -6227,6 +6516,10 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
+    // First-open auto-fit fires once; let it settle before the test's own
+    // explicit resizes.
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+    mockResizeLive.mockClear();
     let failFirst: (err: Error) => void = () => {};
     mockResizeLive.mockImplementationOnce(
       () => new Promise((_resolve, reject) => (failFirst = reject)),
@@ -6271,6 +6564,10 @@ describe("LiveTerminal scaling controls", () => {
     );
     act(() => capturedHandlers?.onFrame(80, 24, makeBytes([72])));
     measureTerminal({ viewportWidth: 1000, viewportHeight: 0 });
+    // First-open auto-fit fires once; let it settle before the test's own
+    // explicit resizes.
+    await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
+    mockResizeLive.mockClear();
     const answerFirst = deferResize();
     await fitGridFromMenu();
     await waitFor(() => expect(mockResizeLive).toHaveBeenCalledTimes(1));
