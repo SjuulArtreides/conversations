@@ -4242,6 +4242,12 @@ async fn reply_signed(
 }
 
 async fn end_signed(host: &Host, op: &authz::envelope::Verified, session: &str) -> Result<()> {
+    if matches!(op.op, authz::envelope::Operation::PairedAgentEnd { .. }) {
+        super::private_peer::test_hooks::pause_at_barrier(
+            "CONVERSATIONS_TEST_AFTER_PAIRED_ADMISSION",
+        )
+        .await?;
+    }
     ensure!(
         host.sessions.lock().unwrap().contains_key(session),
         PrivateFailure("session is not running on this host")
@@ -4331,6 +4337,8 @@ async fn start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()>
 /// directly (never through a browser delegation), and `admit` refuses a repeat
 /// of a start that already took effect for the same child session UUID.
 async fn paired_start_signed(host: &Host, op: &authz::envelope::Verified) -> Result<()> {
+    super::private_peer::test_hooks::pause_at_barrier("CONVERSATIONS_TEST_AFTER_PAIRED_ADMISSION")
+        .await?;
     use authz::envelope::Operation;
     use conversations_core::{AgentKind, AgentLauncher};
     let Operation::PairedAgentStart {

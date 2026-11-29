@@ -467,6 +467,61 @@ async fn mixed_paired_messaging_versions() {
     }
 }
 
+/// Use an actual released host with pairing and no paired start/end operations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires CONVERSATIONS_TEST_080_BIN (a released 0.80.0 host)"]
+async fn mixed_paired_start_and_end_with_released_080() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    b.binary =
+        std::fs::canonicalize(std::env::var_os("CONVERSATIONS_TEST_080_BIN").unwrap()).unwrap();
+    let version = b.command().arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    assert_eq!(version.split_whitespace().nth(1), Some("0.80.0"));
+    a.start().await;
+    b.start().await;
+    a.start_session(S).await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let start = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "write a poem",
+                "agent": "claude",
+                "machine": b_id,
+                "idempotency_key": "older-target",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(start.contains("update its Conversations host"), "{start}");
+
+    // The rejected start still has a source routing row. The end must reach
+    // the old host through the same private channel and explain the upgrade.
+    let child: String = rusqlite::Connection::open(a.runtime.join("authz.db"))
+        .unwrap()
+        .query_row(
+            "SELECT child_session_id FROM paired_start_sends WHERE source_session=?1 AND idem='older-target'",
+            [S],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let end = mcp
+        .tool("sessions_end", json!({"session_id": child}))
+        .await
+        .unwrap_err();
+    assert!(end.contains("update its Conversations host"), "{end}");
+    assert!(!b.stubs.join("claude.runs").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_agent_messages_cross_only_the_private_channel_and_are_typed_once() {
     journey(Mode::Direct, None).await;
@@ -816,7 +871,13 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
     let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
     a.start().await;
-    b.start().await;
+    let admitted_barrier = root.join("admitted");
+    std::fs::create_dir(&admitted_barrier).unwrap();
+    b.start_with_env(&[(
+        "CONVERSATIONS_TEST_AFTER_PAIRED_ADMISSION",
+        &admitted_barrier,
+    )])
+    .await;
     a.start_session(S).await;
     let (a_id, b_id) = (a.id(), b.id());
     let (a_key, _) = a.agent_key();
@@ -1335,6 +1396,29 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     };
     assert!(child_alive(), "the child was not running before the end");
 
+    let hold = admitted_barrier.join("hold");
+    let ready = admitted_barrier.join("ready");
+    std::fs::write(&hold, b"hold").unwrap();
+    let (target_guest_end, ()) = tokio::join!(
+        mcp.tool("sessions_end", json!({"session_id": child})),
+        async {
+            wait_until("target admitted the end", 8, || ready.exists()).await;
+            b.authz_sql(&grant_guest.replace(S, &child));
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&hold).unwrap();
+        }
+    );
+    let target_guest_end = target_guest_end.unwrap_err();
+    assert!(
+        target_guest_end.contains("recipient session allows guest typing"),
+        "{target_guest_end}"
+    );
+    assert!(
+        child_alive(),
+        "the target delivered an end after adding a guest writer"
+    );
+    b.authz_sql(remove_guest);
+
     // 7. sessions_end on a paired-started child routes to the target over the
     // private channel. The target records a journal entry for the signed
     // end; a session this source never started is refused.
@@ -1380,8 +1464,37 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
     c.start().await;
     let c_id = c.id();
+    let (c_key, _) = c.agent_key();
+    b.cli(&[
+        "credential",
+        "add",
+        "--kind",
+        "owner",
+        "--alg",
+        "ed25519",
+        "--public-key",
+        &c_key,
+        "--label",
+        "independent third-machine grants",
+        "--grant",
+        "session.start",
+        "--grant",
+        "session.write",
+    ]);
+    *central.hostile.blocked_relay.lock().unwrap() = Some(b_id.clone());
     a.cli(&["machine", "pair", &c_id]);
     c.cli(&["machine", "pair", &a_id]);
+    c.cli(&["machine", "pair", &b_id]);
+    *central.hostile.blocked_relay.lock().unwrap() = None;
+    assert_eq!(c.authz_count(&format!(
+        "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id IN ('{a_id}', '{b_id}')"
+    )), 2);
+    assert_eq!(
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM paired_machines WHERE unpaired_at IS NULL AND host_id='{c_id}'"
+        )),
+        0
+    );
     let other_target = mcp
         .tool(
             "sessions_handoff",
@@ -1401,11 +1514,88 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
     assert!(!c.stubs.join("claude.runs").exists());
 
+    c.start_session(T).await;
+    let mut third_machine = c.mcp(T, false, &[]).await;
+    let third_start = third_machine
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "the target did not pair this machine",
+                "idempotency_key": "third-machine-denied",
+                "machine": b_id,
+                "agent": "claude",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        third_start.contains("only a currently paired machine"),
+        "{third_start}"
+    );
+    // Supply just the routing record a source would use, leaving the end
+    // decision to B for a genuine child started by A.
+    c.authz_sql(&format!(
+        "UPDATE paired_start_sends SET child_session_id='{concurrent_id}'
+         WHERE source_session='{T}' AND idem='third-machine-denied'"
+    ));
+    let third_end = third_machine
+        .tool(
+            "sessions_end",
+            json!({
+                "session_id": concurrent_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        third_end.contains("only a currently paired machine"),
+        "{third_end}"
+    );
+    assert!(!b
+        .stubs
+        .join(format!("claude.done.{concurrent_id}"))
+        .exists());
+
     // 8. Unpair on B: a paired start is refused from A, even if A's local
     // pairing is still there (because the notification from B never arrived).
-    *central.hostile.blocked_relay.lock().unwrap() = Some(a_id.clone());
-    let unpair = b.cli(&["machine", "unpair", "--yes", &a_id]);
-    *central.hostile.blocked_relay.lock().unwrap() = None;
+    std::fs::write(&hold, b"hold").unwrap();
+    let (admitted_start, unpair) = tokio::join!(
+        mcp.tool(
+            "sessions_handoff",
+            json!({
+                "brief": "pairing revoked during start",
+                "idempotency_key": "start-admitted-before-unpair",
+                "machine": b_id,
+                "agent": "claude",
+            })
+        ),
+        async {
+            wait_until("target admitted the start", 8, || ready.exists()).await;
+            *central.hostile.blocked_relay.lock().unwrap() = Some(a_id.clone());
+            let unpair = b.cli(&["machine", "unpair", "--yes", &a_id]);
+            *central.hostile.blocked_relay.lock().unwrap() = None;
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&hold).unwrap();
+            unpair
+        },
+    );
+    let admitted_start = admitted_start.unwrap_err();
+    assert!(
+        admitted_start.contains("only a currently paired machine"),
+        "{admitted_start}"
+    );
+    let (_, a_kid) = a.agent_key();
+    assert_eq!(
+        b.authz_count(&format!(
+            "SELECT COUNT(*) FROM grants WHERE cred_id='{a_kid}' AND cap='session.start' AND revoked_at IS NULL"
+        )),
+        1,
+        "an independent grant must still be active after unpairing",
+    );
+    assert_eq!(
+        b.authz_count("SELECT COUNT(*) FROM paired_session_starts WHERE idem='start-admitted-before-unpair' AND state='started'"),
+        0,
+    );
     assert!(unpair.contains("could not be told"), "{unpair}");
     assert_eq!(
         a.authz_count(&format!(
@@ -1436,6 +1626,14 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
         "{after_unpair}"
     );
     assert!(central.recorded.relay_requests(&b_id, "peer_offer") > offers_before);
+    let end_after_unpair = mcp
+        .tool("sessions_end", json!({"session_id": concurrent_id}))
+        .await
+        .unwrap_err();
+    assert!(
+        end_after_unpair.contains("only a currently paired machine"),
+        "{end_after_unpair}"
+    );
 
     a.authz_sql("UPDATE paired_machines SET label='same label' WHERE unpaired_at IS NULL");
     let ambiguous = mcp
@@ -1475,6 +1673,112 @@ async fn paired_machine_handoff_starts_sessions_on_the_target_and_respects_pairi
     );
     assert!(local["session_id"].as_str().is_some(), "{local}");
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_start_and_end_refuse_rewritten_relay_signaling() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport.clone());
+    let mut c = NativeHost::new(&root.join("c"), &central.url, transport);
+    a.start().await;
+    b.start().await;
+    c.start().await;
+    a.start_session(S).await;
+    let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    let mut mcp = a.mcp(S, false, &[]).await;
+
+    let challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let capture = challenge.clone();
+    *central.hostile.answer.lock().unwrap() = Some(Box::new(move |answer| {
+        if answer["type"] == "peer_challenge" {
+            *capture.lock().unwrap() = Some(answer.clone());
+        }
+    }));
+    let initial = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "create a child for the relay checks",
+                "idempotency_key": "relay-original",
+                "agent": "claude",
+                "machine": b_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let child = initial["session_id"].as_str().unwrap();
+    let old_challenge = challenge.lock().unwrap().take().unwrap();
+    *central.hostile.answer.lock().unwrap() = None;
+
+    for case in ["altered", "replayed", "redirected"] {
+        match case {
+            "altered" => {
+                *central.hostile.answer.lock().unwrap() = Some(Box::new(|answer| {
+                    if answer["type"] == "peer_answer" {
+                        let amended = answer["sdp"].as_str().unwrap().replacen(
+                            "a=",
+                            "a=x-test-mutation:1\r\na=",
+                            1,
+                        );
+                        answer["sdp"] = json!(amended);
+                    }
+                }));
+            }
+            "replayed" => {
+                let captured = old_challenge.clone();
+                *central.hostile.answer.lock().unwrap() = Some(Box::new(move |answer| {
+                    if answer["type"] == "peer_challenge" {
+                        *answer = captured.clone();
+                    }
+                }));
+            }
+            "redirected" => {
+                *central.hostile.reroute_peer.lock().unwrap() = Some((b_id.clone(), c_id.clone()));
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            mcp.tool(
+                "sessions_handoff",
+                json!({
+                    "brief": "relay-edited signaling must prevent launch",
+                    "idempotency_key": format!("relay-{case}"),
+                    "agent": "claude",
+                    "machine": b_id,
+                })
+            )
+            .await
+            .is_err(),
+            "{case} start was accepted"
+        );
+        assert!(
+            mcp.tool("sessions_end", json!({"session_id": child}))
+                .await
+                .is_err(),
+            "{case} end was accepted"
+        );
+        *central.hostile.answer.lock().unwrap() = None;
+        *central.hostile.reroute_peer.lock().unwrap() = None;
+        assert_eq!(
+            b.authz_count("SELECT COUNT(*) FROM paired_session_starts"),
+            1
+        );
+        assert_eq!(
+            b.authz_count("SELECT COUNT(*) FROM op_journal WHERE cap='session.write'"),
+            0
+        );
+        assert_eq!(
+            c.authz_count("SELECT COUNT(*) FROM paired_session_starts"),
+            0
+        );
+        assert!(!b.stubs.join(format!("claude.done.{child}")).exists());
+    }
+}
+
 // ------------------------------------------------------------------- turn --
 
 struct Turn {

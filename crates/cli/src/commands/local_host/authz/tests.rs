@@ -347,6 +347,105 @@ fn paired_agent_end_requires_the_source_that_started_the_child() {
 }
 
 #[test]
+fn host_trusted_browser_and_delegation_do_not_act_as_paired_machines() {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+    let dir = private_dir();
+    let machine_identity = Signer::new();
+    let machine_agent = Signer::new();
+    let now = store::now_secs();
+    let rng = ring::rand::SystemRandom::new();
+    let signing_key = || {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap()
+    };
+    let browser = signing_key();
+    let delegate = signing_key();
+    let (browser_id, host) = enroll_from_cli(
+        dir.path(),
+        "owner",
+        "es256",
+        &STANDARD.encode(browser.public_key().as_ref()),
+        "host-trusted browser",
+        &["session.start".into(), "session.write".into()],
+    )
+    .unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .pair_machine(
+            &machine_identity.public,
+            &machine_agent.public,
+            "source machine",
+            now,
+        )
+        .unwrap();
+    let delegated_key = delegate.public_key().as_ref();
+    let delegation = "00112233445566778899aabbccddeeff";
+    store.conn.execute(
+        "INSERT INTO delegations(dlg_id, parent_cred, browser_kid, browser_pub, alg, caps, issued_at, not_after)
+         VALUES(?1,?2,?3,?4,'es256','session.start,session.write',?5,?6)",
+        rusqlite::params![delegation, browser_id, envelope::key_id(delegated_key), delegated_key, now, now + 60],
+    ).unwrap();
+    let source = "df0b57b8-8dd1-4aa0-9b2d-f1b8a51c2003";
+    let child = "5e1aeb93-5aba-419e-8856-a7c721406284";
+    let new_child = "5e1aeb93-5aba-419e-8856-a7c721406285";
+    let session = sessions::LocalSession {
+        session_id: child.into(),
+        agent: conversations_core::AgentKind::Claude,
+        cwd: "/tmp".into(),
+        resume_id: None,
+        launcher: Default::default(),
+        adk_statusline: false,
+    };
+    store
+        .claim_paired_start(
+            &machine_identity.kid,
+            source,
+            "browser-check",
+            &session,
+            None,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    store.paired_start_confirm(child, now).unwrap();
+    for (pair, dlg) in [(&browser, None), (&delegate, Some(delegation))] {
+        for (operation, target) in [
+            ("agent.paired.start", new_child),
+            ("agent.paired.end", child),
+        ] {
+            let mut args = serde_json::json!({
+                "source_host": machine_identity.kid, "source": source, "session": target,
+            });
+            if operation == "agent.paired.start" {
+                args["agent"] = "claude".into();
+                args["brief"] = "test the browser authority".into();
+                args["idem"] = "browser-cannot-start".into();
+            }
+            let kid = envelope::key_id(pair.public_key().as_ref());
+            let payload = serde_json::json!({
+                "v": 1, "typ": "op", "aud": host, "kid": kid, "dlg": dlg, "op": operation,
+                "sess": target, "jti": uuid::Uuid::new_v4().simple().to_string(),
+                "iat": now, "exp": now + 60, "args": args,
+            });
+            let payload = serde_json::to_vec(&payload).unwrap();
+            let mut message = envelope::DOMAIN_OP.to_vec();
+            message.extend_from_slice(&payload);
+            let frame = envelope::SignedFrame {
+                payload,
+                sig: pair.sign(&rng, &message).unwrap().as_ref().to_vec(),
+                kid,
+            };
+            let decision = decide(dir.path(), &frame, now).unwrap();
+            assert!(
+                matches!(decision, Decision::Refused(ref reason) if reason.contains("only a currently paired machine")),
+                "{operation} with delegation {dlg:?}: {decision:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn paired_agent_end_refuses_a_pending_or_failed_reservation() {
     let dir = private_dir();
     let owner = Signer::new();

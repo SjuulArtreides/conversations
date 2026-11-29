@@ -345,7 +345,10 @@ async fn run(
                                 "unexpected data channel"
                             );
                             if paired_request {
-                                test_hooks::pause_before_write().await?;
+                                test_hooks::pause_at_barrier(
+                                    "CONVERSATIONS_TEST_PEER_BEFORE_WRITE",
+                                )
+                                .await?;
                             }
                             with_pair(&mut || {
                                 let mut open = rtc.channel(channel).context("channel vanished")?;
@@ -794,7 +797,7 @@ fn random_hex() -> Result<String> {
 
 /// Debug-build test hooks. They observe or withhold; they never authorize,
 /// carry a payload or turn a missing reply into an outcome.
-mod test_hooks {
+pub(super) mod test_hooks {
     use super::Io;
 
     /// `CONVERSATIONS_TEST_PEER_EVIDENCE=<file>`: one JSON line per channel with
@@ -830,10 +833,12 @@ mod test_hooks {
         let _ = io;
     }
 
-    /// A one-shot fixture barrier after preparing the request and before its channel write.
-    pub(super) async fn pause_before_write() -> anyhow::Result<()> {
+    /// A fixture barrier that lets tests change authority between protocol steps.
+    pub(in crate::commands::local_host) async fn pause_at_barrier(
+        name: &str,
+    ) -> anyhow::Result<()> {
         #[cfg(debug_assertions)]
-        if let Some(dir) = std::env::var_os("CONVERSATIONS_TEST_PEER_BEFORE_WRITE") {
+        if let Some(dir) = std::env::var_os(name) {
             use std::time::Duration;
             let hold = std::path::Path::new(&dir).join("hold");
             if hold.exists() {
@@ -846,6 +851,8 @@ mod test_hooks {
                 .await?;
             }
         }
+        #[cfg(not(debug_assertions))]
+        let _ = name;
         Ok(())
     }
 

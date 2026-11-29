@@ -360,6 +360,10 @@ impl NativeHost {
     }
 
     pub async fn start(&mut self) {
+        self.start_with_env(&[]).await;
+    }
+
+    pub async fn start_with_env(&mut self, env: &[(&str, &Path)]) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -367,6 +371,7 @@ impl NativeHost {
             .unwrap();
         let child = self
             .command()
+            .envs(env.iter().copied())
             .args(["--server", &self.central, "host", "--runtime-dir"])
             .arg(&self.runtime)
             .args(["--backend", "normal"])
