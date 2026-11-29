@@ -233,7 +233,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 18;
+pub(super) const SCHEMA_VERSION: i64 = 19;
 
 /// Minimum interval between automatic refreshes of one recorded PR target.
 /// A manual signed `pr.sync`, a newly recorded target, or an observed change
@@ -244,6 +244,15 @@ pub const PR_POLL_MIN_DELAY_SECS: i64 = 60;
 /// and repeated transient failures. Fifteen minutes is enough to keep an
 /// idle host near-silent without starving a legitimately quiet PR.
 pub const PR_POLL_MAX_DELAY_SECS: i64 = 15 * 60;
+const BROWSER_REFUSALS_SCHEMA: &str = r#"
+-- Browser keys the owner refused at the startup approval prompt. Bound to the
+-- exact credential id (SHA-256 of the public key), so a new key under the same
+-- label is a new candidate and is offered again. Approving a refused key from
+-- the local page or any other path clears its row.
+CREATE TABLE IF NOT EXISTS refused_browser_keys(
+  kid TEXT PRIMARY KEY, label TEXT NOT NULL, refused_at INTEGER NOT NULL);
+"#;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS host_identity(
   id INTEGER PRIMARY KEY CHECK(id = 1), pkcs8 BLOB NOT NULL, public_key BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -372,12 +381,6 @@ CREATE TABLE IF NOT EXISTS paired_machines(
 CREATE TABLE IF NOT EXISTS refused_machines(
   host_id TEXT PRIMARY KEY, host_key BLOB NOT NULL,
   label TEXT NOT NULL, refused_at INTEGER NOT NULL);
--- Browser keys the owner refused at the startup approval prompt. Bound to the
--- exact credential id (SHA-256 of the public key), so a new key under the same
--- label is a new candidate and is offered again. Approving a refused key from
--- the local page or any other path clears its row.
-CREATE TABLE IF NOT EXISTS refused_browser_keys(
-  kid TEXT PRIMARY KEY, label TEXT NOT NULL, refused_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS peer_challenges(
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   consumed_at INTEGER, kid TEXT, offer_sha256 BLOB);
@@ -1104,6 +1107,13 @@ impl Store {
             "authority database was written by a newer host (schema {version})"
         );
         if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        tx.execute_batch(BROWSER_REFUSALS_SCHEMA)?;
+        if version == 18 {
+            // Only the additive browser refusal table was missing from older v18 stores.
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
             return Ok(());
         }
         tx.execute_batch(SCHEMA)?;
@@ -3587,4 +3597,21 @@ pub(crate) mod test_clock {
             now => Some(now),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn upgraded_v18_host_can_list_browser_refusals() {
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    // Pre-0.75 hosts already had version 18, without the browser refusal table.
+    store
+        .conn
+        .execute_batch("DROP TABLE refused_browser_keys; PRAGMA user_version=18")
+        .unwrap();
+    drop(store);
+    let upgraded = Store::open(temp.path()).unwrap();
+    assert!(upgraded.refused_browser_keys().unwrap().is_empty());
 }
