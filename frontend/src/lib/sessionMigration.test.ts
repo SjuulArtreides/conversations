@@ -1,21 +1,26 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { toBase64Url } from "./hostAuth";
-import { hostControl } from "./hostControl";
+import { HostControlError, hostControl } from "./hostControl";
 import {
   migrateSession,
   MigrationResumeError,
   MigrationCopyUncertainError,
 } from "./sessionMigration";
 
-vi.mock("./hostControl", () => ({
+vi.mock("./hostControl", async (original) => ({
+  ...(await original<typeof import("./hostControl")>()),
   hostControl: {
+    migrationWindow: vi.fn(),
     exportSessionChunk: vi.fn(),
     importSessionChunk: vi.fn(),
     reopenSession: vi.fn(),
     endSession: vi.fn(),
   },
 }));
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(hostControl.migrationWindow).mockResolvedValue(1);
+});
 const manifest = {
   agent: "claude" as const,
   native_id: "native",
@@ -135,9 +140,12 @@ it("reports an uncertain final receipt without retrying or resuming", async () =
   expect(hostControl.endSession).not.toHaveBeenCalled();
 });
 
-it("overlaps source reads with ordered writes for a multi-megabyte legacy transfer", async () => {
+it.each(["source", "destination"])("copies a multi-megabyte transcript when the %s uses the legacy window", async (olderHost) => {
   vi.useFakeTimers();
   try {
+    vi.mocked(hostControl.migrationWindow)
+      .mockResolvedValueOnce(olderHost === "source" ? 1 : 48)
+      .mockResolvedValueOnce(olderHost === "destination" ? 1 : 48);
     const size = 4_872_462;
     const chunkSize = 6 * 1024;
     const count = Math.ceil(size / chunkSize);
@@ -238,3 +246,90 @@ it.each([false, true])(
     }
   },
 );
+
+it("reports a definite final folder failure without claiming a copy exists", async () => {
+  chunks();
+  const failure = new HostControlError("The destination folder does not exist.", "failed");
+  vi.mocked(hostControl.importSessionChunk)
+    .mockReset()
+    .mockResolvedValueOnce(false)
+    .mockRejectedValueOnce(failure);
+  await expect(migrateSession(args)).rejects.toBe(failure);
+  expect(hostControl.reopenSession).not.toHaveBeenCalled();
+});
+
+it("reports an offline destination during a partial copy and allows a fresh attempt", async () => {
+  chunks();
+  vi.mocked(hostControl.importSessionChunk)
+    .mockReset()
+    .mockRejectedValueOnce(new HostControlError("Host unavailable.", "transport"));
+  await expect(migrateSession(args)).rejects.toThrow("destination stopped responding");
+  expect(hostControl.reopenSession).not.toHaveBeenCalled();
+  vi.mocked(hostControl.exportSessionChunk).mockReset();
+  chunks();
+  const id = await migrateSession(args);
+  expect(hostControl.reopenSession).toHaveBeenCalledWith(id, "workstation");
+});
+
+it.each([
+  [1_000, 1, 2],
+  [50_000, 9, 3],
+  [199_000, 33, 3],
+  [220_000, 36, 3],
+  [20 * 1024 * 1024, 3414, 74],
+])("copies %i bytes in a bounded number of relay round trips", async (size, chunks, trips) => {
+  vi.useFakeTimers({ loopLimit: 20_000 });
+  try {
+    vi.mocked(hostControl.migrationWindow).mockResolvedValue(48);
+    const chunkBytes = 6 * 1024;
+    const snapshot = { ...manifest, size };
+    const delay = () => new Promise((resolve) => setTimeout(resolve, 80));
+    const began = Date.now();
+    const seen = new Set<number>();
+    const patterns = new Map<number, string>();
+    const encode = (offset: number) => {
+      const length = Math.min(chunkBytes, size - offset);
+      const byte = (offset / chunkBytes) % 256;
+      const key = length * 256 + byte;
+      const cached = patterns.get(key);
+      if (cached !== undefined) return cached;
+      const encoded = toBase64Url(new Uint8Array(length).fill(byte));
+      patterns.set(key, encoded);
+      return encoded;
+    };
+    vi.mocked(hostControl.exportSessionChunk).mockImplementation(async (_host, _session, _transfer, offset) => {
+      await delay();
+      const next = offset + chunkBytes < size ? offset + chunkBytes : null;
+      const b64 = encode(offset);
+      await delay();
+      return { kind: "migration", manifest: snapshot, next, b64 };
+    });
+    vi.mocked(hostControl.importSessionChunk).mockImplementation(async (_host, input) => {
+      await delay();
+      expect(input.b64).toBe(encode(input.offset));
+      expect(seen.has(input.offset)).toBe(false);
+      seen.add(input.offset);
+      const complete = seen.size === chunks;
+      await delay();
+      return complete;
+    });
+    let startReceivedAt: number | undefined;
+    vi.mocked(hostControl.reopenSession).mockImplementation(async () => {
+      await delay();
+      startReceivedAt = Date.now();
+      await delay();
+      return { delivered: true };
+    });
+    const migration = migrateSession(args);
+    await vi.runAllTimersAsync();
+    await migration;
+    expect(seen.size).toBe(chunks);
+    expect(hostControl.exportSessionChunk).toHaveBeenCalledTimes(chunks);
+    expect(hostControl.importSessionChunk).toHaveBeenCalledTimes(chunks);
+    expect(hostControl.reopenSession).toHaveBeenCalledTimes(1);
+    expect(startReceivedAt).toBe(began + trips * 160 + 80);
+    expect(Date.now() - began).toBe((trips + 1) * 160);
+  } finally {
+    vi.useRealTimers();
+  }
+}, 30_000);

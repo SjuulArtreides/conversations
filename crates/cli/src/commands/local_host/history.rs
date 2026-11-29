@@ -318,6 +318,20 @@ impl History {
         Ok(Self { conn })
     }
 
+    /// The live JSONL tail records its native path as provenance. Use the
+    /// session's own first live message, via the session/sequence index.
+    pub(super) fn transcript_origin(&self, session: &str, native: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source FROM messages WHERE session_id=?1 AND native_id=?2
+             AND substr(source,1,1)='/' ORDER BY seq LIMIT 1",
+                params![session, native],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Persist `messages` for `session_id` in one transaction. New messages are
     /// appended in order; a message already stored with identical content is a
     /// no-op; the same uuid with changed content (a streamed turn that finished)
@@ -599,6 +613,14 @@ impl History {
             params![session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        Ok(Summary {
+            messages: messages as u64,
+            title: self.session_title(session_id)?,
+            last_updated: last,
+        })
+    }
+
+    pub(super) fn session_title(&self, session_id: &str) -> Result<Option<String>> {
         let web = self.local_title_with_updated_at(session_id)?;
         let host = self.host_title_with_updated_at(session_id)?;
         let mut title = match (web, host) {
@@ -642,11 +664,7 @@ impl History {
                 }
             }
         }
-        Ok(Summary {
-            messages: messages as u64,
-            title,
-            last_updated: last,
-        })
+        Ok(title)
     }
 
     pub(super) fn local_title_with_updated_at(

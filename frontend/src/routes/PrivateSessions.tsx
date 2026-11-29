@@ -418,6 +418,7 @@ function PrivateSessionContent({
   const title = entry ? privateSessionTitle(entry) : "This session";
   const readOnly = entry?.reopenable === false;
   const continuation = entry?.resume_mode === "continuation";
+  const migrationPending = entry?.resume_mode === "migration_pending";
   const [reopening, setReopening] = React.useState(false);
   const context = React.useRef("");
   context.current = `${hostId}:${id}`;
@@ -652,7 +653,7 @@ function PrivateSessionContent({
                 ? "Reopening…"
                 : continuation
                   ? "Continue locally"
-                  : "Reopen"}
+                  : migrationPending ? "Retry start" : "Reopen"}
             </Button>
           )}
           {hostId && (
@@ -709,6 +710,11 @@ function PrivateSessionContent({
       )}
       {entry?.paired_source && !fullscreen && (
         <PairedSessionOrigin source={entry.paired_source} />
+      )}
+      {migrationPending && !terminal && (
+        <p className="text-sm text-muted-foreground">
+          This migrated copy has not started.
+        </p>
       )}
       {continuation && !readOnly && !entry?.running && (
         <p className="text-sm text-muted-foreground">

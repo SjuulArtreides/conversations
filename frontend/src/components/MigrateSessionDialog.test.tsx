@@ -25,7 +25,7 @@ vi.mock("@/lib/sessionMigration", async (original) => ({
 }));
 vi.mock("@/lib/hostControl", async (original) => ({
   ...(await original<typeof import("@/lib/hostControl")>()),
-  hostControl: { startupFolder: vi.fn() },
+  hostControl: { startupFolder: vi.fn(), reopenSession: vi.fn() },
 }));
 vi.mock("@/lib/api", () => ({ api: { getUserSettings: vi.fn() } }));
 vi.mock("@/lib/localHost", () => ({
@@ -87,15 +87,16 @@ it("requires another pinned host and sends the chosen destination folder", async
     }),
   );
 });
-it("shows a link to the retained copy when resume fails and prevents another copy", async () => {
+it("shows the destination error and retries the same copy", async () => {
   vi.mocked(migrateSession).mockRejectedValue(
     new MigrationResumeError("saved", new Error("offline")),
   );
+  const close = vi.fn();
   renderWithProviders(
     <MigrateSessionDialog
       session={session}
       hostId="source"
-      onOpenChange={vi.fn()}
+      onOpenChange={close}
     />,
   );
   await userEvent.selectOptions(
@@ -107,11 +108,12 @@ it("shows a link to the retained copy when resume fails and prevents another cop
   );
   expect(await screen.findByRole("alert")).toHaveTextContent("The session was copied, but could not resume: offline");
   expect(
-    screen.getByRole("link", { name: "Open destination session" }),
+    screen.getByRole("link", { name: "Open migrated copy" }),
   ).toHaveAttribute("href", "/private/saved?host=target");
-  expect(
-    screen.getByRole("button", { name: "Copy and resume" }),
-  ).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Retry start" }));
+  await waitFor(() => expect(close).toHaveBeenCalledWith(false));
+  expect(hostControl.reopenSession).toHaveBeenCalledWith("saved", "target");
+  expect(migrateSession).toHaveBeenCalledTimes(1);
 });
 
 it.each([false, true])(

@@ -156,16 +156,62 @@ impl Store {
 
     /// Only explicit local import creates these records; it never changes an existing binding.
     pub fn insert_imported_session(&mut self, session: &LocalSession, mode: &str) -> Result<bool> {
+        self.session_transaction(|store| store.insert_imported_session_row(session, mode))
+    }
+
+    pub(in super::super) fn insert_migrated_session(
+        &mut self,
+        session: &LocalSession,
+    ) -> Result<bool> {
         self.session_transaction(|store| {
-            if !store.insert_session(session, "adopted")? {
+            if !store.insert_imported_session_row(session, "native")? {
                 return Ok(false);
             }
-            store.conn.execute(
-                "INSERT INTO remote_imports(session_id,resume_mode) VALUES(?1,?2)",
-                params![session.session_id, mode],
-            )?;
+            // Publish the marker before committing the imported session. Readers
+            // only consult it for a committed native import.
+            let marker = store
+                .migration_marker(&session.session_id)
+                .context("invalid migration session ID")?;
+            let file = tempfile::NamedTempFile::new_in(&store.dir)?;
+            file.as_file().sync_all()?;
+            file.persist(marker)?;
+            std::fs::File::open(&store.dir)?.sync_all()?;
             Ok(true)
         })
+    }
+
+    fn insert_imported_session_row(&mut self, session: &LocalSession, mode: &str) -> Result<bool> {
+        if !self.insert_session(session, "adopted")? {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO remote_imports(session_id,resume_mode) VALUES(?1,?2)",
+            params![session.session_id, mode],
+        )?;
+        Ok(true)
+    }
+
+    fn migration_marker(&self, id: &str) -> Option<std::path::PathBuf> {
+        valid_session_id(id).then(|| self.dir.join(format!("migration-pending-{id}")))
+    }
+
+    pub(in super::super) fn pending_migration(&self, id: &str) -> Result<bool> {
+        let Some(marker) = self.migration_marker(id) else {
+            return Ok(false);
+        };
+        Ok(marker.try_exists()? && self.import_resume_mode(id)?.as_deref() == Some("native"))
+    }
+
+    pub(in super::super) fn confirm_migration(&self, id: &str) -> Result<()> {
+        let marker = self
+            .migration_marker(id)
+            .context("invalid migration session ID")?;
+        match std::fs::remove_file(marker) {
+            Ok(()) => std::fs::File::open(&self.dir)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     pub fn import_resume_mode(&self, id: &str) -> Result<Option<String>> {

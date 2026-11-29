@@ -57,6 +57,7 @@ impl Drop for Binding {
 
 /// Only the registered Conversations server is changed, and only for this native thread.
 pub(super) fn prepare(
+    dir: &Path,
     launch: &Launch,
     args: &mut Vec<String>,
     origin: &str,
@@ -208,6 +209,31 @@ pub(super) fn prepare(
             "private Codex app-server startup timed out"
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+    // Imported threads need to be loaded from disk before the remote TUI
+    // attaches. Keep ordinary local resumes on their original launch path.
+    if let Some(index) = options.resume_index.filter(|_| {
+        super::authz::store::Store::open(dir)
+            .and_then(|store| store.import_resume_mode(&launch.id))
+            .is_ok_and(|mode| mode.as_deref() == Some("native"))
+    }) {
+        let native = args
+            .get(index + 1)
+            .context("Codex resume needs a native thread ID")?;
+        let mut ws = initialize(&endpoint)?;
+        let result = rpc(
+            &mut ws,
+            2,
+            "thread/resume",
+            json!({"threadId":native,"excludeTurns":true,"cwd":launch.cwd}),
+        )?;
+        ensure!(
+            result["thread"]["id"].as_str() == Some(native),
+            "Codex did not resume the requested native thread"
+        );
+        // Keep the thread subscribed across the handoff to the TUI.
+        guard.socket = Some(ws.get_ref().try_clone()?);
+        guard.reader = Some(keep_subscribed(ws));
     }
     args.splice(
         0..0,
@@ -381,6 +407,14 @@ fn rpc(ws: &mut WebSocket<UnixStream>, id: u64, method: &str, params: Value) -> 
             let reply: Value = serde_json::from_str(&text)?;
             if reply["id"] == id && reply.get("method").is_none() {
                 if let Some(error) = reply.get("error") {
+                    if method == "thread/resume" {
+                        return Err(super::migration::StartFailure::new(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused to resume the thread"),
+                        )
+                        .into());
+                    }
                     bail!("Codex {method}: {error}");
                 }
                 return Ok(reply["result"].clone());
@@ -495,15 +529,8 @@ pub(super) fn private_endpoint(session: &str) -> Result<PathBuf> {
         .join(format!("{session}.sock")))
 }
 
-fn connect(
-    socket: &Path,
-    native: &str,
-    session: &str,
-    autoload: bool,
-    origin: &str,
-    cwd: &Path,
-) -> Result<Binding> {
-    let stream = UnixStream::connect(socket).context("connecting to Codex's shared daemon")?;
+fn initialize(socket: &Path) -> Result<WebSocket<UnixStream>> {
+    let stream = UnixStream::connect(socket).context("connecting to the Codex app-server")?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let (mut ws, _) = tungstenite::client("ws://localhost/", stream)?;
@@ -514,6 +541,18 @@ fn connect(
         json!({"clientInfo":{"name":"conversations-host","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
     )?;
     ws.send(Message::Text(json!({"method":"initialized"}).to_string()))?;
+    Ok(ws)
+}
+
+fn connect(
+    socket: &Path,
+    native: &str,
+    session: &str,
+    autoload: bool,
+    origin: &str,
+    cwd: &Path,
+) -> Result<Binding> {
+    let mut ws = initialize(socket)?;
     let thread = rpc(
         &mut ws,
         2,
@@ -573,7 +612,17 @@ fn connect(
     // Keep the prepared thread subscribed until the wrapped TUI exits. Closing
     // immediately lets the daemon unload it before the TUI can reconnect.
     let socket = ws.get_ref().try_clone()?;
-    let reader = std::thread::spawn(move || loop {
+    Ok(Binding {
+        socket: Some(socket),
+        child: None,
+        _endpoint_lock: None,
+        endpoint: None,
+        reader: Some(keep_subscribed(ws)),
+    })
+}
+
+fn keep_subscribed(mut ws: WebSocket<UnixStream>) -> JoinHandle<()> {
+    std::thread::spawn(move || loop {
         let message = match ws.read() {
             Ok(message) => message,
             Err(tungstenite::Error::Io(error))
@@ -593,13 +642,6 @@ fn connect(
                 }
             }
         }
-    });
-    Ok(Binding {
-        socket: Some(socket),
-        child: None,
-        _endpoint_lock: None,
-        endpoint: None,
-        reader: Some(reader),
     })
 }
 
@@ -668,9 +710,11 @@ pub(super) mod tests {
         };
         let original = launch.command.clone();
         let mut args = launch.command[1..].to_vec();
-        assert!(prepare(&launch, &mut args, "http://localhost")
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare(Path::new("/unused"), &launch, &mut args, "http://localhost")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             args,
             [
@@ -804,9 +848,11 @@ pub(super) mod tests {
             command: vec!["/missing/codex".into()],
         };
         let mut args = vec!["--remote=unix://owned.sock".into()];
-        assert!(prepare(&launch, &mut args, "http://localhost")
-            .unwrap()
-            .is_none());
+        assert!(
+            prepare(Path::new("/unused"), &launch, &mut args, "http://localhost")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(args, vec!["--remote=unix://owned.sock"]);
     }
 

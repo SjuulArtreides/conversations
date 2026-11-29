@@ -52,6 +52,7 @@ const RELAY_TIMEOUT_MS = 30_000;
 const GATHER_TIMEOUT_MS = 5_000;
 export const CONNECT_TIMEOUT_MS = 15_000;
 const REPLY_TIMEOUT_MS = 30_000;
+const MIGRATION_CHUNK_REPLY_TIMEOUT_MS = 8_000;
 /** Raw bytes per transfer chunk (`MAX_CHUNK_BYTES` on the host). */
 export const MAX_CHUNK_BYTES = 16 * 1024;
 /** Unsent bytes this page lets the channel hold before it waits. */
@@ -121,7 +122,7 @@ export interface SessionEntry {
   prs?: string[];
   /** False when native continuation data is unavailable; absent on older hosts. */
   reopenable?: boolean;
-  resume_mode?: "native" | "continuation";
+  resume_mode?: "native" | "continuation" | "migration_pending";
 }
 
 export interface AccessCredential {
@@ -276,6 +277,7 @@ export interface SelectedPair {
 export interface PrivateChannel {
   /** The consumed challenge that names this channel in every host reply. */
   readonly peer: string;
+  readonly migrationWindow?: number;
   /** Sign and send one operation. */
   operation(
     op: OperationName,
@@ -587,7 +589,10 @@ export async function connectWithChallenge(
         "unavailable",
       );
     }
-    return channel(pc, dc, options, challenge.challenge);
+    const migrationWindow = reply.sdp.split(/\r?\n/).includes(
+      "a=x-conversations-migration-window:48",
+    ) ? 48 : undefined;
+    return channel(pc, dc, options, challenge.challenge, migrationWindow);
   } catch (error) {
     pc.close();
     throw error;
@@ -603,6 +608,7 @@ export function channel(
   dc: RTCDataChannel,
   options: Pick<ChannelOptions, "host" | "key" | "dlg">,
   peer: string,
+  migrationWindow?: number,
 ): PrivateChannel {
   const { host, key, dlg } = options;
   let nextId = 1;
@@ -645,7 +651,7 @@ export function channel(
         );
         return;
       }
-      if (inFlight < MAX_IN_FLIGHT) {
+      if (inFlight < (migrationWindow ?? MAX_IN_FLIGHT)) {
         inFlight += 1;
         resolve();
         return;
@@ -801,7 +807,10 @@ export function channel(
     })();
   });
 
-  const sendSigned = async (frame: SignedFrame): Promise<ChannelResult> => {
+  const sendSigned = async (
+    frame: SignedFrame,
+    replyTimeoutMs = REPLY_TIMEOUT_MS,
+  ): Promise<ChannelResult> => {
     if (dc.readyState !== "open") {
       throw new PrivateChannelError(
         "The private connection is closed.",
@@ -842,7 +851,7 @@ export function channel(
               "unavailable",
             ),
           );
-        }, REPLY_TIMEOUT_MS);
+        }, replyTimeoutMs);
         pending.set(id, {
           request,
           resolve: (result) => {
@@ -1178,10 +1187,18 @@ export function channel(
           lifetime: timing?.lifetime,
         }),
       ),
+      op === "migration.import" &&
+        typeof args?.offset === "number" &&
+        typeof args.b64 === "string" &&
+        args.offset + Math.floor((args.b64.length * 3) / 4) <
+          ((args.manifest as MigrationManifest | undefined)?.size ?? 0)
+        ? MIGRATION_CHUNK_REPLY_TIMEOUT_MS
+        : REPLY_TIMEOUT_MS,
     );
 
   return {
     peer,
+    migrationWindow,
     operation,
     sendSigned,
     historyGet: (session, after = 0, limit = 32, digest = false) =>
@@ -1195,7 +1212,7 @@ export function channel(
       operation("history.fragment", session, { session, seq, offset }),
     historySearch: (session, query, limit = 10) =>
       operation("history.search", session, { session, query, limit }),
-    sessionsList: sessionListing(operation),
+    sessionsList: sessionListing(operation, migrationWindow !== undefined),
     settingsGet: () => operation("settings.get", HOST_SCOPE, {}),
     sendFiles,
     pasteImage,
@@ -1216,6 +1233,7 @@ export function withoutReadiness(sessions: SessionEntry[]): SessionEntry[] {
 /** New metadata is opt-in because older browsers reject extra session fields. */
 export function sessionListing(
   operation: PrivateChannel["operation"],
+  migrationStatus = false,
 ): PrivateChannel["sessionsList"] {
   let listOp: OperationName = "sessions.list.with_origin";
   let readiness = true;
@@ -1227,6 +1245,7 @@ export function sessionListing(
         ...args,
         ...(readiness ? { readiness: true } : {}),
         ...(terminalFit ? { terminal_fit: true } : {}),
+        ...(migrationStatus ? { migration_status: true } : {}),
       });
       if (answer.status === "refused") {
         if (
@@ -1236,10 +1255,11 @@ export function sessionListing(
           listOp = "sessions.list";
           continue;
         }
-        if (
-          terminalFit &&
-          answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")
-        ) {
+        if (migrationStatus && answer.detail?.startsWith("malformed operation: unknown field `migration_status`")) {
+          migrationStatus = false;
+          continue;
+        }
+        if (terminalFit && answer.detail?.startsWith("malformed operation: unknown field `terminal_fit`")) {
           terminalFit = false;
           continue;
         }
@@ -1424,7 +1444,8 @@ export function checkBody(body: unknown): ReplyBody | null {
         (s.reopenable !== undefined && typeof s.reopenable !== "boolean") ||
         (s.resume_mode !== undefined &&
           s.resume_mode !== "native" &&
-          s.resume_mode !== "continuation") ||
+          s.resume_mode !== "continuation" &&
+          s.resume_mode !== "migration_pending") ||
         (s.prs !== undefined &&
           (!Array.isArray(s.prs) ||
             s.prs.length > 100 ||

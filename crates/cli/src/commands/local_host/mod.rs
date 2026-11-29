@@ -816,7 +816,8 @@ pub fn run(global: &GlobalOpts, args: &HostArgs) -> Result<()> {
                     *headless,
                     &global.server,
                 )
-                .await?;
+                .await
+                .inspect_err(migration::report_start_failure)?;
                 std::process::exit(i32::try_from(code).unwrap_or(1));
             }
             HostCommand::Status { json } => match request(&dir, ClientMessage::Status).await? {

@@ -91,6 +91,9 @@ from pathlib import Path
 stubs = Path(__STUBS__)
 args = sys.argv[1:]
 session = next((args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('--session-id', '--resume')), '')
+if (stubs / f'refuse.{session}').is_file():
+    (stubs / f'refused.{session}').touch()
+    sys.exit(2)
 with (stubs / 'claude.runs').open('a') as runs:
     runs.write(f'{os.getpid()} {os.getppid()} ' + ' '.join(args) + '\n')
 project = os.getcwd().replace('.', '-').replace('/', '-')
@@ -331,13 +334,19 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
     let dir = root.join("static");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/lib");
-    for module in ["hostAuth", "hostStatements", "types", "privateChannel"] {
+    for module in [
+        "hostAuth",
+        "hostStatements",
+        "types",
+        "privateChannel",
+        "sessionMigration",
+    ] {
         let source = lib.join(format!("{module}.ts"));
         let output = Command::new(node)
             .args([
                 "--input-type=module",
                 "-e",
-                "import { stripTypeScriptTypes } from 'node:module'; import { readFileSync } from 'node:fs'; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1], 'utf8'), { mode: 'strip' }));",
+                "import { stripTypeScriptTypes } from 'node:module'; import { readFileSync } from 'node:fs'; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1], 'utf8'), { mode: 'transform' }));",
             ])
             .arg(&source)
             .output()
@@ -348,7 +357,7 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
             String::from_utf8_lossy(&output.stderr)
         );
         let mut js = String::from_utf8(output.stdout).unwrap();
-        for import in ["hostAuth", "hostStatements", "types"] {
+        for import in ["hostAuth", "hostStatements", "types", "hostControl"] {
             js = js.replace(
                 &format!("from \"./{import}\""),
                 &format!("from \"./{import}.js\""),
@@ -357,10 +366,34 @@ fn build_static(node: &str, root: &Path) -> PathBuf {
         std::fs::write(dir.join("lib").join(format!("{module}.js")), js).unwrap();
     }
     std::fs::write(
+        dir.join("lib/hostControl.js"),
+        r#"
+export class HostControlError extends Error {}
+const delay = () => window.pt.migrationDelay ? new Promise(resolve => setTimeout(resolve, window.pt.migrationDelay)) : Promise.resolve();
+async function operation(host, op, session, args) {
+  await delay();
+  const result = await window.pt.channels[host].operation(op, session, args);
+  await delay();
+  if (result.status !== "executed") throw Error(JSON.stringify(result));
+  return result;
+}
+export const hostControl = {
+  migrationWindow: async host => window.pt.legacyMigration ? 1 : window.pt.channels[host].migrationWindow ?? 1,
+  exportSessionChunk: async (host, session, transfer, offset) =>
+    (await operation(host, "migration.export", session, {session, transfer, offset})).body,
+  importSessionChunk: async (host, args) =>
+    (await operation(host, "migration.import", "host", args)).detail === "copied",
+  reopenSession: () => {},
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
         dir.join("harness.js"),
         r#"
 import * as channel from "./lib/privateChannel.js";
 import * as auth from "./lib/hostAuth.js";
+import { migrateSession } from "./lib/sessionMigration.js";
 const keys = {};
 const channels = {};
 // Extra synthetic browser keys, made the same way the production key is.
@@ -375,7 +408,7 @@ async function mainKey() {
   keys.main = await auth.loadBrowserKey();
   return { kid: keys.main.kid, public: auth.toBase64(keys.main.publicRaw) };
 }
-window.pt = { channel, auth, keys, channels, extraKey, mainKey, host: null };
+window.pt = { migrateSession, channel, auth, keys, channels, extraKey, mainKey, host: null };
 "#,
     )
     .unwrap();
@@ -1403,4 +1436,239 @@ fn the_privacy_scanner_sees_through_encodings() {
         assert!(exposes(stored.as_bytes(), marker), "offset {offset}");
     }
     assert!(!exposes(b"an unrelated database page", marker));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PRIVATE_TRANSPORT_CHROME, PRIVATE_TRANSPORT_NODE and 3 GiB of scratch space"]
+async fn migration_copies_one_small_session_from_large_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let static_dir = build_static(&required_env("PRIVATE_TRANSPORT_NODE"), &root);
+    let central = start_central(&root, &static_dir).await;
+    let mut source = Host::new(&root.join("source"), &central.url);
+    let mut target = Host::new(&root.join("target"), &central.url);
+    source.start(&central).await;
+    target.start(&central).await;
+    let mut browser = Browser::launch(
+        &required_env("PRIVATE_TRANSPORT_CHROME"),
+        &root.join("chrome"),
+        &central.url,
+    )
+    .await;
+
+    for (name, host, caps) in [
+        (
+            "source",
+            &source,
+            vec!["session.start".into(), format!("history.read:{SESSION}")],
+        ),
+        (
+            "target",
+            &target,
+            vec![
+                "session.start".into(),
+                "session.reopen".into(),
+                "history.read".into(),
+            ],
+        ),
+    ] {
+        let key = browser
+            .run(&format!("return await pt.extraKey({name:?})"))
+            .await;
+        host.enroll("es256", key["public"].as_str().unwrap(), &caps);
+        browser.run(&format!(
+            "pt.channels.{name} = await pt.channel.openPrivateChannel({{host: {{id: {:?}, key: {:?}}}, key: pt.keys.{name}, dlg: null}}); return true;",
+            host.id(), host.public_key(),
+        )).await;
+    }
+    let started = browser.run(&format!(
+        "return pt.channels.source.operation('session.start', {SESSION:?}, {{session:{SESSION:?},agent:'claude'}})"
+    )).await;
+    assert_eq!(started["status"], "executed");
+    let projects = source.root.join(".claude/projects");
+    let transcript = projects
+        .join(source.work.to_string_lossy().replace(['.', '/'], "-"))
+        .join(format!("{SESSION}.jsonl"));
+    wait("source native transcript", || transcript.exists()).await;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    use std::io::Write;
+    let large = std::env::var_os("CONVERSATIONS_TEST_MIGRATION_LARGE").is_some();
+    let legacy = std::env::var_os("CONVERSATIONS_TEST_MIGRATION_LEGACY").is_some();
+    let delay = std::env::var("CONVERSATIONS_TEST_MIGRATION_DELAY")
+        .map_or(80, |value| value.parse::<u64>().unwrap());
+    let records = if large { 91 } else { 1 };
+    let content = TRANSCRIPT_MARK.repeat(10_000);
+    for index in 0..records {
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type":"user","uuid":format!("migration-fixture-{index}"),"sessionId":SESSION,
+                "cwd":source.work,"message":{"role":"user","content":content}
+            })
+        )
+        .unwrap();
+    }
+    drop(file);
+
+    let path = source.runtime.join("history.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for batch in 0..128 {
+        db.execute(
+            "WITH RECURSIVE fixture(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM fixture WHERE i<1023)
+             INSERT INTO messages SELECT printf('unrelated-%d', ?1*1024+i), 'turn', 0,
+             printf('%025000d', i), zeroblob(32), 'claude', '', 'fixture', 0, 0 FROM fixture",
+            [batch],
+        ).unwrap();
+    }
+    let bytes = path.metadata().unwrap().len();
+    eprintln!("Source history size: {bytes} bytes");
+    assert!(bytes >= 3 * 1024 * 1024 * 1024);
+    drop(db);
+
+    let metrics = browser
+        .run(&format!(
+            r#"
+        pt.migrationDelay = {delay};
+        pt.legacyMigration = {legacy};
+        let active = 0, maxActive = 0, exports = 0, imports = 0;
+        for (const [host, channel] of Object.entries(pt.channels)) {{
+            const operation = channel.operation;
+            channel.operation = async (...args) => {{
+                if (host === 'source') exports++; else imports++;
+                maxActive = Math.max(maxActive, ++active);
+                try {{ return await operation(...args); }} finally {{ active--; }}
+            }};
+        }}
+        const began = performance.now();
+        const destination = await pt.migrateSession({{
+            sourceHost: 'source', sourceSession: {SESSION:?},
+            destinationHost: 'target', cwd: {:?},
+        }});
+        return {{destination, exports, imports, maxActive, elapsed: performance.now()-began}};
+    "#,
+            target.work.to_string_lossy()
+        ))
+        .await;
+    assert!(metrics.get("error").is_none(), "{metrics}");
+    let destination = metrics["destination"].as_str().unwrap();
+    let chunks = std::fs::metadata(&transcript)
+        .unwrap()
+        .len()
+        .div_ceil(6 * 1024);
+    eprintln!(
+        "Migration timing with {delay} ms each way, legacy={legacy} (milliseconds): {metrics}"
+    );
+    assert_eq!(metrics["exports"], chunks);
+    assert_eq!(metrics["imports"], chunks);
+    if !legacy {
+        let concurrent = metrics["maxActive"].as_u64().unwrap();
+        assert!((5..=96).contains(&concurrent), "{metrics}");
+    }
+    let ceiling = if large { 85_000.0 } else { 8_000.0 };
+    assert!(metrics["elapsed"].as_f64().unwrap() < ceiling, "{metrics}");
+
+    let destination_transcript = target
+        .root
+        .join(".claude/projects")
+        .join(target.work.to_string_lossy().replace(['.', '/'], "-"))
+        .join(format!("{SESSION}.jsonl"));
+    let imported = std::fs::read_to_string(&destination_transcript).unwrap();
+    let copied: Vec<Value> = imported
+        .lines()
+        .filter(|line| line.contains("migration-fixture-"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(copied.len(), records);
+    for (index, row) in copied.iter().enumerate() {
+        assert_eq!(row["uuid"], format!("migration-fixture-{index}"));
+        assert_eq!(row["message"]["content"].as_str(), Some(content.as_str()));
+    }
+    assert!(imported.contains(target.work.to_str().unwrap()));
+    if large {
+        assert!(central.recorded.containing(TRANSCRIPT_MARK).is_empty());
+        return;
+    }
+
+    // A failed reopen must report the real host reason. Putting the binary
+    // back must let a fresh signed reopen start the same imported identity.
+    let binary = target.stubs.join("claude");
+    let hidden = binary.with_extension("hidden");
+    std::fs::rename(&binary, &hidden).unwrap();
+    let reopen = format!(
+        "const t=performance.now(); const result=await pt.channels.target.operation('session.reopen', {destination:?}, {{session:{destination:?}}}); return {{result, ms:performance.now()-t}};"
+    );
+    let refused = browser.run(&reopen).await;
+    assert_eq!(refused["result"]["status"], "failed", "{refused}");
+    assert!(
+        refused["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("claude"),
+        "{refused}"
+    );
+    assert!(!target.stubs.join("claude.runs").exists());
+    std::fs::rename(&hidden, &binary).unwrap();
+    let refuse = target.stubs.join(format!("refuse.{SESSION}"));
+    std::fs::write(&refuse, b"").unwrap();
+    let exited = browser.run(&reopen).await;
+    assert!(
+        target.stubs.join(format!("refused.{SESSION}")).exists(),
+        "destination did not run the refusing fixture: {exited}"
+    );
+    assert_eq!(exited["result"]["status"], "failed", "{exited}");
+    assert!(
+        exited["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("exited"),
+        "{exited}"
+    );
+    let list =
+        "const response = await pt.channels.target.sessionsList(); return response.body.sessions;";
+    let listed = browser.run(list).await;
+    let pending = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == destination)
+        .unwrap();
+    assert_eq!(pending["resume_mode"], "migration_pending");
+    assert_eq!(pending["running"], false);
+    std::fs::remove_file(refuse).unwrap();
+    let resumed = browser.run(&reopen).await;
+    assert_eq!(resumed["result"]["status"], "executed", "{resumed}");
+    let listed = browser.run(list).await;
+    let running = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == destination)
+        .unwrap();
+    assert_eq!(running["resume_mode"], "native");
+    assert_eq!(running["running"], true);
+    eprintln!("Migration agent startup (milliseconds): {}", resumed["ms"]);
+    assert_eq!(
+        central.recorded.containing(TRANSCRIPT_MARK),
+        Vec::<String>::new()
+    );
+    wait("destination stub to receive the original native ID", || {
+        std::fs::read_to_string(target.stubs.join("claude.runs"))
+            .is_ok_and(|run| run.contains(&format!("--resume {SESSION}")))
+    })
+    .await;
+    std::fs::write(target.stubs.join(format!("mutate.{SESSION}")), b"1").unwrap();
+    wait("destination stub to extend the imported history", || {
+        std::fs::read_to_string(&destination_transcript)
+            .unwrap()
+            .contains(MUTATION_MARK)
+    })
+    .await;
+    assert!(std::fs::read_to_string(transcript)
+        .unwrap()
+        .contains("migration-fixture"));
 }

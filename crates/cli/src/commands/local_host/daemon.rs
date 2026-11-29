@@ -875,6 +875,8 @@ impl Host {
             "terminal is already running"
         );
         let mut managed_launch = launch.clone();
+        let migration_pending = paired.is_none()
+            && authz::store::Store::open(&self.dir)?.pending_migration(&launch.id)?;
         pin_native_executable(&mut managed_launch, &self.launch_env)?;
         let (registered, registration) = oneshot::channel();
         {
@@ -897,7 +899,12 @@ impl Host {
             }
         }
         let _pending = Pending(self, launch.id.clone());
-        if let Some(cmux) = &self.cmux {
+        let diagnostic = if migration_pending {
+            Some(tempfile::NamedTempFile::new_in(&self.dir)?)
+        } else {
+            None
+        };
+        let mut child = if let Some(cmux) = &self.cmux {
             if paired.is_none()
                 && !authz::store::Store::open(&self.dir)?
                     .is_open_for_restore(&launch.id, &self.server)?
@@ -914,10 +921,17 @@ impl Host {
             }
             let result = match paired {
                 Some(paired) => {
-                    cmux.launch_with_authority(&self.dir, &managed_launch, Some(paired))
+                    cmux.launch_with_authority(&self.dir, &managed_launch, None, Some(paired))
                         .await
                 }
-                None => cmux.launch(&self.dir, &managed_launch).await,
+                None => {
+                    cmux.launch(
+                        &self.dir,
+                        &managed_launch,
+                        diagnostic.as_ref().map(tempfile::NamedTempFile::path),
+                    )
+                    .await
+                }
             };
             if let Err(error) = result {
                 // An RPC that failed may still have created the workspace.
@@ -933,6 +947,7 @@ impl Host {
                     },
                 );
             }
+            None
         } else {
             if launch.agent == conversations_core::AgentKind::Claude && launch.command == ["claude"]
             {
@@ -968,19 +983,65 @@ impl Host {
             if let Some((_, token)) = paired {
                 process.env("CONVERSATIONS_PAIRED_START_TOKEN", token);
             }
+            if let Some(file) = &diagnostic {
+                process.env(super::migration::START_DIAGNOSTIC, file.path());
+            }
             // A failed spawn created no process: a definite non-start.
             let mut spawn = || process.spawn().context("starting headless wrapper");
-            let mut child = match paired {
+            let child = match paired {
                 Some((op, _)) => {
                     authz::dispatch::begin(&self.dir, op)?;
                     authz::dispatch::with_paired_effect(&self.dir, op, spawn)??
                 }
                 None => spawn()?,
             };
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+            Some(child)
+        };
+        let start_diagnostic = || {
+            diagnostic
+                .as_ref()
+                .and_then(|file| super::migration::read_start_diagnostic(file.path()))
+        };
+        let wait_for_diagnostic = || async {
+            loop {
+                if let Some(outcome) = start_diagnostic() {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let registration = async {
+            tokio::pin!(registration);
+            match child.as_mut() {
+                Some(child) => tokio::select! {
+                    biased;
+                    registered = &mut registration => Ok(registered),
+                    exit = child.wait() => {
+                        let status = exit?;
+                        eprintln!("Terminal wrapper session={} exited before registering: {status}", launch.id);
+                        if paired.is_some() {
+                            return Err(authz::dispatch::EffectUncertain("the terminal wrapper exited before registration was confirmed".into()).into());
+                        }
+                        Err(match start_diagnostic() {
+                            Some(Err(reason)) => reason.into(),
+                            _ if migration_pending => super::migration::StartFailure::new(
+                                &format!("wrapper exited ({status}); see the destination host log")
+                            ).into(),
+                            _ => PrivateFailure("the agent exited before the terminal started; check the destination host log").into(),
+                        })
+                    }
+                },
+                None if diagnostic.is_some() => tokio::select! {
+                    biased;
+                    registered = &mut registration => Ok(registered),
+                    outcome = wait_for_diagnostic() => match outcome {
+                        Err(reason) => Err(reason.into()),
+                        Ok(()) => Ok(registration.await),
+                    },
+                },
+                None => Ok(registration.await),
+            }
+        };
         // A successful cmux RPC is not evidence that the wrapper started, and a
         // missing registration is not evidence that it did not: the process may
         // simply be slow. From here on a failure is an UNKNOWN outcome.
@@ -996,9 +1057,46 @@ impl Host {
         } else {
             self.tuning.registration_deadline
         };
-        match tokio::time::timeout(registration_deadline, registration).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(uncertain("the registration was withdrawn")),
+        let mut result = tokio::time::timeout(registration_deadline, registration).await;
+        if migration_pending && matches!(result, Ok(Ok(Ok(())))) {
+            let exited = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&launch.id)
+                .map(|session| session.exited.clone());
+            let wait_for_exit = async move {
+                if let Some(mut exited) = exited {
+                    exited.wait_for(|reaped| *reaped).await.is_ok()
+                } else {
+                    false
+                }
+            };
+            // The wrapper checks the child before confirming startup.
+            match tokio::time::timeout(self.tuning.registration_deadline, wait_for_diagnostic())
+                .await
+            {
+                Ok(Ok(())) if self.sessions.lock().unwrap().contains_key(&launch.id) => {}
+                Ok(Err(reason)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), wait_for_exit).await;
+                    result = Ok(Err(reason.into()));
+                }
+                _ => {
+                    result = Ok(Err(uncertain(
+                        "the wrapper did not confirm migration startup",
+                    )))
+                }
+            }
+        }
+        if let Some(mut child) = child {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        match result {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(_))) => Err(uncertain("the registration was withdrawn")),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(uncertain(&format!(
                 "terminal did not register within {} seconds",
                 registration_deadline.as_secs_f32()
@@ -3245,8 +3343,7 @@ async fn execute_signed_operation(
         authz::envelope::Operation::MigrationImport { input } => {
             let (dir, op, input) = (host.dir.clone(), op.clone(), input.clone());
             tokio::task::spawn_blocking(move || {
-                authz::dispatch::begin(&dir, &op)?;
-                super::migration::import(&dir, &op.kid, &input).map(|done| {
+                super::migration::import_signed(&dir, &op, &input).map(|done| {
                     if done {
                         "copied".to_owned()
                     } else {
@@ -3497,6 +3594,11 @@ async fn execute_signed_operation(
                 let message = error
                     .downcast_ref::<PrivateFailure>()
                     .map(ToString::to_string)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<super::migration::StartFailure>()
+                            .map(ToString::to_string)
+                    })
                     .or_else(|| {
                         error
                             .downcast_ref::<MissingAgent>()
@@ -4753,6 +4855,40 @@ async fn reopen_prepared(
     settings: super::settings::Settings,
     session: authz::sessions::LocalSession,
 ) -> Result<()> {
+    let pending = store.pending_migration(&session.session_id)?;
+    let id = session.session_id.clone();
+    let agent = session.agent;
+    let result = launch_reopen(host, store, settings, session).await;
+    if pending {
+        match &result {
+            Ok(()) => {
+                authz::store::Store::open(&host.dir)?.confirm_migration(&id)?;
+                eprintln!(
+                    "Migration destination={id} agent={} outcome=started",
+                    agent.as_str()
+                );
+            }
+            Err(error) => eprintln!(
+                "Migration destination={id} agent={} outcome={} reason={:?}",
+                agent.as_str(),
+                if authz::dispatch::is_uncertain(error) {
+                    "uncertain"
+                } else {
+                    "start_failed"
+                },
+                error.to_string(),
+            ),
+        }
+    }
+    result
+}
+
+async fn launch_reopen(
+    host: &Host,
+    store: authz::store::Store,
+    settings: super::settings::Settings,
+    session: authz::sessions::LocalSession,
+) -> Result<()> {
     // Reattach before preparing fresh context or allocating a native identity.
     if host.reopen_existing(&session.session_id).await? {
         if host.cmux.is_some() {
@@ -5213,7 +5349,9 @@ mod tests {
                     tokio::pin!(running);
                     let observed = async { loop { if let Ok(value) = std::fs::read_to_string(host.cwd.join("observed-server")) { return value; } tokio::time::sleep(Duration::from_millis(10)).await; } };
                     let value = tokio::select! {
-                        result = &mut running => panic!("wrapper launch ended before agent ran: {result:?}"),
+                        // The short-lived fixture can write its result and exit between polls.
+                        result = &mut running => std::fs::read_to_string(host.cwd.join("observed-server"))
+                            .unwrap_or_else(|error| panic!("wrapper launch ended before agent reported: {result:?}: {error}")),
                         result = tokio::time::timeout(Duration::from_secs(10), observed) => result.expect("wrapper did not launch fixture agent"),
                     };
                     assert_eq!(value, "https://daemon.example.test");

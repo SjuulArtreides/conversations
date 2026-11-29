@@ -5,7 +5,7 @@ exclude = ["vendor/vt100"]
 
 [workspace.package]
 # Bumping this on main releases the CLI: see DEVELOPMENT.md#releases.
-version = "0.81.0"
+version = "0.81.1"
 edition = "2021"
 license = "MIT"
 authors = ["Arrakis Engineering"]
@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # storage
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["blob", "bundled"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     # TLS for Postgres: RDS requires `sslmode=require`. Use ring and the OS

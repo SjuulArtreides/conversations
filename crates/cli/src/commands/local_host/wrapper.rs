@@ -545,8 +545,9 @@ async fn run_with(
     // injecting cmux's additional config can move them out of the shared Codex
     // daemon and leave their existing thread writer locked in that daemon.
     let mut command = agent_command(&launch);
+    command.env_remove(super::migration::START_DIAGNOSTIC);
     let mut args = launch.command[1..].to_vec();
-    let _codex_binding = super::codex::prepare(&launch, &mut args, server)?;
+    let _codex_binding = super::codex::prepare(dir, &launch, &mut args, server)?;
     super::super::claude_channel::prepare(&launch.command[0], &mut args, server)?;
     super::readiness::prepare_claude(dir, &launch, &mut args)?;
     if let Some(endpoint) = _codex_binding
@@ -819,12 +820,19 @@ async fn run_with(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut migration_observation = std::env::var_os(super::migration::START_DIAGNOSTIC)
+        .is_some()
+        .then(std::time::Instant::now);
     let mut remote_input_lagged = false;
     let mut paired_hangup = false;
     let (code, interrupted) = loop {
         tokio::select! {
             _ = tick.tick() => {
                 if let Some(status) = child.try_wait()? { break (status.exit_code(), false); }
+                if migration_observation.is_some_and(|start| start.elapsed() >= super::migration::START_OBSERVATION) {
+                    super::migration::report_start_diagnostic(Ok(()));
+                    migration_observation = None;
+                }
             }
             _ = resize.recv(), if local => {
                 if let Ok((cols, rows)) = crossterm::terminal::size() {
@@ -906,6 +914,11 @@ async fn run_with(
             }
         }
     };
+    if migration_observation.is_some() {
+        super::migration::report_start_diagnostic(Err(&super::migration::StartFailure::new(
+            &format!("the agent exited during migration startup (exit status {code})"),
+        )));
+    }
     running.store(false, Ordering::Relaxed);
     content_shutdown.trigger();
     // Give shells and agents a short chance to save history and flush state.

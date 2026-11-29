@@ -363,6 +363,7 @@ pub enum Operation {
         readiness: bool,
         include_paired_origin: bool,
         terminal_fit: bool,
+        migration_status: bool,
     },
     /// Full-text search within one session's local history. Answered only on the
     /// private channel; the query never crosses the relay.
@@ -2145,6 +2146,7 @@ pub fn verify_as(
                 readiness: false,
                 include_paired_origin: false,
                 terminal_fit: false,
+                migration_status: false,
             }))
         }
         name @ ("sessions.list" | "sessions.list.with_origin") => {
@@ -2167,6 +2169,7 @@ pub fn verify_as(
                 readiness: a.readiness,
                 include_paired_origin: name == "sessions.list.with_origin",
                 terminal_fit: a.terminal_fit,
+                migration_status: a.migration_status,
             }))
         }
         "history.search" => {

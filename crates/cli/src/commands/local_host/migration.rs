@@ -28,6 +28,74 @@ use std::{
 const TTL: i64 = 3600;
 const MAX_TRANSFERS: i64 = 4;
 
+pub(super) const START_DIAGNOSTIC: &str = "CONVERSATIONS_MIGRATION_START_DIAGNOSTIC";
+
+#[derive(Debug)]
+pub(super) struct StartFailure(String);
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
+impl StartFailure {
+    pub(super) fn new(text: &str) -> Self {
+        let mut detail: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(88)
+            .collect();
+        if detail.trim().is_empty() {
+            detail = "the agent refused to resume the migrated session".into();
+        }
+        Self(detail)
+    }
+}
+
+pub(super) const START_OBSERVATION: Duration = Duration::from_millis(400);
+
+pub(super) fn report_start_failure(error: &anyhow::Error) {
+    if let Some(reason) = error.downcast_ref::<StartFailure>() {
+        report_start_diagnostic(Err(reason));
+    }
+}
+
+pub(super) fn report_start_diagnostic(outcome: std::result::Result<(), &StartFailure>) {
+    if let Some(path) = std::env::var_os(START_DIAGNOSTIC) {
+        let text = match outcome {
+            Ok(()) => "running".into(),
+            Err(reason) => format!("failed:{}", reason.0),
+        };
+        // Once the launcher accepts startup it drops the owner-only file.
+        // A later exit must not create another diagnostic.
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+        {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+}
+
+pub(super) fn read_start_diagnostic(path: &Path) -> Option<std::result::Result<(), StartFailure>> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(384)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text == "running" {
+        Some(Ok(()))
+    } else {
+        text.strip_prefix("failed:")
+            .map(|reason| Err(StartFailure::new(reason)))
+    }
+}
+
 pub(super) fn valid_transfer(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok()
 }
@@ -52,11 +120,9 @@ fn digest(bytes: &[u8]) -> String {
 fn open(dir: &Path) -> Result<Connection> {
     let db = open_private(dir, "migration.db")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS exports(kid TEXT NOT NULL,id TEXT NOT NULL,session TEXT NOT NULL,manifest TEXT NOT NULL,data BLOB NOT NULL,created INTEGER NOT NULL,complete INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kid,id));
+        CREATE TABLE IF NOT EXISTS exported_chunks(kid TEXT NOT NULL,id TEXT NOT NULL,offset INTEGER NOT NULL,PRIMARY KEY(kid,id,offset));
         CREATE TABLE IF NOT EXISTS imports(kid TEXT NOT NULL,id TEXT NOT NULL,metadata TEXT NOT NULL,next INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL,PRIMARY KEY(kid,id));
         CREATE TABLE IF NOT EXISTS chunks(kid TEXT NOT NULL,id TEXT NOT NULL,offset INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kid,id,offset));")?;
-    db.execute("DELETE FROM exports WHERE created < ?1", [now_secs() - TTL])?;
-    db.execute("DELETE FROM imports WHERE created < ?1", [now_secs() - TTL])?;
-    db.execute("DELETE FROM chunks WHERE NOT EXISTS(SELECT 1 FROM imports i WHERE i.kid=chunks.kid AND i.id=chunks.id)", [])?;
     Ok(db)
 }
 
@@ -94,24 +160,71 @@ fn bounded_read(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Snapshot only complete JSONL records. A source writer may append after this read.
+fn snapshot_file(path: &Path, agent: AgentKind, native: &str) -> Result<Vec<u8>> {
+    let mut bytes = bounded_read(path)?;
+    let end = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .context(PrivateFailure("native transcript has no complete records"))?
+        + 1;
+    bytes.truncate(end);
+    validate_native(agent, native, &bytes)?;
+    Ok(bytes)
+}
+
 fn snapshot_jsonl(roots: &NativeRoots, agent: AgentKind, native: &str) -> Result<Vec<u8>> {
-    for file in conversations_core::discover_sessions_for_agent(roots.root(agent)?, agent) {
-        if file.session_id != native && !file.session_id.ends_with(&format!("-{native}")) {
-            continue;
-        }
-        let mut bytes = bounded_read(&file.path)?;
-        let end = bytes
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .context(PrivateFailure("native transcript has no complete records"))?
-            + 1;
-        bytes.truncate(end);
-        validate_native(agent, native, &bytes)?;
-        return Ok(bytes);
-    }
-    anyhow::bail!(PrivateFailure(
-        "native transcript is unavailable on the source host"
-    ))
+    let path = conversations_core::discover_sessions_for_agent(roots.root(agent)?, agent)
+        .into_iter()
+        .find(|file| file.session_id == native || file.session_id.ends_with(&format!("-{native}")))
+        .context(PrivateFailure(
+            "native transcript is unavailable on the source host",
+        ))?
+        .path;
+    snapshot_file(&path, agent, native)
+}
+
+fn claude_project_path(root: &Path, cwd: &Path) -> PathBuf {
+    let encoded: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    root.join(encoded)
+}
+
+/// Codex's native thread index maps the saved UUID to its rollout path.
+fn codex_rollout(root: &Path, native: &str) -> Option<PathBuf> {
+    let home = root.parent()?;
+    let state_db = std::fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .max_by_key(|(version, _)| *version)?
+        .1;
+    let db =
+        Connection::open_with_flags(state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let path: String = db
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id=?1",
+            [native],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let path = PathBuf::from(path).canonicalize().ok()?;
+    (path.starts_with(root.canonicalize().ok()?)
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl"))
+    .then_some(path)
 }
 
 fn validate_native(
@@ -244,8 +357,77 @@ fn export_native(dir: &Path, roots: &NativeRoots, session: &LocalSession) -> Res
         validate_native(session.agent, native, &bytes)?;
         Ok(bytes)
     } else {
+        let root = roots.root(session.agent)?;
+        if session.agent == AgentKind::Codex {
+            if let Some(path) = codex_rollout(root, native) {
+                return snapshot_file(&path, session.agent, native);
+            }
+        }
+        let root_path = root.canonicalize().ok();
+        let origin = History::open(dir)?.transcript_origin(&session.session_id, native)?;
+        if let Some(path) = origin
+            .as_deref()
+            .and_then(|origin| Path::new(origin).canonicalize().ok())
+        {
+            if root_path
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| {
+                        stem == native
+                            || stem
+                                .strip_suffix(native)
+                                .is_some_and(|prefix| prefix.ends_with('-'))
+                    })
+            {
+                return snapshot_file(&path, session.agent, native);
+            }
+        }
+        if session.agent == AgentKind::Claude {
+            let candidate =
+                claude_project_path(root, Path::new(&session.cwd)).join(format!("{native}.jsonl"));
+            if let Ok(path) = candidate.canonicalize() {
+                if root_path
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root))
+                {
+                    return snapshot_file(&path, session.agent, native);
+                }
+            }
+        }
         snapshot_jsonl(roots, session.agent, native)
     }
+}
+
+fn snapshot(
+    dir: &Path,
+    roots: &NativeRoots,
+    session: &str,
+) -> Result<(MigrationManifest, Vec<u8>)> {
+    let local = Store::open(dir)?
+        .session(session)?
+        .context("unknown local session")?;
+    let bytes = export_native(dir, roots, &local)?;
+    let title = History::open(dir)?
+        .session_title(session)?
+        .unwrap_or_else(|| "Migrated session".into());
+    let manifest = MigrationManifest {
+        agent: local.agent,
+        native_id: local
+            .resume_id
+            .context(PrivateFailure("missing native identity"))?,
+        title: title.chars().take(240).collect(),
+        size: bytes.len() as u64,
+        sha256: digest(&bytes),
+    };
+    ensure!(
+        valid_manifest(&manifest),
+        PrivateFailure("unsupported native snapshot")
+    );
+    Ok((manifest, bytes))
 }
 
 pub(super) fn export(
@@ -269,10 +451,11 @@ fn export_at(
     ensure!(valid_transfer(transfer), "invalid transfer id");
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cutoff = now_secs() - TTL;
     let existing: Option<(String, String)> = tx
         .query_row(
-            "SELECT session,manifest FROM exports WHERE kid=?1 AND id=?2",
-            params![kid, transfer],
+            "SELECT session,manifest FROM exports WHERE kid=?1 AND id=?2 AND created>=?3",
+            params![kid, transfer, cutoff],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -284,33 +467,17 @@ fn export_at(
             offset == 0,
             PrivateFailure("snapshot expired; restart migration")
         );
-        tx.execute("DELETE FROM exports WHERE complete=1", [])?;
+        tx.execute(
+            "DELETE FROM exports WHERE complete=1 OR created<?1",
+            [cutoff],
+        )?;
+        tx.execute("DELETE FROM exported_chunks WHERE NOT EXISTS(SELECT 1 FROM exports e WHERE e.kid=exported_chunks.kid AND e.id=exported_chunks.id)", [])?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM exports", [], |r| r.get(0))?;
         ensure!(
             count < MAX_TRANSFERS,
             PrivateFailure("too many migration snapshots; retry after they expire")
         );
-        let local = Store::open(dir)?
-            .session(session)?
-            .context("unknown local session")?;
-        let bytes = export_native(dir, roots, &local)?;
-        let title = History::open(dir)?
-            .summary(session)?
-            .title
-            .unwrap_or_else(|| "Migrated session".into());
-        let manifest = MigrationManifest {
-            agent: local.agent,
-            native_id: local
-                .resume_id
-                .context(PrivateFailure("missing native identity"))?,
-            title: title.chars().take(240).collect(),
-            size: bytes.len() as u64,
-            sha256: digest(&bytes),
-        };
-        ensure!(
-            valid_manifest(&manifest),
-            PrivateFailure("unsupported native snapshot")
-        );
+        let (manifest, bytes) = snapshot(dir, roots, session)?;
         tx.execute(
             "INSERT INTO exports(kid,id,session,manifest,data,created) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -328,16 +495,30 @@ fn export_at(
         offset < manifest.size,
         PrivateFailure("invalid snapshot offset")
     );
-    let bytes: Vec<u8> = tx.query_row(
-        "SELECT substr(data,?3,?4) FROM exports WHERE kid=?1 AND id=?2",
-        params![kid, transfer, offset + 1, MIGRATION_CHUNK_BYTES],
+    let rowid: i64 = tx.query_row(
+        "SELECT rowid FROM exports WHERE kid=?1 AND id=?2",
+        params![kid, transfer],
         |r| r.get(0),
     )?;
-    let end = offset + bytes.len() as u64;
-    if end == manifest.size {
+    // SQLite substr() materializes the entire BLOB for each chunk. Read only
+    // the requested range from the transfer's already authorized snapshot.
+    let end = manifest.size.min(offset + MIGRATION_CHUNK_BYTES as u64);
+    let mut bytes = vec![0; (end - offset) as usize];
+    tx.blob_open(rusqlite::DatabaseName::Main, "exports", "data", rowid, true)?
+        .read_at_exact(&mut bytes, offset as usize)?;
+    if offset.is_multiple_of(MIGRATION_CHUNK_BYTES as u64) {
         tx.execute(
-            "UPDATE exports SET complete=1 WHERE kid=?1 AND id=?2",
-            params![kid, transfer],
+            "INSERT OR IGNORE INTO exported_chunks(kid,id,offset) VALUES(?1,?2,?3)",
+            params![kid, transfer, offset],
+        )?;
+        tx.execute(
+            "UPDATE exports SET complete=1 WHERE kid=?1 AND id=?2 AND complete=0 AND
+             (SELECT COUNT(*) FROM exported_chunks WHERE kid=?1 AND id=?2)=?3",
+            params![
+                kid,
+                transfer,
+                manifest.size.div_ceil(MIGRATION_CHUNK_BYTES as u64)
+            ],
         )?;
     }
     tx.commit()?;
@@ -403,12 +584,10 @@ fn install_jsonl(
         }
     }
     let (folder, name) = if manifest.agent == AgentKind::Claude {
-        let encoded: String = cwd
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        (root.join(encoded), format!("{}.jsonl", manifest.native_id))
+        (
+            claude_project_path(root, cwd),
+            format!("{}.jsonl", manifest.native_id),
+        )
     } else {
         let now = chrono::Utc::now();
         (
@@ -463,8 +642,22 @@ fn destination_folder(value: &str, home: Option<&Path>) -> Result<PathBuf> {
     Ok(expanded)
 }
 
-fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8]) -> Result<()> {
+fn install(
+    dir: &Path,
+    roots: &NativeRoots,
+    input: &MigrationImport,
+    bytes: &[u8],
+    before_install: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let m = &input.manifest;
+    ensure!(
+        bytes.len() as u64 == m.size,
+        PrivateFailure("migration length mismatch")
+    );
+    ensure!(
+        digest(bytes) == m.sha256,
+        PrivateFailure("migration checksum mismatch")
+    );
     let cwd = destination_folder(&input.cwd, dirs::home_dir().as_deref())?.canonicalize()?;
     let mut parsed = validate_native(m.agent, &m.native_id, bytes)?;
     let mut store = Store::open(dir)?;
@@ -486,15 +679,8 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
     if m.agent == AgentKind::OpenCode {
         // Refuse a native collision before invoking a CLI importer that may upsert.
         let db = opencode_db(dir)?;
-        let existing = if db.is_file() {
-            crate::opencode_store::discover(&db)?
-                .into_iter()
-                .find(|r| r.session_id == m.native_id)
-        } else {
-            None
-        };
         ensure!(
-            existing.is_none(),
+            !db.is_file() || crate::opencode_store::find_session(&db, &m.native_id)?.is_none(),
             "OpenCode session already exists on the destination"
         );
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -520,16 +706,15 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
             vec!["import", path, "--directory", directory]
         };
         // Import is an effect: never retry it under another command spelling after failure.
+        before_install()?;
         opencode(dir, &args, Some(&cwd))?;
         // Do not launch an unrelated session if an importer assigned a different native identity.
-        let found = crate::opencode_store::discover(&db)?
-            .into_iter()
-            .find(|r| r.session_id == m.native_id)
-            .context(PrivateFailure(
-                "OpenCode did not preserve the imported native identity",
-            ))?;
+        let found = crate::opencode_store::find_session(&db, &m.native_id)?.context(
+            PrivateFailure("OpenCode did not preserve the imported native identity"),
+        )?;
         parsed = crate::opencode_store::parse_session(&found)?;
     } else {
+        before_install()?;
         install_jsonl(roots, m, &bytes, &cwd)?;
     }
     // A native resume honors the chosen project folder. ADK attaches to its own checkout.
@@ -543,7 +728,7 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
         adk_statusline: false,
     };
     // Publish the local binding only after the complete native copy exists.
-    if !store.insert_imported_session(&local, "native")? {
+    if !store.insert_migrated_session(&local)? {
         ensure!(
             store.session(&input.destination)?.as_ref() == Some(&local),
             "destination identity changed during import"
@@ -564,10 +749,27 @@ fn install(dir: &Path, roots: &NativeRoots, input: &MigrationImport, bytes: &[u8
 }
 
 pub(super) fn import(dir: &Path, kid: &str, input: &MigrationImport) -> Result<bool> {
-    import_at(dir, &NativeRoots::local(), kid, input)
+    import_at(dir, &NativeRoots::local(), kid, input, || Ok(()))
 }
 
-fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport) -> Result<bool> {
+pub(super) fn import_signed(
+    dir: &Path,
+    op: &authz::envelope::Verified,
+    input: &MigrationImport,
+) -> Result<bool> {
+    authz::dispatch::begin(dir, op)?;
+    import_at(dir, &NativeRoots::local(), &op.kid, input, || {
+        authz::dispatch::begin(dir, op)
+    })
+}
+
+fn import_at(
+    dir: &Path,
+    roots: &NativeRoots,
+    kid: &str,
+    input: &MigrationImport,
+    before_install: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     ensure!(
         valid_transfer(&input.transfer)
             && authz::envelope::valid_session_id(&input.destination)
@@ -586,14 +788,20 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
             && bytes.len() as u64 <= input.manifest.size - input.offset,
         PrivateFailure("invalid migration chunk")
     );
-    destination_folder(&input.cwd, dirs::home_dir().as_deref())?;
+    if let Err(error) = destination_folder(&input.cwd, dirs::home_dir().as_deref()) {
+        if input.offset == 0 {
+            log_import_failure(input, &error);
+        }
+        return Err(error);
+    }
     let metadata = serde_json::to_string(&(&input.destination, &input.cwd, &input.manifest))?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cutoff = now_secs() - TTL;
     let existing: Option<(String, u64, bool)> = tx
         .query_row(
-            "SELECT metadata,next,done FROM imports WHERE kid=?1 AND id=?2",
-            params![kid, input.transfer],
+            "SELECT metadata,next,done FROM imports WHERE kid=?1 AND id=?2 AND created>=?3",
+            params![kid, input.transfer, cutoff],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -607,10 +815,8 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
         }
         next
     } else {
-        ensure!(
-            input.offset == 0,
-            PrivateFailure("transfer expired; restart migration")
-        );
+        tx.execute("DELETE FROM imports WHERE created<?1", [cutoff])?;
+        tx.execute("DELETE FROM chunks WHERE NOT EXISTS(SELECT 1 FROM imports i WHERE i.kid=chunks.kid AND i.id=chunks.id)", [])?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM imports WHERE done=0", [], |r| {
             r.get(0)
         })?;
@@ -628,37 +834,49 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
         )?;
         0
     };
-    if input.offset < next {
-        let original: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT data FROM chunks WHERE kid=?1 AND id=?2 AND offset=?3",
-                params![kid, input.transfer, input.offset],
-                |r| r.get(0),
-            )
-            .optional()?;
+    let original: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT data FROM chunks WHERE kid=?1 AND id=?2 AND offset=?3",
+            params![kid, input.transfer, input.offset],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next = if let Some(original) = original {
         ensure!(
-            original.as_deref() == Some(bytes.as_slice()),
+            original == bytes,
             PrivateFailure("conflicting migration retry")
         );
+        next
     } else {
-        ensure!(
-            input.offset == next,
-            PrivateFailure("migration chunks arrived out of order")
-        );
+        // Bound the overlap check to the incoming range plus the largest
+        // possible predecessor. Non-overlapping ranges sum to size only when
+        // the entire interval is covered, regardless of arrival order.
+        let end = input.offset + bytes.len() as u64;
+        let overlap: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chunks
+              WHERE kid=?1 AND id=?2 AND offset>=?3 AND offset<?4
+                AND offset+length(data)>?5)",
+            params![
+                kid,
+                input.transfer,
+                input.offset.saturating_sub(MIGRATION_CHUNK_BYTES as u64),
+                end,
+                input.offset
+            ],
+            |r| r.get(0),
+        )?;
+        ensure!(!overlap, PrivateFailure("migration chunks overlap"));
         tx.execute(
             "INSERT INTO chunks(kid,id,offset,data) VALUES(?1,?2,?3,?4)",
             params![kid, input.transfer, input.offset, bytes],
         )?;
+        let received = next + bytes.len() as u64;
         tx.execute(
             "UPDATE imports SET next=?3 WHERE kid=?1 AND id=?2",
-            params![kid, input.transfer, input.offset + bytes.len() as u64],
+            params![kid, input.transfer, received],
         )?;
-    }
-    let next: u64 = tx.query_row(
-        "SELECT next FROM imports WHERE kid=?1 AND id=?2",
-        params![kid, input.transfer],
-        |r| r.get(0),
-    )?;
+        received
+    };
     if next != input.manifest.size {
         tx.commit()?;
         return Ok(false);
@@ -671,11 +889,10 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
             data.extend(chunk?);
         }
     }
-    ensure!(
-        digest(&data) == input.manifest.sha256,
-        PrivateFailure("migration checksum mismatch")
-    );
-    install(dir, roots, input, &data)?;
+    if let Err(error) = install(dir, roots, input, &data, before_install) {
+        log_import_failure(input, &error);
+        return Err(error);
+    }
     tx.execute(
         "UPDATE imports SET done=1 WHERE kid=?1 AND id=?2",
         params![kid, input.transfer],
@@ -686,6 +903,17 @@ fn import_at(dir: &Path, roots: &NativeRoots, kid: &str, input: &MigrationImport
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+fn log_import_failure(input: &MigrationImport, error: &anyhow::Error) {
+    let reason = error.downcast_ref::<PrivateFailure>().map_or(
+        "the destination could not install the native copy",
+        |detail| detail.0,
+    );
+    eprintln!(
+        "Migration transfer={} destination={} outcome=import_failed reason={reason:?}",
+        input.transfer, input.destination,
+    );
 }
 
 #[cfg(test)]
@@ -797,8 +1025,14 @@ mod tests {
                     offset,
                     b64,
                 };
-                let copied =
-                    import_at(target.path(), &roots(target.path()), "owner", &input).unwrap();
+                let copied = import_at(
+                    target.path(),
+                    &roots(target.path()),
+                    "owner",
+                    &input,
+                    || Ok(()),
+                )
+                .unwrap();
                 assert_eq!(copied, next.is_none());
                 if next.is_some() {
                     assert!(
@@ -810,9 +1044,14 @@ mod tests {
                         "partial copy must not be resumable"
                     );
                     // The same chunk can be retried safely, but not under another key.
-                    assert!(
-                        !import_at(target.path(), &roots(target.path()), "owner", &input).unwrap()
-                    );
+                    assert!(!import_at(
+                        target.path(),
+                        &roots(target.path()),
+                        "owner",
+                        &input,
+                        || Ok(())
+                    )
+                    .unwrap());
                 }
                 if offset == 0 {
                     std::fs::write(&path, format!("{}\n", String::from_utf8_lossy(&original)))
@@ -826,7 +1065,14 @@ mod tests {
             }
             let input = latest.unwrap();
             assert!(
-                import_at(target.path(), &roots(target.path()), "owner", &input).unwrap(),
+                import_at(
+                    target.path(),
+                    &roots(target.path()),
+                    "owner",
+                    &input,
+                    || Ok(())
+                )
+                .unwrap(),
                 "completed retry returns its receipt"
             );
             let saved = Store::open(target.path())
@@ -835,7 +1081,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(saved.resume_id.as_deref(), Some(native.as_str()));
-            assert_eq!(saved.cwd, target.path().to_string_lossy());
+            assert_eq!(
+                saved.cwd,
+                target.path().canonicalize().unwrap().to_string_lossy()
+            );
             let command = authz::dispatch::reopen_command(&Settings::default(), &saved).unwrap();
             assert!(
                 matches!(command,crate::commands::live::host::ControlCommand::Reopen { resume_id: Some(id), .. } if id==native)
@@ -888,12 +1137,39 @@ mod tests {
             offset: 1,
             b64: B64.encode(&bytes[..10]),
         };
-        assert!(import_at(target.path(), &roots(target.path()), "owner", &input).is_err());
+        let target_roots = roots(target.path());
+        for (bad_bytes, expected) in [
+            (&bytes[..bytes.len() - 1], "migration length mismatch"),
+            (&vec![b'x'; bytes.len()][..], "migration checksum mismatch"),
+        ] {
+            let error = install(target.path(), &target_roots, &input, bad_bytes, || {
+                panic!("invalid snapshot reached the install effect")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        assert!(!import_at(
+            target.path(),
+            &roots(target.path()),
+            "owner",
+            &input,
+            || Ok(())
+        )
+        .unwrap());
+        input.transfer = uuid::Uuid::new_v4().to_string();
         input.offset = 0;
         input.manifest.size = 10;
-        assert!(
-            import_at(target.path(), &roots(target.path()), "owner", &input).is_err(),
-            "checksum mismatch cannot commit"
+        assert_eq!(
+            import_at(
+                target.path(),
+                &roots(target.path()),
+                "owner",
+                &input,
+                || Ok(())
+            )
+            .unwrap_err()
+            .to_string(),
+            "migration checksum mismatch",
         );
         assert!(Store::open(target.path())
             .unwrap()
@@ -902,10 +1178,24 @@ mod tests {
             .is_none());
         input.manifest.size = bytes.len() as u64;
         input.b64 = B64.encode(&bytes[..MIGRATION_CHUNK_BYTES]);
-        assert!(!import_at(target.path(), &roots(target.path()), "owner", &input).unwrap());
+        assert!(!import_at(
+            target.path(),
+            &roots(target.path()),
+            "owner",
+            &input,
+            || Ok(())
+        )
+        .unwrap());
         input.b64 = B64.encode(vec![b'x'; MIGRATION_CHUNK_BYTES]);
         assert!(
-            import_at(target.path(), &roots(target.path()), "owner", &input).is_err(),
+            import_at(
+                target.path(),
+                &roots(target.path()),
+                "owner",
+                &input,
+                || Ok(())
+            )
+            .is_err(),
             "same offset cannot carry different bytes"
         );
         assert!(Store::open(target.path())
@@ -913,7 +1203,6 @@ mod tests {
             .session(&input.destination)
             .unwrap()
             .is_none());
-        let target_roots = roots(target.path());
         let cwd = target.path().canonicalize().unwrap();
         let relocated = relocated(AgentKind::Claude, &bytes, &cwd).unwrap();
         install_jsonl(&target_roots, &input.manifest, &relocated, &cwd).unwrap();

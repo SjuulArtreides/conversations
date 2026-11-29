@@ -449,7 +449,7 @@ async function outcomeOf(
     status === "uncertain"
       ? "An earlier attempt was interrupted; the host will not repeat it. Check the host."
       : `The host could not ${action}${reason ? `: ${reason}` : "."}`,
-    "failed",
+    status === "uncertain" ? "uncertain" : "failed",
   );
 }
 
@@ -1073,6 +1073,9 @@ export async function pairMachine(
 }
 
 export const hostControl = {
+  migrationWindow(hostId: string) {
+    return withPrivateChannel(hostOrActive(hostId), async (channel) => channel.migrationWindow ?? 1, true);
+  },
   async startupFolder(hostId: string) {
     const result = await withPrivateChannel(
       hostId,

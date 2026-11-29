@@ -769,6 +769,7 @@ pub struct PairedStartSendRow {
 
 pub struct Store {
     pub(super) conn: Connection,
+    pub(super) dir: std::path::PathBuf,
 }
 
 /// PKCS#8 v1 prefix of an Ed25519 seed (RFC 8410), for test identities.
@@ -1383,7 +1384,10 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut conn = open_private(dir, "authz.db")?;
         Self::initialize(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            dir: dir.to_owned(),
+        })
     }
 
     /// Migration and identity creation share one writer transaction. Re-read
