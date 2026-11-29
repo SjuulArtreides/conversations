@@ -372,6 +372,12 @@ CREATE TABLE IF NOT EXISTS paired_machines(
 CREATE TABLE IF NOT EXISTS refused_machines(
   host_id TEXT PRIMARY KEY, host_key BLOB NOT NULL,
   label TEXT NOT NULL, refused_at INTEGER NOT NULL);
+-- Browser keys the owner refused at the startup approval prompt. Bound to the
+-- exact credential id (SHA-256 of the public key), so a new key under the same
+-- label is a new candidate and is offered again. Approving a refused key from
+-- the local page or any other path clears its row.
+CREATE TABLE IF NOT EXISTS refused_browser_keys(
+  kid TEXT PRIMARY KEY, label TEXT NOT NULL, refused_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS peer_challenges(
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   consumed_at INTEGER, kid TEXT, offer_sha256 BLOB);
@@ -427,6 +433,14 @@ pub struct PairedMachine {
 pub struct RefusedMachine {
     pub host_id: String,
     pub host_key: Vec<u8>,
+    pub label: String,
+    pub refused_at: i64,
+}
+
+/// One browser key permanently refused here from the startup approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedBrowserKey {
+    pub kid: String,
     pub label: String,
     pub refused_at: i64,
 }
@@ -1274,6 +1288,12 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cred_id = Self::insert_credential(&tx, kind, alg, public_key, label, grants)?;
+        if kind == Kind::Owner && alg == Alg::Es256 {
+            tx.execute(
+                "DELETE FROM refused_browser_keys WHERE kid = ?1",
+                params![cred_id],
+            )?;
+        }
         tx.commit()?;
         Ok(cred_id)
     }
@@ -3346,6 +3366,42 @@ impl Store {
             params![host_id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Record that the owner permanently refused approval of `kid`, as a reply
+    /// to a startup prompt that showed that exact key. The row is keyed by the
+    /// credential id (SHA-256 of the public key), so a new key under the same
+    /// label is a fresh candidate and is offered again.
+    pub fn refuse_browser_key(&mut self, kid: &str, label: &str, now: i64) -> Result<()> {
+        ensure!(
+            super::envelope::valid_key_id(kid),
+            "that is not a credential id"
+        );
+        let label = machine_label(label);
+        self.conn.execute(
+            "INSERT INTO refused_browser_keys(kid, label, refused_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(kid) DO UPDATE SET label = excluded.label,
+               refused_at = excluded.refused_at",
+            params![kid, label, now],
+        )?;
+        Ok(())
+    }
+
+    /// The browser keys permanently refused here, ordered by label.
+    pub fn refused_browser_keys(&self) -> Result<Vec<RefusedBrowserKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kid, label, refused_at FROM refused_browser_keys
+             ORDER BY label, kid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RefusedBrowserKey {
+                kid: r.get(0)?,
+                label: r.get(1)?,
+                refused_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Whether `kid` holds every [`FULL_CONTROL`] capability here, host-wide,

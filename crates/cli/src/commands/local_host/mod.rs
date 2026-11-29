@@ -3,6 +3,7 @@
 mod access_metadata;
 pub(crate) mod agent_link;
 pub(crate) mod authz;
+mod browser_pairing;
 mod cmux;
 mod codex;
 mod communication;
@@ -32,6 +33,7 @@ mod subject;
 #[cfg(test)]
 mod test_support;
 pub(crate) mod transfers;
+mod untrusted;
 mod web;
 mod wrapper;
 pub(crate) use wrapper::peer_input;

@@ -349,12 +349,15 @@ it("submits only the compared published key and selected permissions for the cho
 });
 
 describe("browser keys waiting for approval", () => {
-  it("lists your account's unapproved fingerprints and approves one with full access in a single click", async () => {
+  it.each([
+    [false, "Approve"],
+    [true, "Approve previously refused key"],
+  ] as const)("labels the approval action for refusal status %s and sends the full grants", async (refused, action) => {
     const user = userEvent.setup();
     const base = vi.mocked(localRequest).getMockImplementation()!;
     vi.mocked(localRequest).mockImplementation(async (path, init) => {
       if (path === "/api/waiting-keys")
-        return { email: "me@example.com", keys: [first] } as never;
+        return { email: "me@example.com", keys: [{ ...first, previously_refused: refused }] } as never;
       return base(path, init);
     });
     renderWithProviders(<LocalHostTrust />);
@@ -368,7 +371,7 @@ describe("browser keys waiting for approval", () => {
     );
 
     // One click: the fingerprint is on screen and the key is your own.
-    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: action }));
 
     await waitFor(() =>
       expect(localRequest).toHaveBeenCalledWith(

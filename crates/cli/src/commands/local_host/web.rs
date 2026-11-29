@@ -28,6 +28,7 @@ mod ui_tests;
 #[path = "web_transfers.rs"]
 mod uploads;
 include!(concat!(env!("OUT_DIR"), "/frontend_assets.rs"));
+use super::browser_pairing::DirectoryKey;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -580,32 +581,41 @@ struct Search {
 /// GET `path` (with `query`) on the server with the saved login. Only the
 /// parsed public fields leave this process; the saved login never does.
 async fn server_get<T: serde::de::DeserializeOwned>(
-    state: &WebState,
+    server: &str,
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<T> {
-    let cookie = crate::credentials::cookie_for(&state.server).context("no saved login")?;
+    let cookie = crate::credentials::cookie_for(server).context("no saved login")?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
-    let mut url = reqwest::Url::parse(&format!("{}{path}", state.server))?;
-    url.query_pairs_mut().extend_pairs(query);
-    Ok(client
+    let mut url = reqwest::Url::parse(&format!("{}{path}", server.trim_end_matches('/')))?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let mut response = client
         .get(url)
         .header(reqwest::header::COOKIE, cookie)
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?)
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= 256 * 1024 - bytes.len(),
+            "directory response too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn users(State(state): State<Arc<WebState>>, Query(search): Query<Search>) -> Response {
     let result: Result<Value> = async {
         anyhow::ensure!(search.q.len() <= 200, "search too long");
         let directory: Directory = server_get(
-            &state,
+            &state.server,
             "/api/user-keys",
             &[("q", &search.q), ("limit", "20")],
         )
@@ -622,35 +632,70 @@ struct Me {
 }
 
 /// Browser keys the saved login's own account published that this host has
-/// not approved (or has revoked). Listing one grants nothing: the owner still
+/// never enrolled. Listing one grants nothing: the owner still
 /// compares its fingerprint and approves it here.
 async fn waiting_keys(State(state): State<Arc<WebState>>) -> Response {
-    let result: Result<Value> = async {
-        let me: Me = server_get(&state, "/api/me", &[]).await?;
-        let directory: Directory = server_get(
-            &state,
-            "/api/user-keys",
-            &[("q", &me.email), ("limit", "20")],
-        )
-        .await?;
-        let keys = unapproved_own_keys(
-            directory,
-            &me.email,
-            &super::access_metadata::list(&state.dir)?,
-        );
-        Ok(json!({"email": me.email, "keys": keys}))
-    }
-    .await;
-    match result {
-        Ok(value) => Json(value).into_response(),
+    match waiting_directory(&state.server, &state.dir).await {
+        Ok((email, candidates, refused)) => {
+            let keys: Vec<_> = candidates
+                .into_iter()
+                .map(|candidate| {
+                    json!({
+                        "kid": candidate.kid,
+                        "public_key": candidate.public_key_b64,
+                        "alg": "es256",
+                        "label": candidate.label,
+                        "created_at": candidate.created_at,
+                        "previously_refused": refused.contains(&candidate.kid),
+                    })
+                })
+                .collect();
+            Json(json!({ "email": email, "keys": keys })).into_response()
+        }
         Err(_) => error(
             StatusCode::BAD_GATEWAY,
             "Could not load your published browser keys. Check your saved server login.",
         ),
     }
 }
+pub(super) async fn waiting_directory(
+    server: &str,
+    dir: &Path,
+) -> Result<(
+    String,
+    Vec<super::browser_pairing::Candidate>,
+    std::collections::HashSet<String>,
+)> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let me: Me = server_get(server, "/api/me", &[]).await?;
+        let directory: Directory = server_get(
+            server,
+            "/api/user-keys",
+            &[("q", &me.email), ("limit", "20")],
+        )
+        .await?;
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let entries =
+                unapproved_own_keys(directory, &me.email, &super::access_metadata::list(&dir)?);
+            let refused = Store::open(&dir)?
+                .refused_browser_keys()?
+                .into_iter()
+                .map(|r| r.kid)
+                .collect();
+            Ok((
+                me.email,
+                super::browser_pairing::candidates(&entries, &[], &[]),
+                refused,
+            ))
+        })
+        .await?
+    })
+    .await?
+}
+
 /// Keys published by exactly `email` (the directory search is fuzzy) whose
-/// fingerprint has no active credential here.
+/// fingerprint has no credential row here, including revoked rows.
 fn unapproved_own_keys(
     directory: Directory,
     email: &str,
@@ -664,8 +709,9 @@ fn unapproved_own_keys(
         .filter(|key| {
             !credentials
                 .iter()
-                .any(|credential| !credential.revoked && credential.kid == key.kid)
+                .any(|credential| credential.kid == key.kid)
         })
+        .take(20)
         .collect()
 }
 
@@ -679,15 +725,6 @@ struct DirectoryUser {
     display_name: Option<String>,
     keys: Vec<DirectoryKey>,
 }
-#[derive(Deserialize, serde::Serialize)]
-struct DirectoryKey {
-    kid: String,
-    alg: String,
-    public_key: String,
-    label: String,
-    created_at: String,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Trust {
@@ -720,7 +757,9 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
         );
     }
     match authz::enroll_from_cli(&state.dir,"owner","es256",&input.public_key,&input.label,&input.grants) {
-        Ok((kid,_)) => Json(json!({"kid":kid})).into_response(),
+        Ok((kid,_)) => {
+            Json(json!({"kid":kid})).into_response()
+        }
         Err(e) if e.to_string().contains("already enrolled") => error(StatusCode::CONFLICT,"This key is already enrolled. Its existing permissions were not changed."),
         Err(_) => error(StatusCode::BAD_REQUEST,"Could not trust this key. Use a label of 1–64 printable characters and valid permissions."),
     }
@@ -851,7 +890,7 @@ mod tests {
         let key = |kid: &str| DirectoryKey {
             kid: kid.into(),
             alg: "es256".into(),
-            public_key: "BB".into(),
+            public_key_b64: "BB".into(),
             label: kid.into(),
             created_at: "2026-11-28T00:00:00Z".into(),
         };
@@ -884,7 +923,7 @@ mod tests {
             &[credential("approved", false), credential("revoked", true)],
         );
         let kids: Vec<_> = waiting.iter().map(|key| key.kid.as_str()).collect();
-        assert_eq!(kids, ["revoked", "new"]);
+        assert_eq!(kids, ["new"]);
     }
 
     struct Fixture {

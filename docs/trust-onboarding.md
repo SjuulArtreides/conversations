@@ -159,6 +159,66 @@ The server only tells the browser which machines your account connected. The
 browser connects only after the machine answers with a statement signed by its
 own identity key.
 
+### Approve at host startup, from the terminal
+
+Useful on a remote Coder workspace or any machine reached over SSH, where
+loading the local host page needs a port forward. When `conversations host`
+starts on an interactive terminal, after the machine pairing prompt it also
+walks you through browser keys your account published that this host has not
+approved and has not permanently refused. Each one looks like this:
+
+```
+Account directory suggestion. The server chooses which keys appear here.
+The host cannot verify ownership.
+Claimed label (unverified): "Pixel 7"
+Claimed publication (unverified): 2026-11-29 12:00:00 UTC
+
+Compare this locally computed fingerprint with your browser's display:
+6iEj_5Q3Ks7kJnjzqzOi4uExAQOjpbjqXxbboEeiiJ4
+[a] approve here  [n] not now  [r] refuse
+>
+```
+
+- `a` approves through the same code path as the local host page's Approve
+  button and gives the browser the same full access. The exact public key
+  whose fingerprint was shown is what gets enrolled; the fingerprint is
+  recomputed locally. Type `a` or `approve` after comparing the full
+  fingerprint. The prompt also accepts `y` and `yes`.
+- Plain Enter (or EOF) means "not now": the key is offered again at the next
+  startup. The default on EOF or an empty line is never "approve".
+- `r` refuses this time, then asks whether to refuse permanently. A
+  permanent refusal is bound to that exact credential id and the key is not
+  offered again in the terminal until you clear it. To recover, approve the
+  same key using **Approve previously refused key** on the local Host access
+  page. A different key with the same label has its own refusal status.
+  A revoked credential stays revoked. Publish a fresh key to enroll again.
+
+Keys that appear while the host is already running are not offered in this
+prompt — it only runs at startup. Restart `conversations host` to pick up a
+key you published later, or approve it from the local host page.
+
+With no interactive terminal (a service manager or SSH without
+a TTY), the host prints one hint line per waiting key pointing at the local
+host page instead, and never approves anything by itself:
+
+```
+No terminal: skipping the browser approval prompt. 1 browser key(s) waiting:
+  6iEj_5Q3Ks7kJnjzqzOi4uExAQOjpbjqXxbboEeiiJ4  Unverified account label: "Pixel 7"
+  Run conversations open on this host and choose Waiting for approval.
+```
+
+A detached tmux pane retains its terminal. Attach to answer a pending prompt.
+
+Set `CONVERSATIONS_NO_STARTUP_BROWSER_APPROVAL=1` to opt out of the prompt
+and the hint block entirely.
+
+The directory chooses the suggestions. A compromised server can list its
+own key under your account and label it like your phone. Compare the full
+fingerprint on the host with the fingerprint displayed by your phone under
+**Publish my fingerprint**. Approve only when the two match. The host can
+check the key bytes against the directory fingerprint. Only you can check
+what your phone displays.
+
 ### Check the ready state
 
 Back in the hosted app, all three steps show a check mark, and the page

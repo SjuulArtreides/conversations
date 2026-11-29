@@ -124,45 +124,30 @@ pub(super) fn foreground() -> bool {
 }
 
 /// Offer browser onboarding when this start is interactive and no browser is
-/// approved. Returns at once; keep the guard until the host stops.
-pub(super) fn offer(dir: &Path, server: &str, cmux: bool) -> Option<TerminalRestore> {
+/// approved. The daemon runs this stage on its startup worker.
+pub(super) fn offer(dir: &Path, server: &str, cmux: bool, can_prompt: bool) {
     let env = |name: &str| std::env::var(name).ok();
-    if !interactive(
-        std::io::stdin().is_terminal() && foreground(),
-        std::io::stderr().is_terminal(),
-        cmux,
-        env,
-    ) || has_browser_credential(dir).unwrap_or(true)
+    if !can_prompt
+        || !interactive(
+            std::io::stdin().is_terminal() && foreground(),
+            std::io::stderr().is_terminal(),
+            cmux,
+            env,
+        )
+        || has_browser_credential(dir).unwrap_or(true)
     {
-        return None;
+        return;
     }
-    // SAFETY: termios is plain data; tcgetattr fully initializes it on success.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
-        return None;
+    if let Err(error) = run(dir, server) {
+        if interrupted(&error) {
+            // Same outcome as Ctrl-C without the prompt: the daemon's
+            // signal handler stops the host cleanly.
+            // SAFETY: signalling our own process has no preconditions.
+            unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+        } else {
+            eprintln!("Browser setup stopped: {error:#}. The host keeps running; approve a browser later from Host access.");
+        }
     }
-    let (dir, server) = (dir.to_path_buf(), server.to_owned());
-    std::thread::Builder::new()
-        .name("browser-onboarding".into())
-        .spawn(move || {
-            // Serialize with sibling startup prompts (machine pairing) so the
-            // two threads never fight over the terminal.
-            let _guard = super::machine_pairing::terminal_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = run(&dir, &server) {
-                if interrupted(&error) {
-                    // Same outcome as Ctrl-C without the prompt: the daemon's
-                    // signal handler stops the host cleanly.
-                    // SAFETY: signalling our own process has no preconditions.
-                    unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
-                } else {
-                    eprintln!("Browser setup stopped: {error:#}. The host keeps running; approve a browser later from Host access.");
-                }
-            }
-        })
-        .ok()?;
-    Some(TerminalRestore(saved))
 }
 
 fn interrupted(error: &anyhow::Error) -> bool {

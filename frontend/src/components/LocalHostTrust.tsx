@@ -103,7 +103,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
   const waiting = useQuery({
     queryKey: ["local-host-waiting-keys"],
     queryFn: () =>
-      localRequest<{ email: string; keys: PublishedBrowserKey[] }>(
+      localRequest<{ email: string; keys: (PublishedBrowserKey & { previously_refused: boolean })[] }>(
         "/api/waiting-keys",
       ),
     enabled: local,
@@ -263,7 +263,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                 >
                   {trust.isPending && trust.variables?.kid === key.kid
                     ? "Approving…"
-                    : "Approve"}
+                    : key.previously_refused ? "Approve previously refused key" : "Approve"}
                 </Button>
                 {trust.variables?.kid === key.kid && trust.error && (
                   <p role="alert" className="text-sm text-destructive">
