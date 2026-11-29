@@ -792,9 +792,11 @@ async fn run_with(
         file_receiver: true,
         transfer_gate: true,
         effect_gate: true,
+        paired_end_gate: true,
         in_place,
     };
-    let marker = release_marker(dir, &registration.launch.id, std::process::id());
+    let session_id = registration.launch.id.clone();
+    let marker = release_marker(dir, &session_id, std::process::id());
     let transfer_table = Arc::new(super::transfers::TransferTable::gated(gate.clone()));
     let file_stage = Arc::new(Mutex::new(FileStage::new()));
     // Content the host received on the private channel; stopped at exit.
@@ -817,6 +819,7 @@ async fn run_with(
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut remote_input_lagged = false;
+    let mut paired_hangup = false;
     let (code, interrupted) = loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -883,6 +886,20 @@ async fn run_with(
                     screen.lock().unwrap().resize(cols, rows);
                 }
                 ServerMessage::End => break (0, false),
+                ServerMessage::PairedEnd { end } => {
+                    let applied = super::authz::store::Store::open(dir).and_then(|mut store| {
+                        store.apply_paired_end(&session_id, Some(std::process::id()), &end, || {
+                            child_guard.hangup();
+                            paired_hangup = true;
+                        })
+                    });
+                    if let Err(error) = applied {
+                        eprintln!("Cannot settle paired End: {error:#}");
+                    }
+                    if paired_hangup {
+                        break (0, false);
+                    }
+                }
                 ServerMessage::Repaint => screen.lock().unwrap().repaint(),
                 _ => {}
             }
@@ -891,7 +908,9 @@ async fn run_with(
     running.store(false, Ordering::Relaxed);
     content_shutdown.trigger();
     // Give shells and agents a short chance to save history and flush state.
-    child_guard.hangup();
+    if !paired_hangup {
+        child_guard.hangup();
+    }
     let mut child_reaped = false;
     for _ in 0..15 {
         if child.try_wait()?.is_some() {

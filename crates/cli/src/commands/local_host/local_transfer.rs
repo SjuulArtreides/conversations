@@ -192,6 +192,7 @@ mod tests {
                     file_receiver: true,
                     transfer_gate: true,
                     effect_gate: true,
+                    paired_end_gate: false,
                     in_place: false,
                 },
                 resume_published: None,

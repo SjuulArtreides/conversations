@@ -13,6 +13,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::envelope::{key_id, Alg, Cap, Operation, Verified};
+use crate::commands::local_host::protocol::PairedEnd;
 
 pub type PrPollCandidate = (String, String, i64, Option<String>);
 
@@ -2448,6 +2449,151 @@ impl Store {
         Ok(decision)
     }
 
+    /// Persist the wrapper-bound End next to its replay journal entry.
+    pub fn queue_paired_end(&mut self, op: &Verified, pid: u32) -> Result<PairedEnd> {
+        let Operation::PairedAgentEnd {
+            session,
+            source,
+            source_host,
+        } = &op.op
+        else {
+            bail!("expected paired End");
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !same_authority(&tx, op, now_secs())? {
+            return Err(
+                super::dispatch::Revoked("paired authority changed before queueing End").into(),
+            );
+        }
+        ensure!(
+            Self::read_pending_paired_end(&tx, session)?.is_none(),
+            "another paired End is awaiting delivery"
+        );
+        let end = PairedEnd {
+            pid,
+            kid: op.kid.clone(),
+            jti: op.jti.clone(),
+            exp: op.exp,
+            admitted_under: op
+                .admitted_under
+                .clone()
+                .context("missing paired End authority")?,
+            source: source.clone(),
+            source_host: source_host.clone(),
+        };
+        ensure!(
+            tx.execute(
+                "UPDATE op_journal SET result=?3
+             WHERE kid=?1 AND jti=?2 AND state='dispatching'",
+                params![
+                    end.kid,
+                    end.jti,
+                    format!("pending_paired_end:{}", serde_json::to_string(&end)?)
+                ],
+            )? == 1,
+            "paired End journal entry is unavailable"
+        );
+        tx.commit()?;
+        Ok(end)
+    }
+
+    fn read_pending_paired_end(conn: &Connection, session: &str) -> Result<Option<PairedEnd>> {
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT result FROM op_journal WHERE session_id=?1 AND cap='session.write'
+             AND state IN ('dispatching', 'uncertain') AND result GLOB 'pending_paired_end:*'",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        marker
+            .map(|value| {
+                Ok(serde_json::from_str(
+                    value
+                        .strip_prefix("pending_paired_end:")
+                        .context("invalid paired End marker")?,
+                )?)
+            })
+            .transpose()
+    }
+
+    pub fn pending_paired_end(&self, session: &str) -> Result<Option<PairedEnd>> {
+        Self::read_pending_paired_end(&self.conn, session)
+    }
+
+    pub fn paired_end_delivery(&self, op: &Verified) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN state='done' THEN 1
+                         WHEN result='paired_end_refused_at_delivery' THEN 0 END
+             FROM op_journal WHERE kid=?1 AND jti=?2",
+                params![op.kid, op.jti],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The wrapper calls this at the terminal effect. A queued message alone
+    /// confers no authority, and the same marker can only settle once.
+    pub fn apply_paired_end(
+        &mut self,
+        session: &str,
+        pid: Option<u32>,
+        end: &PairedEnd,
+        hangup: impl FnOnce(),
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::read_pending_paired_end(&tx, session)?.as_ref() != Some(end) {
+            return Ok(false);
+        }
+        let op = Verified {
+            kid: end.kid.clone(),
+            jti: end.jti.clone(),
+            dlg: None,
+            iat: 0,
+            exp: end.exp,
+            payload_sha256: Vec::new(),
+            op: Operation::PairedAgentEnd {
+                session: session.into(),
+                source: end.source.clone(),
+                source_host: end.source_host.clone(),
+            },
+            grant_epoch: 0,
+            admitted_under: Some(end.admitted_under.clone()),
+        };
+        let allowed = pid == Some(end.pid) && same_authority(&tx, &op, now_secs())?;
+        let (state, result) = if allowed {
+            tx.execute("DELETE FROM local_restore WHERE session_id=?1", [session])?;
+            (
+                "done",
+                serde_json::json!({
+                    "event": "paired_end",
+                    "source_host": end.source_host,
+                    "source_session": end.source,
+                    "child_session": session,
+                })
+                .to_string(),
+            )
+        } else {
+            ("failed", "paired_end_refused_at_delivery".into())
+        };
+        tx.execute(
+            "UPDATE op_journal SET state=?3, result=?4 WHERE kid=?1 AND jti=?2",
+            params![end.kid, end.jti, state, result],
+        )?;
+        if allowed {
+            hangup();
+        }
+        tx.commit()?;
+        Ok(allowed)
+    }
+
     /// Move an OPEN entry (`admitted` or `dispatching`) to `state`. A settled entry
     /// never changes here: in particular a start that its connected wrapper already
     /// confirmed (see [`Store::confirm_start`]) is not regressed to `uncertain` by
@@ -2460,7 +2606,9 @@ impl Store {
         result: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE op_journal SET state = ?3, result = ?4
+            "UPDATE op_journal SET state = ?3,
+               result = CASE WHEN ?3='uncertain' AND result GLOB 'pending_paired_end:*'
+                             THEN result ELSE ?4 END
              WHERE kid = ?1 AND jti = ?2 AND state IN ('admitted', 'dispatching')",
             params![kid, jti, state.as_str(), result],
         )?;

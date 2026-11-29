@@ -172,6 +172,7 @@ fn host_for(w: &World, central: &Central) -> (Arc<Host>, mpsc::Receiver<ServerMe
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
             resume_published: None,
@@ -1781,6 +1782,7 @@ fn an_older_wrapper_without_the_effect_gate_receives_no_remote_effect() {
                 file_receiver: true,
                 transfer_gate: true,
                 effect_gate: true,
+                paired_end_gate: false,
                 in_place: false,
             },
         })

@@ -190,28 +190,6 @@ pub fn outcome_error(error: &anyhow::Error) -> anyhow::Error {
 /// giving up) keeps its state.
 pub fn finish(dir: &Path, op: &Verified, outcome: &Result<()>) -> Result<()> {
     let mut store = Store::open(dir)?;
-    if let (
-        Ok(()),
-        Operation::PairedAgentEnd {
-            session,
-            source,
-            source_host,
-        },
-    ) = (outcome, &op.op)
-    {
-        let event = serde_json::json!({
-            "event": "paired_end",
-            "source_host": source_host,
-            "source_session": source,
-            "child_session": session,
-        });
-        return store.mark(
-            &op.kid,
-            &op.jti,
-            JournalState::Done,
-            Some(&event.to_string()),
-        );
-    }
     match outcome {
         Ok(()) => store.mark(
             &op.kid,

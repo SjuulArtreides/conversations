@@ -399,6 +399,11 @@ impl NativeHost {
         }
     }
 
+    /// Crash the fixture daemon, leaving its wrappers free to reconnect.
+    pub fn crash_daemon(&mut self) {
+        self.child = None;
+    }
+
     /// Stop the host process (its wrappers and agents end with it).
     pub async fn stop(&mut self) {
         self.child = None;

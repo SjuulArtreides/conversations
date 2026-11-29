@@ -1076,6 +1076,8 @@ impl Host {
 
     /// Request End on this exact registration and wait for its proof of exit.
     async fn end_registered(&self, id: &str, op: Option<&authz::envelope::Verified>) -> Result<()> {
+        let paired =
+            op.filter(|op| matches!(op.op, authz::envelope::Operation::PairedAgentEnd { .. }));
         let mut exited = {
             let sessions = self.sessions.lock().unwrap();
             let session = sessions
@@ -1095,18 +1097,21 @@ impl Host {
                 })
             };
             let close_restore = || authz::store::Store::open(&self.dir)?.close_for_restore(id);
-            if let Some(op) =
-                op.filter(|op| matches!(op.op, authz::envelope::Operation::PairedAgentEnd { .. }))
-            {
+            if let Some(op) = paired {
+                if !session.registration.paired_end_gate {
+                    return Err(UpgradeRequired.into());
+                }
+                let pid = session
+                    .pid
+                    .context("paired End needs a registered wrapper PID")?;
+                let delivery = session
+                    .commands
+                    .try_reserve()
+                    .map_err(|_| PrivateFailure("terminal control queue unavailable"))?;
                 authz::dispatch::begin(&self.dir, op)?;
-                let sent = authz::dispatch::with_paired_effect(&self.dir, op, || {
-                    record_end();
-                    deliver()
-                })?;
-                close_restore().map_err(|error| authz::dispatch::EffectUncertain(format!(
-                    "the terminal received the end but its restore intent could not be closed: {error:#}"
-                )))?;
-                sent?;
+                let end = authz::store::Store::open(&self.dir)?.queue_paired_end(op, pid)?;
+                crash_point("end-delivery");
+                delivery.send(ServerMessage::PairedEnd { end });
             } else {
                 if let Some(op) = op {
                     authz::dispatch::begin(&self.dir, op)?;
@@ -1118,14 +1123,30 @@ impl Host {
             session.exited.clone()
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        if matches!(
-            tokio::time::timeout_at(deadline, exited.wait_for(|reaped| *reaped)).await,
-            Ok(Ok(_))
-        ) {
-            return Ok(());
+        if let Some(op) = paired {
+            // Reconnect can replace the exit watch, but the wrapper always
+            // settles the same durable operation before it tears down the PTY.
+            while tokio::time::Instant::now() < deadline {
+                match authz::store::Store::open(&self.dir)?.paired_end_delivery(op)? {
+                    Some(false) => {
+                        return Err(
+                            authz::dispatch::Revoked("paired End refused at delivery").into()
+                        )
+                    }
+                    Some(true) if *exited.borrow() => return Ok(()),
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        } else {
+            if matches!(
+                tokio::time::timeout_at(deadline, exited.wait_for(|reaped| *reaped)).await,
+                Ok(Ok(_))
+            ) {
+                return Ok(());
+            }
+            // A socket closing gives no evidence about the child in either direction.
+            tokio::time::sleep_until(deadline).await;
         }
-        // A socket closing gives no evidence about the child in either direction.
-        tokio::time::sleep_until(deadline).await;
         Err(authz::dispatch::EffectUncertain(
             "The stop could not be confirmed. Your session may still be running.".into(),
         )
@@ -1881,6 +1902,15 @@ async fn session(
                 clear_pending_end(&host.dir, &id);
             }
         }
+        let mut store = authz::store::Store::open(&host.dir)?;
+        if let Some(end) = store.pending_paired_end(&id)? {
+            if registration.paired_end_gate && registration.reconnecting && pid == Some(end.pid) {
+                crash_point("end-delivery");
+                let _ = commands.try_send(ServerMessage::PairedEnd { end });
+            } else {
+                store.apply_paired_end(&id, None, &end, || {})?;
+            }
+        }
         if !registration.effect_gate {
             eprintln!("Terminal {id}: {UpgradeRequired}");
         }
@@ -1952,6 +1982,15 @@ async fn session(
     let (mut read, mut write) = socket.into_split();
     guard.tasks.push(tokio::spawn(async move {
         while let Some(message) = commands_rx.recv().await {
+            if matches!(message, ServerMessage::PairedEnd { .. })
+                && super::private_peer::test_hooks::pause_at_barrier(
+                    "CONVERSATIONS_TEST_BEFORE_PAIRED_END_DELIVERY",
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
             if write_message(&mut write, &message).await.is_err() {
                 return;
             }
@@ -5540,6 +5579,7 @@ else: print('{}')
                             file_receiver: false,
                             transfer_gate: false,
                             effect_gate: true,
+                            paired_end_gate: false,
                             in_place: false,
                         },
                         resume_published: None,
@@ -5615,6 +5655,7 @@ else: print('{}')
             file_receiver: false,
             transfer_gate: false,
             effect_gate: true,
+            paired_end_gate: false,
             in_place: false,
         };
         let host = Host {
@@ -5875,6 +5916,7 @@ esac
                     reconnecting: false,
                     file_receiver: false,
                     transfer_gate: false, effect_gate: true,
+                    paired_end_gate: false,
                     in_place,
                 };
                 let host = Host {
@@ -6047,6 +6089,7 @@ esac
                         file_receiver: true,
                         transfer_gate: true,
                         effect_gate: true,
+                        paired_end_gate: false,
                         in_place: false,
                     },
                     resume_published: None,
@@ -6879,6 +6922,7 @@ esac
                         file_receiver: false,
                         transfer_gate: false,
                         effect_gate: false,
+                        paired_end_gate: false,
                         in_place: false,
                     },
                     resume_published: None,

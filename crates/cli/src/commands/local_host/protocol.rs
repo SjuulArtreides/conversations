@@ -74,6 +74,8 @@ pub struct Registration {
     /// authority field, so the host sends them no remote effect at all.
     #[serde(default)]
     pub effect_gate: bool,
+    #[serde(default)]
+    pub paired_end_gate: bool,
     /// `start-agent`: the agent runs in the terminal it was started from, so
     /// the host keeps it on that exact cmux surface and workspace, even the
     /// host's own, and never moves or reorders it. Placement only; it grants
@@ -299,6 +301,17 @@ pub fn clear_pending_end(dir: &std::path::Path, id: &str) {
     if let Ok(path) = pending_end_path(dir, id) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedEnd {
+    pub pid: u32,
+    pub kid: String,
+    pub jti: String,
+    pub exp: i64,
+    pub admitted_under: String,
+    pub source: String,
+    pub source_host: String,
 }
 
 /// Input payloads are transient; status exposes only observation counters.
@@ -608,6 +621,9 @@ pub enum ServerMessage {
     },
     Repaint,
     End,
+    PairedEnd {
+        end: PairedEnd,
+    },
     /// Stop sharing this terminal while leaving its local child running.
     Detach,
     Started {

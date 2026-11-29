@@ -1142,6 +1142,7 @@ mod tests {
                                     file_receiver: false,
                                     transfer_gate: false,
                                     effect_gate: false,
+                                    paired_end_gate: false,
                                     in_place: false,
                                 },
                                 local_input_bytes: 0,

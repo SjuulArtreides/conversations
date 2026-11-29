@@ -985,6 +985,114 @@ async fn journey(mode: Mode, _turn: Option<&Turn>) {
 
 // ----------------------------------------------------- paired-start Stage 2 --
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_paired_end_checks_guest_authority_during_delivery_and_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let central = start_central(&root.join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&root.join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&root.join("b"), &central.url, transport);
+    let delivery_barrier = root.join("end-delivery");
+    std::fs::create_dir(&delivery_barrier).unwrap();
+    a.start().await;
+    b.start_with_env(&[(
+        "CONVERSATIONS_TEST_BEFORE_PAIRED_END_DELIVERY",
+        &delivery_barrier,
+    )])
+    .await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+    a.start_session(S).await;
+    let mut mcp = a.mcp(S, false, &[]).await;
+    let launched = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "keep running until an authorized end",
+                "idempotency_key": "end-delivery-fixture",
+                "agent": "claude",
+                "machine": b_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let child = launched["session_id"].as_str().unwrap().to_owned();
+    let pid_file = b.stubs.join(format!("claude.pid.{child}"));
+    wait_until("the paired child started", 10, || pid_file.exists()).await;
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let child_alive = || {
+        std::process::Command::new("/bin/ps")
+            .args(["-p", pid.trim(), "-o", "pid="])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let grant_guest = format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{child}','session.write',0,NULL);"
+    );
+    let remove_guest = "DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';";
+    let hold = delivery_barrier.join("hold");
+    let ready = delivery_barrier.join("ready");
+    std::fs::write(&hold, b"hold").unwrap();
+    let (queued_end, ()) = tokio::join!(
+        mcp.tool("sessions_end", json!({"session_id": child})),
+        async {
+            wait_until("the paired End is queued for the wrapper", 8, || {
+                ready.exists()
+            })
+            .await;
+            b.authz_sql(&grant_guest);
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&hold).unwrap();
+        }
+    );
+    assert!(queued_end
+        .unwrap_err()
+        .contains("paired End refused at delivery"));
+    assert!(
+        child_alive(),
+        "the queued End reached a guest-writable child"
+    );
+    assert_eq!(b.authz_count("SELECT COUNT(*) FROM op_journal WHERE state='failed' AND result='paired_end_refused_at_delivery'"), 1);
+    b.authz_sql(remove_guest);
+
+    std::fs::write(&hold, b"hold").unwrap();
+    let (lost_end, ()) = tokio::join!(
+        mcp.tool("sessions_end", json!({"session_id": child})),
+        async {
+            wait_until("the paired End is queued before restart", 8, || {
+                ready.exists()
+            })
+            .await;
+            b.crash_daemon();
+            b.authz_sql(&grant_guest);
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&hold).unwrap();
+            b.start().await;
+            wait_until("the reconnected wrapper refused its pending End", 10, || {
+                b.authz_count("SELECT COUNT(*) FROM op_journal WHERE state='failed' AND result='paired_end_refused_at_delivery'") == 2
+            }).await;
+        }
+    );
+    assert!(lost_end.is_err());
+    assert!(child_alive(), "restart replay ended a guest-writable child");
+    b.authz_sql(remove_guest);
+
+    let ended = mcp
+        .tool("sessions_end", json!({"session_id": child}))
+        .await
+        .unwrap();
+    assert_eq!(ended["status"], "ending");
+    wait_until("the authorized End stopped the child", 10, || {
+        !child_alive()
+    })
+    .await;
+}
+
 /// End-to-end real-host test that a paired-machine handoff starts a session on
 /// the paired target, honours idempotency, expands `~`, uses the target's
 /// default cwd when none is given, lists candidates for an ambiguous label,
