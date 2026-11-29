@@ -850,7 +850,9 @@ async fn exercise_touch_wheel(browser: &mut Browser, host: &Host) {
             document.body.append(box);
             const term = pt.touchTerm = new Terminal({{ disableStdin: true }});
             term.open(box);
-            const channel = pt.channels.direct;
+            const channel = await pt.channel.openPrivateChannel({{
+                host: pt.host, key: pt.keys.main, dlg: null
+            }});
             let seq = 0;
             const ch = Array.from(crypto.getRandomValues(new Uint8Array(16)),
                 (b) => b.toString(16).padStart(2, "0")).join("");
@@ -876,14 +878,20 @@ async fn exercise_touch_wheel(browser: &mut Browser, host: &Host) {
                 }},
                 onEnd() {{}}
             }});
-            pt.touchCleanup = () => {{ stream.close(); unbind(); term.dispose(); box.remove(); }};
+            pt.touchCleanup = () => {{
+                stream.close();
+                channel.close();
+                unbind();
+                term.dispose();
+                box.remove();
+            }};
             return true;
             "#,
         ))
         .await;
     assert_eq!(mounted, json!(true), "mount touch terminal: {mounted}");
     // The recording PTY program enables alternate screen and SGR mouse tracking.
-    say(host, SESSION, 5, "\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    say(host, SESSION, 7, "\x1b[?1049h\x1b[?1000h\x1b[?1006h");
     until(
         browser,
         "pt.touchTerm.buffer.active.type === 'alternate' && pt.touchTerm.modes.mouseTrackingMode === 'vt200'",
