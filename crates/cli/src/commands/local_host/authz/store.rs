@@ -251,7 +251,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 25;
+pub(super) const SCHEMA_VERSION: i64 = 26;
 const PAIRED_START_SCHEMA_VERSION: i64 = 24;
 
 /// The per-sender watermark, approval history, and durable outbound delivery
@@ -1445,8 +1445,14 @@ impl Store {
         if version == SCHEMA_VERSION {
             return Ok(());
         }
-        Self::migrate_through_v24(&tx, version)?;
-        tx.execute_batch(PAIRED_VOUCH_SCHEMA)?;
+        if version < 25 {
+            Self::migrate_through_v24(&tx, version)?;
+            tx.execute_batch(PAIRED_VOUCH_SCHEMA)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS op_journal_unsettled_starts ON op_journal(session_id)
+             WHERE cap = 'session.start' AND state NOT IN ('done', 'failed');",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -5861,7 +5867,7 @@ fn paired_start_fail_reports_failure_to_retries() {
 
 #[cfg(test)]
 #[test]
-fn released_pre_paired_start_schemas_upgrade_to_v25() {
+fn released_pre_paired_start_schemas_upgrade_to_current() {
     for version in [18, 19, 20, 22] {
         assert_browser_vouch_upgrade(version);
     }
@@ -5869,7 +5875,7 @@ fn released_pre_paired_start_schemas_upgrade_to_v25() {
 
 #[cfg(test)]
 #[test]
-fn v24_adds_only_vouch_tables_and_v25_reopen_is_read_only() {
+fn v24_adds_vouch_tables_and_restore_index_and_reopen_is_read_only() {
     assert_browser_vouch_upgrade(24);
 }
 
@@ -5988,7 +5994,11 @@ fn assert_browser_vouch_upgrade(version: i64) {
         conn.pragma_query_value::<i64, _>(None, name, |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(pragma(conn, "user_version"), 25, "from schema {version}");
+    assert_eq!(
+        pragma(conn, "user_version"),
+        SCHEMA_VERSION,
+        "from schema {version}"
+    );
     assert_eq!(browser_state(conn), before, "from schema {version}");
     let (vouch_objects, existing_objects): (Vec<_>, Vec<_>) = schema(conn)
         .into_iter()
@@ -6002,7 +6012,13 @@ fn assert_browser_vouch_upgrade(version: i64) {
         "from schema {version}",
     );
     if version == 24 {
-        assert_eq!(existing_objects, schema_before);
+        let unchanged: Vec<_> = existing_objects
+            .iter()
+            .filter(|(name, _)| name != "op_journal_unsettled_starts")
+            .cloned()
+            .collect();
+        assert_eq!(unchanged, schema_before);
+        assert_eq!(existing_objects.len(), schema_before.len() + 1);
     }
     for table in [
         "paired_session_starts",
@@ -6015,7 +6031,10 @@ fn assert_browser_vouch_upgrade(version: i64) {
     let data_version = pragma(conn, "data_version");
     let reopened = Store::open(dir.path()).unwrap();
     assert_eq!(pragma(conn, "data_version"), data_version);
-    assert_eq!(pragma(reopened.connection(), "user_version"), 25);
+    assert_eq!(
+        pragma(reopened.connection(), "user_version"),
+        SCHEMA_VERSION
+    );
     assert_eq!(browser_state(reopened.connection()), before);
     assert_eq!(schema(reopened.connection()), schema(conn));
 }

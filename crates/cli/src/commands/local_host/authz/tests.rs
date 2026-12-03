@@ -1506,6 +1506,72 @@ fn v14_host_upgrade_keeps_identity_and_makes_key_offers_readable() {
     assert_eq!(host_id(dir.path()).unwrap(), identity);
 }
 
+#[test]
+fn journal_upgrade_indexes_unsettled_starts_and_preserves_restore_decisions() {
+    let dir = private_dir();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "DROP INDEX op_journal_unsettled_starts;
+         PRAGMA user_version = 25;
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000)
+         INSERT INTO op_journal(kid,jti,payload_sha256,state,session_id,admitted_at,cap)
+         SELECT 'test', CAST(x AS TEXT), X'00', 'done', 'history', 0, 'session.start' FROM n;",
+        )
+        .unwrap();
+    for (id, cap, state) in [
+        ("admitted", "session.start", "admitted"),
+        ("dispatching", "session.start", "dispatching"),
+        ("uncertain", "session.start", "uncertain"),
+        ("failed", "session.start", "failed"),
+        ("other", "session.write", "admitted"),
+    ] {
+        store
+            .conn
+            .execute(
+                "INSERT INTO op_journal(kid,jti,payload_sha256,state,session_id,admitted_at,cap)
+             VALUES('test',?1,X'00',?2,?1,0,?3)",
+                rusqlite::params![id, state, cap],
+            )
+            .unwrap();
+    }
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    for id in ["admitted", "dispatching", "uncertain"] {
+        assert!(store.session_unsettled(id).unwrap());
+    }
+    for id in ["history", "failed", "other", "missing"] {
+        assert!(!store.session_unsettled(id).unwrap());
+    }
+    let plan: String = store
+        .conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM op_journal WHERE session_id = ?1
+         AND cap = 'session.start' AND state NOT IN ('done', 'failed')",
+            ["missing"],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("SEARCH op_journal USING INDEX op_journal_unsettled_starts"),
+        "{plan}"
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE op_journal SET state='done' WHERE jti='uncertain'",
+            [],
+        )
+        .unwrap();
+    assert!(!store.session_unsettled("uncertain").unwrap());
+    drop(store);
+    assert!(!Store::open(dir.path())
+        .unwrap()
+        .session_unsettled("uncertain")
+        .unwrap());
+}
+
 // ---- private channel: offers, challenges and private reads ----
 
 fn offer_for(signer: &Signer, challenge: &str, dlg: Option<&str>) -> super::envelope::PeerOffer {
