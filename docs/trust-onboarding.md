@@ -20,6 +20,9 @@ There are three separate steps, and only the last one grants anything:
 A browser key belongs to one browser profile. A different browser, a new
 profile or a private window has a different key, so it needs its own approval.
 
+If you already run a host and want to change the CLI or server, see
+[Migrate an existing host](migrate-existing-host.md).
+
 ## Prerequisites
 
 - **A server account.** You have an account on the Conversations server.
@@ -88,17 +91,21 @@ with `chd1.`. It is public, and is the same value that
 2. Open **Settings** → **Host access**.
 3. Under **Set up your machine**, fill in:
    - **Host descriptor**: paste the descriptor;
-   - **Machine name**: a name for this machine;
-   - **Browser name**: a name for this browser.
+   - **Machine name**: a name for this machine.
 4. Choose **Connect machine**.
+
+If the page already lists a machine, open **Advanced**. Enter the
+new host descriptor and a machine name. Set **Authorization** to
+**Locally trusted browser key** and choose **Pair host**. Then select the new
+machine under **Set up your machine**.
 
 ![Hosted Set up your machine form with descriptor, machine name and browser name](images/trust-onboarding/04-hosted-connect-machine.png)
 
 *4. Connecting the machine from the hosted app.*
 
-When the host is running, **Machine connected** turns to *Online*. The
-browser is still *Not approved*: being online grants nothing. Choose **Prepare
-this browser for approval**.
+When the host runs, **Machine connected** shows *Online*. The browser still
+shows *Not approved*. Enter a **Browser name**, then choose **Prepare this
+browser for approval**.
 
 ![Machine online, browser not approved, with Prepare this browser for approval](images/trust-onboarding/05-hosted-online-not-approved.png)
 
@@ -222,6 +229,9 @@ what your phone displays.
 
 ### Check the ready state
 
+If the page waits for approval, choose **Check browser approval** after the
+host owner trusts the key.
+
 Back in the hosted app, all three steps show a check mark, and the page
 confirms that the machine verified this browser.
 
@@ -265,8 +275,9 @@ account has no access to your host.
      connect to the right machine.
    - Never send cookies, `open` links or passwords.
 2. They open **Settings** → **Host access** in the hosted app.
-3. They paste the descriptor, name the machine and their browser, then choose
-   **Connect machine**.
+3. They paste the descriptor, name the machine, then choose **Connect machine**.
+   If they already have a machine, they follow the
+   **Advanced** steps above. [Connect the machine in the hosted app](#connect-the-machine-in-the-hosted-app)
 
 They see the machine *Online* and their browser *Not approved*.
 
@@ -274,7 +285,8 @@ They see the machine *Online* and their browser *Not approved*.
 
 *13. The other person is connected to your machine, but not approved.*
 
-They choose **Prepare this browser for approval**, which publishes their key
+They enter a **Browser name** and choose **Prepare this browser for approval**.
+This publishes their key
 and shows their full fingerprint. They keep the page open.
 
 ![The other person waiting for approval, showing their fingerprint](images/trust-onboarding/14-guest-waiting-fingerprint.png)
@@ -523,7 +535,13 @@ The page keeps checking while it is open. On the machine itself, `open` and
 
 **An old host is still running after an upgrade.** `start-agent` fails with
 *the local host in … is too old for `start-agent`; restart it with the current
-`conversations host`*. Stop the old host and start it again.
+`conversations host`*. Restart the host with the current CLI and its existing
+runtime directory. See [Migrate an existing host](migrate-existing-host.md).
+
+**The browser still shows an approval error after a server update.** Reload the
+hosted page without its cached assets. Check the version in the page header and
+select the intended machine. Choose **Check browser approval** if the button
+appears.
 
 **No published key, or an unknown key.**
 - If **Add person** finds no one, ask the person to choose **Prepare this
@@ -535,8 +553,9 @@ The page keeps checking while it is open. On the machine itself, `open` and
 
 **The wrong machine is selected.** When a browser is connected to more than one
 machine, the hosted setup shows a **Machine** selector. Choose the machine
-whose host approved this browser. Approval on one host grants nothing on
-another.
+that you want to use. Each host checks this browser's approval. Paired hosts
+can also trust the key through a verified vouch. See
+[Browser access on paired machines](pair-your-machines.md#browser-access-on-paired-machines).
 
 **Permissions need review.** *Needs review — current permissions are
 insufficient* means the key is approved, but not for reading history and

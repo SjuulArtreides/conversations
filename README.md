@@ -54,6 +54,10 @@ connect your browser and give
 someone else access to your host, follow the
 [trust onboarding walkthrough](docs/trust-onboarding.md).
 
+If you already have a host, use
+[Migrate an existing host](docs/migrate-existing-host.md) to switch the CLI or
+server and recover your browser connection.
+
 To delegate work to another agent or exchange messages between sessions, see
 [handoffs and agent-to-agent communication](docs/agent-handoffs-and-messaging.md).
 To let your own machines control each other, pair them once: see

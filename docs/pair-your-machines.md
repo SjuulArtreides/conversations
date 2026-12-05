@@ -204,8 +204,10 @@ for a key on this host, revoke it here. In this host's local **Host access**
 page, **Allow future vouches** clears that refusal. The key stays revoked
 until a fresh vouch arrives from a current pairing.
 
-Both hosts need a version with browser vouching. Hosts running 0.80.0 or
-earlier continue using their existing approvals.
+Both hosts need Conversations v0.82.0 or later for browser vouching. On older
+hosts, each browser still needs a local approval. Use the v0.82.2 web app or
+later to verify a browser approval on a host with vouch records. See
+[Migrate an existing host](migrate-existing-host.md) for upgrade steps.
 
 ## Unpair
 

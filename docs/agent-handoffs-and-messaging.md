@@ -10,6 +10,9 @@ subcommands.
 
 ## Prepare the source session
 
+If you already use the Conversations MCP and are switching the CLI or server,
+follow [Migrate an existing host](migrate-existing-host.md) first.
+
 Use the same server in each terminal:
 
 ```sh
