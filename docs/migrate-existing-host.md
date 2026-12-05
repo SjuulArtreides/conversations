@@ -16,6 +16,7 @@ preserves the history in the local runtime directory.
    or a service.
 2. Record its server URL and runtime directory. Check its `--runtime-dir` option,
    its `CONVERSATIONS_HOST_DIR` environment variable, and its startup settings.
+   The host prints the path on its `Runtime:` line at startup.
 3. Use your existing CLI to check the sessions attached to that runtime.
    Record the session IDs or cmux workspaces that you expect to see after the
    restart. If your CLI provides `credential identity`, record the host identity.
@@ -48,7 +49,8 @@ preserves the history in the local runtime directory.
 1. Stop the host process you identified. Leave the existing terminal sessions
    and runtime directory in place.
 2. Start the new CLI with the intended server and the same runtime directory.
-   Use the existing host pane or service. Set `runtime` to the recorded path.
+   Use the existing host pane or service. Keep any host options you still need,
+   such as `--backend cmux`. Set `runtime` to the recorded path.
 
    ```sh
    conversations --server "$server" host --runtime-dir "$runtime"
@@ -67,7 +69,7 @@ preserves the history in the local runtime directory.
    refresh the installed launcher and reload cmux settings.
 
    ```sh
-   conversations --server "$server" host install-cmux --runtime-dir "$runtime"
+   conversations --server "$server" host install-cmux --runtime-dir "$runtime" --enable
    cmux reload-config
    ```
 
@@ -75,6 +77,8 @@ preserves the history in the local runtime directory.
 5. If you use the Conversations MCP, update any config that calls the old
    executable or uses the old server. Keep the existing harness and delivery
    options. See [agent handoffs and messaging](agent-handoffs-and-messaging.md).
+   Reload the integration or open a new managed agent to apply the change.
+   Verify that the agent can list Conversations sessions.
 
 ## Verify the browser
 
@@ -82,7 +86,8 @@ preserves the history in the local runtime directory.
 2. In **Settings → Host access**, select the existing host or connect it.
    Follow [the browser onboarding guide](trust-onboarding.md).
 3. If the browser needs approval, publish its fingerprint. Compare the full
-   fingerprint before you approve the key on the host.
+   fingerprint on the host with the fingerprint shown directly in that browser.
+   If they match, approve the key on the host.
 4. Check that the host shows **Online** and that the browser shows **Ready to
    use**. Open an existing private session to verify access.
 
