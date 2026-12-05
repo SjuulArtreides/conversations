@@ -98,7 +98,9 @@ pub(super) fn prepare(
                 uuid::Uuid::parse_str(native).is_ok(),
                 "MCP binding requires an explicit Codex resume ID"
             );
-            return connect(&socket, native, &launch.id, autoload, origin, &launch.cwd).map(Some);
+            let binding = connect(&socket, native, &launch.id, autoload, origin, &launch.cwd)?;
+            remove_resume_permission_overrides(args)?;
+            return Ok(Some(binding));
         }
     }
     if options.profile {
@@ -235,11 +237,40 @@ pub(super) fn prepare(
         guard.socket = Some(ws.get_ref().try_clone()?);
         guard.reader = Some(keep_subscribed(ws));
     }
+    if options.resume_index.is_some() {
+        remove_resume_permission_overrides(args)?;
+    }
     args.splice(
         0..0,
         ["--remote".into(), format!("unix://{}", endpoint.display())],
     );
     Ok(Some(guard))
+}
+
+// The app-server owns the resumed thread's permissions. Codex rejects sandbox
+// and approval flags on the TUI attach, including when it uses its shared daemon.
+fn remove_resume_permission_overrides(args: &mut Vec<String>) -> Result<()> {
+    let mut original = std::mem::take(args).into_iter();
+    while let Some(arg) = original.next() {
+        match arg.as_str() {
+            "--" => {
+                args.push(arg);
+                args.extend(original);
+                break;
+            }
+            "--sandbox" | "-s" | "--ask-for-approval" | "-a" => {
+                original
+                    .next()
+                    .context("Codex permission option needs a value")?;
+            }
+            _ if arg.starts_with("--sandbox=")
+                || arg.starts_with("--ask-for-approval=")
+                || arg.starts_with("-s")
+                || arg.starts_with("-a") => {}
+            _ => args.push(arg),
+        }
+    }
+    Ok(())
 }
 
 // Codex replays saved thread_settings_applied events over the JSONL header's cwd.
@@ -765,6 +796,43 @@ pub(super) mod tests {
             );
             let index = launch_options(&args).unwrap().resume_index.unwrap();
             assert_eq!(args[index + 1], "native-thread");
+        }
+    }
+
+    #[test]
+    fn remote_resume_keeps_the_native_id_and_prompt_without_permission_overrides() {
+        for overrides in [
+            vec!["--sandbox", "read-only", "--ask-for-approval", "never"],
+            vec!["-s", "read-only", "-a", "never"],
+            vec!["--sandbox=read-only", "--ask-for-approval=never"],
+            vec!["-sread-only", "-anever"],
+        ] {
+            let mut args = overrides
+                .into_iter()
+                .chain([
+                    "--no-alt-screen",
+                    "resume",
+                    "native-thread",
+                    "--cd",
+                    "/destination with spaces",
+                    "--",
+                    "--sandbox=literal prompt",
+                ])
+                .map(str::to_owned)
+                .collect();
+            remove_resume_permission_overrides(&mut args).unwrap();
+            assert_eq!(
+                args,
+                [
+                    "--no-alt-screen",
+                    "resume",
+                    "native-thread",
+                    "--cd",
+                    "/destination with spaces",
+                    "--",
+                    "--sandbox=literal prompt",
+                ]
+            );
         }
     }
 
