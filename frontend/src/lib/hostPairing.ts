@@ -18,6 +18,7 @@ import { clearHostNetwork } from "./hostNetwork";
  */
 
 const STORAGE_KEY = "conversations.hosts";
+const FORGOTTEN_KEY_PREFIX = "conversations.forgotten-host.";
 const HOST_ID = /^[A-Za-z0-9_-]{43}$/;
 
 export interface PairedHost {
@@ -77,11 +78,23 @@ function write(state: PairingState) {
 }
 
 /** Pair from a descriptor. The id is derived from the key, never typed. */
+export function pairHost(
+  descriptor: string,
+  label: string,
+  authMode?: "passkey" | "browser-key",
+): Promise<PairedHost>;
+export function pairHost(
+  descriptor: string,
+  label: string,
+  authMode: "browser-key",
+  options: { discovered: true },
+): Promise<PairedHost | null>;
 export async function pairHost(
   descriptor: string,
   label: string,
   authMode: "passkey" | "browser-key" = "passkey",
-): Promise<PairedHost> {
+  { discovered = false }: { discovered?: boolean } = {},
+): Promise<PairedHost | null> {
   let pinned: PinnedHost;
   try {
     pinned = await parseDescriptor(descriptor);
@@ -94,9 +107,15 @@ export async function pairHost(
     label: label.trim().slice(0, 64) || "My host",
   };
   const state = read();
+  if (discovered) {
+    if (hostWasForgotten(host.id)) return null;
+    const existing = state.hosts.find((entry) => entry.id === host.id);
+    if (existing && isPinned(existing)) return existing;
+  }
+  localStorage.removeItem(FORGOTTEN_KEY_PREFIX + host.id);
   write({
     hosts: [...state.hosts.filter((h) => h.id !== host.id), host],
-    active: host.id,
+    active: discovered ? (state.active ?? host.id) : host.id,
   });
   return host;
 }
@@ -109,9 +128,14 @@ export function pairedHost(id: string): PairedHost | null {
   return read().hosts.find((h) => h.id === id) ?? null;
 }
 
+export function hostWasForgotten(id: string): boolean {
+  return localStorage.getItem(FORGOTTEN_KEY_PREFIX + id) === "1";
+}
+
 /** Forget a host, and this browser's network settings for it. */
 export function unpairHost(id: string) {
   clearHostNetwork(id);
+  localStorage.setItem(FORGOTTEN_KEY_PREFIX + id, "1");
   const state = read();
   const hosts = state.hosts.filter((h) => h.id !== id);
   write({

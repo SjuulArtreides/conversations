@@ -1,12 +1,24 @@
 import { loadBrowserKey } from "./hostAuth";
 import { hostRtcConfig } from "./hostNetwork";
-import { pairedHost, pairHost, type PairedHost } from "./hostPairing";
-import { DESCRIPTOR_PREFIX, parseDescriptor } from "./hostStatements";
+import {
+  hostWasForgotten,
+  isPinned,
+  pairedHost,
+  pairHost,
+  type PairedHost,
+} from "./hostPairing";
+import {
+  DESCRIPTOR_PREFIX,
+  parseDescriptor,
+  verifyStatement,
+  type PinnedHost,
+} from "./hostStatements";
 import { openPrivateChannel, PrivateChannelError } from "./privateChannel";
 
 interface AttachedHost {
   id: string;
   key: string;
+  card?: unknown;
 }
 
 async function attachedHosts(): Promise<AttachedHost[]> {
@@ -22,8 +34,22 @@ async function attachedHosts(): Promise<AttachedHost[]> {
   );
 }
 
+async function verifiedLabel(host: PinnedHost, card: unknown): Promise<string> {
+  if (card) {
+    try {
+      const { payload } = await verifyStatement(host, card, 1024);
+      if (payload.typ === "machine_card" && typeof payload.label === "string")
+        return payload.label;
+    } catch {
+      // The relay can omit or corrupt a card. Pairing still uses the host's
+      // proof that it accepted the browser key.
+    }
+  }
+  return "My machine";
+}
+
 /**
- * Pair the first machine of this account that approved this browser's key.
+ * Connect one newly available machine that approved this browser's key.
  * The server only says which machines the account attached; a machine is
  * paired only after it opens a private channel for this exact key, answering
  * with a statement signed by the key whose hash is its id.
@@ -31,7 +57,9 @@ async function attachedHosts(): Promise<AttachedHost[]> {
 export async function connectApprovedHost(): Promise<PairedHost | null> {
   const key = await loadBrowserKey();
   for (const candidate of await attachedHosts()) {
-    if (pairedHost(candidate.id)) continue;
+    const existing = pairedHost(candidate.id);
+    if ((existing && isPinned(existing)) || hostWasForgotten(candidate.id))
+      continue;
     const descriptor = DESCRIPTOR_PREFIX + candidate.key;
     let host;
     try {
@@ -54,7 +82,11 @@ export async function connectApprovedHost(): Promise<PairedHost | null> {
       if (error instanceof PrivateChannelError) continue;
       throw error;
     }
-    return pairHost(descriptor, "My machine", "browser-key");
+    const label = existing?.label ?? (await verifiedLabel(host, candidate.card));
+    const paired = await pairHost(descriptor, label, "browser-key", {
+      discovered: true,
+    });
+    if (paired) return paired;
   }
   return null;
 }

@@ -30,7 +30,10 @@ import {
 import { SessionCollectionToolbar } from "@/components/SessionCollectionToolbar";
 import { DEFAULT_SORT, type SortOrder } from "@/components/SortControl";
 import { SessionCard } from "@/components/SessionCard";
-import { PublishBrowserFingerprint } from "@/components/PublishBrowserFingerprint";
+import {
+  PublishBrowserFingerprint,
+  usePublishedBrowserDiscovery,
+} from "@/components/PublishBrowserFingerprint";
 import { ScopeTabs } from "@/components/ScopeTabs";
 import { StartNewSessionButton } from "@/components/HostActions";
 import { EmptyState, ErrorState, Spinner } from "@/components/states";
@@ -74,6 +77,7 @@ function SessionCollection({ local }: { local: boolean }) {
   const debouncedSearch = useDebounce(search, 300);
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
+  const browserDiscovery = usePublishedBrowserDiscovery(!local && !!user);
 
   const scope = asScope(searchParams.get("scope"));
   const setScope = (next: SessionScope) =>
@@ -226,7 +230,7 @@ function SessionCollection({ local }: { local: boolean }) {
               ? "Already have a machine running Conversations? Publish this browser’s fingerprint so you can approve it on that machine."
               : "Connect to a machine to see your private sessions."}
           </p>
-          {user && <PublishBrowserFingerprint />}
+          {user && <PublishBrowserFingerprint {...browserDiscovery} />}
           <Link
             to="/settings"
             className="mt-3 inline-block rounded-md border border-border px-3 py-1.5 hover:bg-accent"

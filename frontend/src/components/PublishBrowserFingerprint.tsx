@@ -6,17 +6,26 @@ import { connectApprovedHost } from "@/lib/hostDiscovery";
 /** How often a published browser asks its account's machines for approval. */
 export const APPROVAL_POLL_MS = 5000;
 
-export function PublishBrowserFingerprint() {
-  const { key, registration, publish } = useBrowserPublication();
+export function usePublishedBrowserDiscovery(enabled: boolean) {
+  const { key, registration, publish } = useBrowserPublication(enabled);
   const published = publish.isSuccess || registration.data === true;
   const connected = useQuery({
     queryKey: ["approved-host", key.data?.kid],
-    enabled: published && !!key.data,
+    enabled: enabled && published && !!key.data,
     queryFn: connectApprovedHost,
-    refetchInterval: (query) => (query.state.data ? false : APPROVAL_POLL_MS),
+    refetchInterval: APPROVAL_POLL_MS,
     retry: false,
   });
 
+  return { browserKey: key, published, publish, connected };
+}
+
+export function PublishBrowserFingerprint({
+  browserKey: key,
+  published,
+  publish,
+  connected,
+}: ReturnType<typeof usePublishedBrowserDiscovery>) {
   return (
     <div className="mt-3 space-y-2">
       {published && key.data ? (
