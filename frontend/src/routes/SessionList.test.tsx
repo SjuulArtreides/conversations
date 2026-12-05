@@ -533,6 +533,49 @@ it("shows the machine's sessions as soon as the machine approves the published b
   vi.mocked(api.userKeyDirectory).mockResolvedValue([]);
 }, 15000);
 
+it("discovers an approved second machine while the first is already connected", async () => {
+  const { activeHost, pairHost } = await import("@/lib/hostPairing");
+  const { makeTestHost } = await import("@/lib/testHost");
+  const { connectApprovedHost } = await import("@/lib/hostDiscovery");
+  const { hostControl } = await import("@/lib/hostControl");
+  const key = await loadBrowserKey();
+  const mac = await makeTestHost();
+  const coder = await makeTestHost();
+  await pairHost(mac.descriptor, "Mac", "browser-key");
+  vi.mocked(api.userKeyDirectory).mockResolvedValueOnce([
+    {
+      email: "me@x.com",
+      display_name: null,
+      keys: [
+        {
+          kid: key.kid,
+          alg: "es256",
+          public_key: toBase64(key.publicRaw),
+          label: "My browser",
+          created_at: "2026-11-28",
+        },
+      ],
+    },
+  ]);
+  vi.mocked(connectApprovedHost).mockImplementationOnce(() =>
+    pairHost(coder.descriptor, "Coder", "browser-key", { discovered: true }),
+  );
+  vi.mocked(hostControl.privateRead).mockImplementation(async (id) => [
+    {
+      id: id === mac.id ? "mac-session" : "coder-session",
+      title: id === mac.id ? "Mac session" : "Coder session",
+      agent: "codex",
+      cwd: "/work",
+      messages: 0,
+      running: true,
+    },
+  ]);
+  renderWithProviders(<SessionList />);
+  expect(await screen.findByRole("link", { name: /^Mac session/ })).toBeVisible();
+  expect(await screen.findByRole("link", { name: /^Coder session/ })).toBeVisible();
+  expect(activeHost()?.id).toBe(mac.id);
+});
+
 it("shows running private sessions while the archive is still loading", async () => {
   const { pairHost } = await import("@/lib/hostPairing");
   const { makeTestHost } = await import("@/lib/testHost");

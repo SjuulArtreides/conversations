@@ -15,7 +15,7 @@ import {
 import { useAuth } from "./useAuth";
 
 /** Directory publication proves possession of a public key, never host access. */
-export function useBrowserPublication(): {
+export function useBrowserPublication(enabled = true): {
   key: UseQueryResult<BrowserKey>;
   registration: UseQueryResult<boolean>;
   publish: UseMutationResult<void, Error, string>;
@@ -25,6 +25,7 @@ export function useBrowserPublication(): {
   const key = useQuery({
     queryKey: ["browser-public-key"],
     queryFn: loadBrowserKey,
+    enabled,
   });
   const email = user?.email;
   const registrationKey = [
@@ -34,7 +35,7 @@ export function useBrowserPublication(): {
   ] as const;
   const registration = useQuery({
     queryKey: registrationKey,
-    enabled: !!email && !!key.data,
+    enabled: enabled && !!email && !!key.data,
     queryFn: async () => {
       const users = await api.userKeyDirectory(email!);
       return users.some(

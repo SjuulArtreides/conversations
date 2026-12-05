@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { beforeEach, expect, it, vi } from "vitest";
 import { connectApprovedHost } from "./hostDiscovery";
-import { activeHost, pairedHost } from "./hostPairing";
+import { activeHost, pairedHost, pairHost, unpairHost } from "./hostPairing";
 import { makeTestHost } from "./testHost";
 import { openPrivateChannel, PrivateChannelError } from "./privateChannel";
 
@@ -78,4 +78,15 @@ it("never asks a listed id that is not the hash of its key", async () => {
   expect(await connectApprovedHost()).toBeNull();
   expect(openPrivateChannel).not.toHaveBeenCalled();
   expect(activeHost()).toBeNull();
+});
+
+it("keeps a machine disconnected after the browser owner forgets it", async () => {
+  const host = await makeTestHost();
+  await pairHost(host.descriptor, "Mac", "browser-key");
+  unpairHost(host.id);
+  listing([{ id: host.id, key: keyOf(host.descriptor) }]);
+
+  expect(await connectApprovedHost()).toBeNull();
+  expect(pairedHost(host.id)).toBeNull();
+  expect(openPrivateChannel).not.toHaveBeenCalled();
 });
