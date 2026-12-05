@@ -1661,6 +1661,8 @@ export function checkBody(body: unknown): ReplyBody | null {
       if ("approver" in credential && typeof credential.approver !== "string") throw bad();
       exactKeys(credential, [
         ...("approver" in credential ? ["approver"] : []),
+        ...("vouched_by" in credential ? ["vouched_by"] : []),
+        ...("vouch_refused" in credential ? ["vouch_refused"] : []),
         "kid",
         "label",
         "alg",
@@ -1680,6 +1682,17 @@ export function checkBody(body: unknown): ReplyBody | null {
         !Array.isArray(credential.grants)
       )
         throw bad();
+      if ("vouch_refused" in credential && typeof credential.vouch_refused !== "boolean")
+        throw bad();
+      if ("vouched_by" in credential) {
+        if (!Array.isArray(credential.vouched_by)) throw bad();
+        for (const rawSource of credential.vouched_by) {
+          const source = record(rawSource);
+          exactKeys(source, ["host_id", "label"]);
+          if (typeof source.host_id !== "string" || typeof source.label !== "string")
+            throw bad();
+        }
+      }
       for (const rawGrant of credential.grants) {
         const grant = record(rawGrant);
         exactKeys(grant, ["cap", "session"]);
