@@ -6,6 +6,19 @@ use serde_json::{json, Value};
 
 use crate::credentials;
 
+#[derive(Debug)]
+struct UnknownDirectorySource;
+
+impl std::fmt::Display for UnknownDirectorySource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "The server directory has no record of this session. Pair a machine to discover its private sessions.",
+        )
+    }
+}
+
+impl std::error::Error for UnknownDirectorySource {}
+
 #[derive(Clone)]
 pub(crate) struct MessagingClient {
     http: Client,
@@ -240,6 +253,9 @@ impl MessagingClient {
         );
         let mut directory = match central {
             Ok(Ok(directory)) => directory,
+            Ok(Err(error)) if error.is::<UnknownDirectorySource>() => {
+                json!({ "sessions": [], "central_status": "source_not_listed" })
+            }
             Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
         };
@@ -931,7 +947,7 @@ impl MessagingClient {
         };
         if segments == ["peers"] {
             if status.as_u16() == 409 && body["reason"] == "unknown_source_session" {
-                bail!("Session {} is private, so the server at {} has no record of it and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this. sessions_handoff can still start a session on this machine.", self.session, self.origin);
+                return Err(UnknownDirectorySource.into());
             }
             if status.as_u16() == 404 {
                 bail!("Peer discovery for session {} failed at {} (HTTP 404). The cause cannot be determined from this response.", self.session, self.origin);

@@ -599,13 +599,16 @@ fn resume_without_local_settings_ignores_central_account_settings() {
 }
 
 #[test]
-fn resume_applies_current_local_host_settings_not_central_account_settings() {
-    let local = json!({"launch": {"codex_sandbox_mode": "read-only"}});
+fn resume_leaves_permission_policy_with_the_saved_codex_session() {
+    let local = json!({"launch": {
+        "codex_sandbox_mode": "read-only",
+        "codex_approval_policy": "on-request"
+    }});
     let (argv, work) = host_resume_argv(Some(local));
     assert_eq!(
         argv,
         format!(
-            "codex --no-alt-screen resume native-codex-thread --sandbox read-only --cd {}",
+            "codex --no-alt-screen resume native-codex-thread --cd {}",
             work.display()
         ),
     );
