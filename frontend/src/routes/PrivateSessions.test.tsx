@@ -1245,7 +1245,7 @@ describe("private card usability", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: "Continue locally" }),
     );
-    expect(hostControl.reopenSession).toHaveBeenCalledWith(SESSION);
+    expect(hostControl.reopenSession).toHaveBeenCalledWith(SESSION, HOST);
     expect(
       screen.getByText(/new agent session with the imported history/i),
     ).toBeInTheDocument();
@@ -1263,7 +1263,7 @@ describe("private card usability", () => {
       });
       view();
       await user.click(await screen.findByRole("button", { name: "Reopen" }));
-      expect(hostControl.reopenSession).toHaveBeenCalledWith(SESSION);
+      expect(hostControl.reopenSession).toHaveBeenCalledWith(SESSION, HOST);
       expect(screen.getByRole("button", { name: "Reopening…" })).toBeDisabled();
       expect(screen.queryByTestId("live-terminal")).toBeNull();
       sessionRunning = true;
@@ -1276,6 +1276,30 @@ describe("private card usability", () => {
       expect(screen.queryByRole("button", { name: "Reopening…" })).toBeNull();
     },
   );
+
+  it("reopens a stopped fullscreen session on the host named in the link", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const other = await makeTestHost();
+    await pairHost(other.descriptor, "other host");
+    sessionRunning = false;
+    vi.mocked(hostControl.reopenSession).mockImplementation(async (id, host) => {
+      if (id !== SESSION || host !== HOST) throw new Error("Unknown session");
+      sessionRunning = true;
+      return { delivered: true };
+    });
+    renderWithProviders(
+      <Routes>
+        <Route path="/private/:id" element={<PrivateSessionView />} />
+      </Routes>,
+      { route: `/private/${SESSION}?fullscreen=1&host=${HOST}` },
+    );
+    await user.click(await screen.findByRole("button", { name: "Reopen" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(await screen.findByTestId("live-terminal")).toBeInTheDocument();
+  });
 
   it("shows reopen errors and allows another attempt", async () => {
     sessionRunning = false;

@@ -547,7 +547,7 @@ function PrivateSessionContent({
     const startedFor = context.current;
     setReopening(true);
     try {
-      await hostControl.reopenSession(id);
+      await hostControl.reopenSession(id, hostId);
       await queryClient.invalidateQueries({
         queryKey: privateSessionsKey(hostId),
       });
@@ -570,6 +570,21 @@ function PrivateSessionContent({
       toast((e as Error).message, "error");
     }
   };
+
+  const reopenButton = entry && !entry.running && (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={!hostId || readOnly || reopening}
+      onClick={() => void reopen()}
+    >
+      {reopening
+        ? "Reopening…"
+        : continuation
+          ? "Continue locally"
+          : migrationPending ? "Retry start" : "Reopen"}
+    </Button>
+  );
 
   if (fullscreenPending) {
     const locked =
@@ -597,7 +612,7 @@ function PrivateSessionContent({
               hostId={hostId}
               onUnlocked={() => void refetchSessions()}
             />
-          ) : undefined
+          ) : stopped && !readOnly ? reopenButton : undefined
         }
       />
     );
@@ -642,20 +657,7 @@ function PrivateSessionContent({
           >
             {title}
           </h1>
-          {entry && !entry.running && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!hostId || readOnly || reopening}
-              onClick={() => void reopen()}
-            >
-              {reopening
-                ? "Reopening…"
-                : continuation
-                  ? "Continue locally"
-                  : migrationPending ? "Retry start" : "Reopen"}
-            </Button>
-          )}
+          {reopenButton}
           {hostId && (
             <Button
               size="sm"

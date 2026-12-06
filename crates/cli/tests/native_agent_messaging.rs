@@ -86,7 +86,10 @@ async fn wrapped_private_session_cannot_list_peers() {
     host.start_session(S).await;
     let mut mcp = host.mcp(S, false, &[]).await;
     let error = mcp.tool("sessions_list", json!({})).await.unwrap_err();
-    assert_eq!(error, format!("Session {S} is private, so the server at {}/ has no record of it and cannot list its peers. Retrying will not help. Tell the human. Do not publish or share this session to work around this. sessions_handoff can still start a session on this machine.", central.url));
+    assert_eq!(
+        error,
+        "The server directory has no record of this session. Pair a machine to discover its private sessions."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -107,7 +110,10 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     let a_id = a.id();
     let mut mcp = a.mcp(S, false, &[]).await;
     let unpaired = mcp.tool("sessions_list", json!({})).await.unwrap_err();
-    assert!(unpaired.contains("is private"), "{unpaired}");
+    assert!(
+        unpaired.contains("has no record of this session"),
+        "{unpaired}"
+    );
     assert_eq!(central.recorded.relay_requests(&b_id, "peer_challenge"), 0);
 
     a.cli(&["machine", "pair", &b_id]);
@@ -153,10 +159,8 @@ async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
         .as_str()
         .is_some_and(|label| !label.is_empty()));
     assert!(machine["fingerprint"].is_string());
-    assert!(listed["central_error"]
-        .as_str()
-        .unwrap()
-        .contains("is private"));
+    assert_eq!(listed["central_status"], "source_not_listed");
+    assert!(listed.get("central_error").is_none());
     assert_eq!(listed["unreachable_machines"], json!([]));
     for private in [title, b.work.to_str().unwrap(), T] {
         assert!(
