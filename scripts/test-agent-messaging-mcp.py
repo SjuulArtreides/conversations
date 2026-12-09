@@ -223,7 +223,8 @@ def main():
                 natives = {name: str(uuid.uuid4()) for name in sessions}
                 for session, group in [("alice", project), ("bob", project), ("eve", other)]:
                     name, session = session, sessions[session]
-                    host.register(session, native=natives[name])
+                    if name != "eve":
+                        host.register(session, native=natives[name])
                     # The central live-mirror registration routes were removed:
                     # a session's central row is seeded as a stored upload (the
                     # local host remains the messaging/identity authority).
@@ -236,8 +237,7 @@ def main():
                             "messages": [], "skipped_lines": 0,
                         },
                     })
-                    # An unconfigured session must expose the setup/tool surface without
-                    # consenting to discovery or messaging during MCP initialization.
+                    # The first local session has no other registered local agent yet.
                     if name == "alice":
                         unconfigured = Mcp(cli, origin, session, mcp_log, native=natives[name], env=host.environment)
                         try:
@@ -257,7 +257,11 @@ def main():
                 assert {tool["name"] for tool in listed["result"]["tools"]} == {
                     "sessions_list", "messages_send", "messages_receive", "messages_status", "sessions_handoff", "sessions_end"}
                 peers = alice.tool("sessions_list")["sessions"]
-                assert peers == [], peers  # Auth-off rows have no person identity for discovery.
+                # Auth-off central rows lack a person identity for discovery.
+                # Bob is visible through the local host; Eve only exists in central storage.
+                assert [(peer["session_id"], peer.get("local")) for peer in peers] == [
+                    (sessions["bob"], True),
+                ], peers
                 outgoing = {"recipient_session_id": sessions["bob"], "text": "Check the API contract", "idempotency_key": "question-1"}
 
                 first = alice.tool("messages_send", outgoing)
@@ -293,8 +297,8 @@ def main():
                     second = alice.tool("messages_send", dict(outgoing, idempotency_key="question-2"))
                     assert waiting.result(timeout=8)["messages"][0]["id"] == second["id"]
                 http("PUT", f"/api/sessions/{sessions['bob']}/project", {"project_id": other})
-                assert alice.tool("sessions_list")["sessions"] == []
-                # Discovery membership is not authority: local grants still permit a send.
+                assert alice.tool("sessions_list")["sessions"] == peers
+                # Moving the central project leaves the local route available.
                 alice.tool("messages_send", dict(outgoing, idempotency_key="project-moved"))
                 host.credential("revoke", "--yes", "--json", "--", credential)
                 alice.tool("messages_send", dict(outgoing, idempotency_key="revoked"), error=True)
@@ -312,7 +316,7 @@ def main():
                 if child is not None and child.poll() is None:
                     child.terminate()
                     child.wait(timeout=10)
-    print("PASS: MCP catalog, ownerless discovery, signed send/retry, local pairing, relay restart, replies, acknowledgment, bounded wait, local revocation")
+    print("PASS: MCP catalog, local discovery, signed send/retry, relay restart, replies, acknowledgment, bounded wait, local revocation")
 
 
 if __name__ == "__main__":
