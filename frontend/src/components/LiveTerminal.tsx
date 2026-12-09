@@ -676,7 +676,10 @@ export function LiveTerminal({
         return false;
       }
 
-      let availableWidth = viewport.clientWidth || outer.clientWidth;
+      let availableWidth = widthBesideScrollbar(
+        viewport,
+        fullscreenRef.current ? viewport : null,
+      );
       let availableHeight = fullscreenRef.current ? viewport.clientHeight : 0;
       if (availableHeight <= 0) availableHeight = windowedFitHeight(viewport);
 
@@ -868,9 +871,12 @@ export function LiveTerminal({
     };
     window.addEventListener("focus", fitLegacySession);
     document.addEventListener("visibilitychange", fitLegacySession);
+    // Replay, attachment and layout can become ready on separate turns.
+    scheduleAutoFitRef.current = fitLegacySession;
     fitLegacySession();
     return () => {
       disposed = true;
+      scheduleAutoFitRef.current = () => {};
       cancelAnimationFrame(frame);
       window.removeEventListener("focus", fitLegacySession);
       document.removeEventListener("visibilitychange", fitLegacySession);
@@ -2194,11 +2200,11 @@ export function LiveTerminal({
       }
     >
       <div
-        // Keep both groups together until they no longer fit; wrap controls above tabs.
-        className="mb-3 flex flex-wrap-reverse items-end justify-between gap-2"
+        // Keep the desktop controls beside the scrollable tabs.
+        className="mb-3 flex flex-wrap-reverse items-end justify-between gap-2 md:flex-nowrap"
         data-testid="session-compact-row"
       >
-        <div className="flex min-w-0 max-w-full grow basis-max items-center gap-2">
+        <div className="flex min-w-0 max-w-full grow basis-max items-center gap-2 md:basis-0">
           {/* Tabs identify the active session (name + live-activity dot +
               private marker for private tabs), carry the working-directory
               tooltip, and are the primary switcher. They replace the big
@@ -2208,6 +2214,7 @@ export function LiveTerminal({
             sessions={privateSessions}
             hostId={privateHostId}
             currentId={id}
+            singleRow
           />
           {readingHistory && (
             <Button
@@ -2222,7 +2229,7 @@ export function LiveTerminal({
           {loading && (
             <span
               role="status"
-              className="flex items-center gap-2 text-xs text-muted-foreground"
+              className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground"
             >
               <span
                 aria-hidden="true"
@@ -2232,7 +2239,7 @@ export function LiveTerminal({
             </span>
           )}
         </div>
-        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 md:shrink-0">
           {/* The AppShell header (and its bell) sits under the fullscreen
               overlay, so fullscreen re-surfaces notifications here. The
               Settings gear lives at the very end of this toolbar — see the
@@ -2352,9 +2359,8 @@ export function LiveTerminal({
           (the page-level PullRequestsCard + LinearDocsCard are hidden under
           the overlay), and in windowed mode too on viewports wide enough to
           seat a 240px rail beside the live terminal (xl: ≥ 1280px); narrow
-          viewports keep rendering the page-level cards below instead. Each
-          rail renders nothing when nothing is linked, so the column only
-          claims width when there's something to show. */}
+          viewports keep rendering the page-level cards below instead. Pending
+          rails reserve their width so the first grid fit leaves space for them. */}
       <div
         className={
           fullscreen
@@ -2845,7 +2851,7 @@ function LivePrRail({ sessionId }: { sessionId: string }) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
 
-  const { data: prs } = useQuery({
+  const { data: prs, isLoading } = useQuery({
     queryKey: source.key(sessionPrsKey(sessionId)),
     queryFn: () => source.listSessionPrs(sessionId),
     // A live session may briefly 404 before its first message; don't spam.
@@ -2924,6 +2930,7 @@ function LivePrRail({ sessionId }: { sessionId: string }) {
     },
   });
 
+  if (isLoading) return <div aria-hidden className={collapsed ? "w-9" : "w-60"} />;
   if (!prs || prs.length === 0) return null;
 
   return (
@@ -3117,7 +3124,7 @@ function CodeRabbitSeverityDot({ severity }: { severity: CodeRabbitSeverity }) {
  */
 function LiveLinearRail({ sessionId }: { sessionId: string }) {
   const source = useSessionLinearSource();
-  const { data: docs } = useQuery({
+  const { data: docs, isLoading } = useQuery({
     queryKey: source.key(sessionLinearDocsKey(sessionId)),
     queryFn: () => source.list(sessionId),
     // A live session may briefly 404 before its first message; don't spam.
@@ -3148,6 +3155,7 @@ function LiveLinearRail({ sessionId }: { sessionId: string }) {
     });
   }, []);
 
+  if (isLoading) return <div aria-hidden className={collapsed ? "w-9" : "w-60"} />;
   if (!docs || docs.length === 0) return null;
 
   return (
