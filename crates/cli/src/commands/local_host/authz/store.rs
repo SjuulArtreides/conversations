@@ -1083,6 +1083,21 @@ fn authority_denial(
             ));
         }
     }
+    if let Operation::AgentMessage {
+        source,
+        paired: false,
+        ..
+    } = &op.op
+    {
+        if local_agent_key_id(tx)?.as_deref() == Some(cred_id)
+            && !(paired_tools_allowed(tx, source, now)?
+                && paired_tools_allowed(tx, op.op.session_id(), now)?)
+        {
+            return Ok(Some(
+                "local agent messaging requires owner-only typing on both sessions",
+            ));
+        }
+    }
     if matches!(
         op.op,
         Operation::PairedAgentStart { .. }
@@ -1364,6 +1379,15 @@ pub(super) fn credential_allows(
     Ok(Ok(kind))
 }
 
+pub(super) fn local_agent_key_id(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT public_key FROM agent_key WHERE id=1", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .optional()?
+        .map(|key| key_id(&key)))
+}
+
 /// Paired tools require every effective writer to hold host-wide owner access.
 pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
     if conn.query_row(
@@ -1373,6 +1397,7 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
     )? {
         return Ok(false);
     }
+    let local_agent = local_agent_key_id(conn)?;
     let mut candidates = conn.prepare(
         "SELECT DISTINCT c.cred_id FROM credentials c JOIN grants g USING(cred_id)
          WHERE c.revoked_at IS NULL AND g.revoked_at IS NULL AND g.cap='session.write'
@@ -1380,7 +1405,10 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
     )?;
     for kid in candidates.query_map([session], |row| row.get::<_, String>(0))? {
         let kid = kid?;
-        if current_grant(conn, &kid, Cap::SessionWrite, Some(session), false, None)?.is_err() {
+        // The host's own agent key is local authority, not a guest writer.
+        if local_agent.as_deref() == Some(&kid)
+            || current_grant(conn, &kid, Cap::SessionWrite, Some(session), false, None)?.is_err()
+        {
             continue;
         }
         for cap in super::vouch::VOUCHED_CAPS {
@@ -3857,13 +3885,16 @@ impl Store {
             iter.collect::<std::result::Result<_, _>>()?
         };
         let mut out = Vec::new();
+        let local_agent = local_agent_key_id(&tx)?;
         for row in rows {
             let paired: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_message_audit WHERE message_id=?1 AND paired=1)",
                 [&row.message_id],
                 |r| r.get(0),
             )?;
-            let guest_writable = paired && !paired_tools_allowed(&tx, session, now)?;
+            let local = local_agent.as_deref() == Some(&row.kid);
+            let guest_writable = ((paired || local) && !paired_tools_allowed(&tx, session, now)?)
+                || (local && !paired_tools_allowed(&tx, &row.source_session, now)?);
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
             } else if guest_writable
@@ -3996,6 +4027,10 @@ impl Store {
             params![session, native, now_secs()],
         )?;
         Ok(())
+    }
+
+    pub fn local_agent_key_id(&self) -> Result<Option<String>> {
+        local_agent_key_id(&self.conn)
     }
 
     /// This host's agent signing key (generated once, 0600 with the database).
@@ -4628,6 +4663,21 @@ impl Store {
     /// grants nothing a local process could not already do. A revoked agent
     /// credential or grant stays revoked.
     pub fn link_handoff(&mut self, source: &str, child: &str) -> Result<()> {
+        self.link_local_recipients(
+            &[(source, "Handoff source"), (child, "Handoff child")],
+            None,
+        )
+    }
+
+    pub fn link_local_recipient(&mut self, source: &str, target: &str) -> Result<()> {
+        self.link_local_recipients(&[(target, "This machine")], Some(source))
+    }
+
+    fn link_local_recipients(
+        &mut self,
+        recipients: &[(&str, &str)],
+        source: Option<&str>,
+    ) -> Result<()> {
         let host_key = self.host_public_key()?;
         let host_id = key_id(&host_key);
         let (_, agent_public) = self.agent_key()?;
@@ -4636,7 +4686,30 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (session, label) in [(source, "Handoff source"), (child, "Handoff child")] {
+        if let Some(source) = source {
+            ensure!(
+                paired_tools_allowed(&tx, source, now)?,
+                "local agent messaging requires owner-only typing on both sessions"
+            );
+            for (target, _) in recipients {
+                ensure!(
+                    paired_tools_allowed(&tx, target, now)?,
+                    "local agent messaging requires owner-only typing on both sessions"
+                );
+                let pin: Option<String> = tx
+                    .query_row(
+                        "SELECT host_id FROM agent_targets WHERE session_id=?1",
+                        [target],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                ensure!(
+                    pin.is_none_or(|pin| pin == host_id),
+                    "local recipient conflicts with a pinned host"
+                );
+            }
+        }
+        for (session, label) in recipients {
             tx.execute(
                 "INSERT OR IGNORE INTO agent_targets(session_id, host_id, host_key, label, added_at) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![session, host_id, host_key, label, now],
@@ -4649,11 +4722,14 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let grants = [source, child].map(|session| Grant {
-            cap: Cap::SessionWrite,
-            session: Some(session.to_owned()),
-            ceiling_only: false,
-        });
+        let grants: Vec<_> = recipients
+            .iter()
+            .map(|(session, _)| Grant {
+                cap: Cap::SessionWrite,
+                session: Some((*session).to_owned()),
+                ceiling_only: false,
+            })
+            .collect();
         match credential {
             None => {
                 Self::insert_credential(
@@ -4679,7 +4755,7 @@ impl Store {
                         params![agent_id, caps.join(",")],
                     )?;
                 }
-                for session in [source, child] {
+                for (session, _) in recipients {
                     tx.execute(
                         "INSERT OR IGNORE INTO grants(cred_id, session_id, cap, granted_at) VALUES(?1, ?2, ?3, ?4)",
                         params![agent_id, session, Cap::SessionWrite.as_str(), now],

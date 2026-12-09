@@ -87,6 +87,26 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub async fn exchange_local(&self, dir: &Path) -> Result<(String, Option<String>)> {
+        use super::protocol::{ClientMessage, ServerMessage};
+        match super::request(
+            dir,
+            ClientMessage::LocalAgentOperation {
+                p: B64.encode(&self.payload),
+                s: B64.encode(&self.sig),
+                k: self.kid.clone(),
+            },
+        )
+        .await?
+        {
+            ServerMessage::LocalAgentResult { status, detail } => {
+                Ok((status.as_str().into(), detail))
+            }
+            ServerMessage::Error { message } => bail!("{message}"),
+            _ => bail!("this host does not support local agent messaging; update the host"),
+        }
+    }
+
     pub fn is_paired_message(&self) -> bool {
         matches!(
             authz::envelope::claimed_operation(&self.payload).as_deref(),
@@ -366,6 +386,7 @@ pub fn begin_send(
     idem: &str,
     now: i64,
     machine: Option<&PairedMachine>,
+    local: bool,
 ) -> Result<Begin> {
     ensure!(valid_session_id(source), "invalid source session");
     ensure!(valid_session_id(target), "invalid recipient session");
@@ -378,6 +399,9 @@ pub fn begin_send(
         "message text must be 1-{MAX_REPLY_TEXT_BYTES} bytes"
     );
     let mut store = open(dir)?;
+    if local {
+        store.link_local_recipient(source, target)?;
+    }
     let (host_id, host_key, _) = if let Some(machine) = machine {
         ensure!(
             store.paired_machine(&machine.host_id)?.as_ref() == Some(machine),
@@ -397,6 +421,10 @@ pub fn begin_send(
             )
         })?
     };
+    ensure!(
+        !local || host_id == store.host_id()?,
+        "local recipient conflicts with a pinned host"
+    );
     let digest = request_digest(source, target, text, reply_to);
     if let Some(row) = store.send_get(source, target, idem)? {
         ensure!(
@@ -953,14 +981,19 @@ pub async fn registered_session(
     dir: &Path,
     session: &str,
 ) -> Result<Option<super::protocol::SessionStatus>> {
+    Ok(registered_sessions(dir)
+        .await?
+        .into_iter()
+        .find(|s| s.registration.launch.id == session))
+}
+
+pub async fn registered_sessions(dir: &Path) -> Result<Vec<super::protocol::SessionStatus>> {
     use super::protocol::{ClientMessage, ServerMessage};
     match super::request(dir, ClientMessage::Status)
         .await
         .context("the local Conversations host is not reachable")?
     {
-        ServerMessage::Status { sessions, .. } => Ok(sessions
-            .into_iter()
-            .find(|s| s.registration.launch.id == session)),
+        ServerMessage::Status { sessions, .. } => Ok(sessions),
         ServerMessage::Error { message } => bail!("{message}"),
         _ => bail!("unexpected answer from the local host"),
     }

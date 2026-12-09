@@ -1641,6 +1641,33 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
             };
             write_message(&mut socket, &reply).await
         }
+        ClientMessage::LocalAgentOperation { p, s, k } => {
+            use conversations_core::host_relay::OpStatus;
+            let frame = SignedFrame::from_wire(&p, &s, &k).filter(|frame| {
+                matches!(
+                    authz::envelope::claimed_operation(&frame.payload).as_deref(),
+                    Some("agent.message" | "agent.status")
+                )
+            });
+            let reply = match frame {
+                Some(frame)
+                    if authz::store::Store::open(&host.dir)?
+                        .local_agent_key_id()?
+                        .as_deref()
+                        == Some(frame.kid.as_str()) =>
+                {
+                    let (status, detail) = execute_signed(&host, frame).await;
+                    ServerMessage::LocalAgentResult { status, detail }
+                }
+                _ => ServerMessage::LocalAgentResult {
+                    status: OpStatus::Refused,
+                    detail: Some(
+                        "expected a message or status signed by this host's agent key".into(),
+                    ),
+                },
+            };
+            write_message(&mut socket, &reply).await
+        }
         ClientMessage::Handoff {
             source,
             idempotency_key,

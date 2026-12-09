@@ -168,8 +168,14 @@ the call is safe, but do not treat it as a successful task result.
 
 ## Approve two sessions for messaging
 
-A managed session can use `sessions_list` to search all of the owner's
-[paired machines](pair-your-machines.md), including from a private session.
+A managed session can use `sessions_list` to find other running agent sessions
+on the same host. These entries have `local: true`. Pass their session ID to
+`messages_send` to send and reply through the host's local socket. Both
+sessions must have owner-only typing. The host can deliver local messages
+when a paired machine is offline or the central directory is unavailable.
+The host and the calling MCP process both need a version with local messaging.
+
+The same tool can search all of the owner's [paired machines](pair-your-machines.md), including from a private session.
 Paired results include session IDs, titles, working directories, agent kinds,
 last activity and whether the terminal is connected. Each row names its host
 by the locally paired machine label and fingerprint. A reachable host
@@ -235,10 +241,7 @@ key on the other host. The recipient's local grant is still required.
 An agent credential cannot start arbitrary sessions on the recipient host.
 
 For **B to reply to A**, repeat the setup in reverse: approve B's machine
-agent key on A for A's session, then pin A as a peer on B. Two sessions on
-the same machine still need their destinations pinned and the machine
-agent key approved for the permitted sessions, unless one is the other's
-handoff child.
+agent key on A for A's session, then pin A as a peer on B.
 
 If a key is already enrolled without the required grants, do not assume
 adding the same key widens its permissions. Ask the local owner to inspect

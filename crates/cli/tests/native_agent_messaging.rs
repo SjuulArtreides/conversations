@@ -93,6 +93,97 @@ async fn wrapped_private_session_cannot_list_peers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_sessions_on_the_same_host_can_message_with_an_offline_pair() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut peer = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    host.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    let mut sender = host.mcp(S, false, &[]).await;
+    let mut recipient = host.mcp(T, false, &[]).await;
+
+    assert_eq!(
+        native::ask_host(
+            &host.runtime.join("host.sock"),
+            json!({"type": "owner_rename", "session": T, "title": "Local review"}),
+        )["type"],
+        "owner_rename_applied",
+    );
+    let unpaired = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(unpaired["sessions"][0]["session_id"], T);
+    assert_eq!(unpaired["central_status"], "source_not_listed");
+
+    peer.start().await;
+    let peer_id = peer.id();
+    let host_id = host.id();
+    host.cli(&["machine", "pair", &peer_id]);
+    peer.cli(&["machine", "pair", &host_id]);
+    peer.stop().await;
+
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(listed["unreachable_machines"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    let local = &listed["sessions"][0];
+    assert_eq!(local["session_id"], T);
+    assert_eq!(local["local"], true);
+    assert_eq!(local["title"], "Local review");
+
+    let remote_requests = central.recorded.relay_requests(&peer_id, "peer_challenge");
+    let sent = sender.send_message(T, SECRET, "local", None).await.unwrap();
+    let id = sent["id"].as_str().unwrap();
+    assert_eq!(sent["status"], "queued");
+    let retry = sender.send_message(T, SECRET, "local", None).await.unwrap();
+    assert_eq!(retry["id"], id);
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["messages"][0]["text"], SECRET);
+    recipient
+        .send_message(S, REPLY, "local-reply", Some(id))
+        .await
+        .unwrap();
+    assert_eq!(
+        sender.receive(&[]).await.unwrap()["messages"][0]["text"],
+        REPLY
+    );
+    let status = sender.status(id).await.unwrap();
+    assert_eq!(status["status"], "acknowledged");
+    assert_eq!(status["stale"], false);
+    assert_eq!(
+        central.recorded.relay_requests(&peer_id, "peer_challenge"),
+        remote_requests
+    );
+    let pending = sender
+        .send_message(T, "withdraw this message", "pending", None)
+        .await
+        .unwrap();
+    host.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{T}','session.write',0,NULL);"
+    ));
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(listed["sessions"], json!([]));
+    let refused = sender
+        .send_message(T, SECRET, "guest", None)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("owner-only typing"), "{refused}");
+    assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
+    assert_eq!(
+        sender
+            .status(pending["id"].as_str().unwrap())
+            .await
+            .unwrap()["status"],
+        "revoked"
+    );
+    for marker in [SECRET, REPLY, T] {
+        assert!(central.recorded.containing(marker).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_mcp_discovery_uses_current_pairings_and_pinned_answers() {
     let temp = tempfile::tempdir().unwrap();
     let central = start_central(&temp.path().join("central")).await;

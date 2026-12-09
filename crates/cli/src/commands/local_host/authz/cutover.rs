@@ -160,6 +160,12 @@ fn check(
     let Some(cap) = Cap::parse(&authority.cap) else {
         return Ok(Err("unknown capability"));
     };
+    if cap == Cap::SessionWrite
+        && super::store::local_agent_key_id(conn)?.as_deref() == Some(&authority.kid)
+        && !super::store::paired_tools_allowed(conn, &authority.session, now)?
+    {
+        return Ok(Err("recipient session allows guest typing"));
+    }
     let parent = match &authority.dlg {
         None => authority.kid.clone(),
         Some(dlg) => {

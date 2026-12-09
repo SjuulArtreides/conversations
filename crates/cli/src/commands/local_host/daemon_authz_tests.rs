@@ -5997,7 +5997,7 @@ exit 0
         now: i64,
     ) -> crate::commands::local_host::agent_link::Prepared {
         use crate::commands::local_host::agent_link::{begin_send, Begin};
-        match begin_send(dir, B, A, text, None, idem, now, None).unwrap() {
+        match begin_send(dir, B, A, text, None, idem, now, None, false).unwrap() {
             Begin::Post(prepared) => prepared,
             _ => panic!("expected a fresh envelope"),
         }

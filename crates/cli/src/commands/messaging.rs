@@ -228,14 +228,26 @@ impl MessagingClient {
         if !self.local_dir.join("authz.db").is_file() {
             return central.await;
         }
-        let dir = self.local_dir.clone();
-        let paired =
-            tokio::task::spawn_blocking(move || Store::open(&dir)?.paired_machines()).await??;
-        if paired.is_empty()
-            || !agent_link::source_registered(&self.local_dir, &self.session)
-                .await
-                .unwrap_or(false)
-        {
+        let registered = agent_link::registered_sessions(&self.local_dir)
+            .await
+            .unwrap_or_default();
+        let owned_source = registered
+            .iter()
+            .any(|status| status.registration.launch.id == self.session);
+        if !owned_source {
+            return central.await;
+        }
+        let store = Store::open(&self.local_dir)?;
+        let paired = store.paired_machines()?;
+        let mut local: Vec<_> = registered
+            .into_iter()
+            .map(|status| status.registration.launch)
+            .filter(|launch| {
+                launch.id != self.session && launch.agent != conversations_core::AgentKind::Zsh
+            })
+            .collect();
+        local.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        if paired.is_empty() && local.is_empty() {
             return central.await;
         }
         let relay = private_peer::Relay {
@@ -243,7 +255,10 @@ impl MessagingClient {
             origin: &self.origin,
             cookie: self.cookie.as_deref(),
         };
-        Store::open(&self.local_dir)?.require_paired_tools(&self.session)?;
+        if !paired.is_empty() {
+            store.require_paired_tools(&self.session)?;
+        }
+        drop(store);
         let results = futures::future::join_all(paired.iter().map(|machine| {
             machines::discover_sessions(&relay, &self.local_dir, machine, &self.session)
         }));
@@ -259,8 +274,32 @@ impl MessagingClient {
             Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
         };
-        Store::open(&self.local_dir)?.require_paired_tools(&self.session)?;
-        let current = Store::open(&self.local_dir)?.paired_machines()?;
+        let store = Store::open(&self.local_dir)?;
+        if !paired.is_empty() {
+            store.require_paired_tools(&self.session)?;
+        }
+        let now = super::local_host::authz::store::now_secs();
+        let mut local_rows = Vec::new();
+        if !local.is_empty() && store.paired_tools_allowed(&self.session, now)? {
+            let history = super::local_host::history::History::open(&self.local_dir)?;
+            for launch in local {
+                if store.paired_tools_allowed(&launch.id, now)? {
+                    let title = history
+                        .session_title(&launch.id)?
+                        .unwrap_or_else(|| launch.title());
+                    local_rows.push(json!({
+                        "session_id": launch.id,
+                        "title": title,
+                        "agent": launch.agent,
+                        "owner": "you",
+                        "connected": true,
+                        "cwd": launch.cwd,
+                        "local": true,
+                    }));
+                }
+            }
+        }
+        let current = store.paired_machines()?;
         let mut reachable = Vec::new();
         let mut unreachable = Vec::new();
         let sessions = directory["sessions"]
@@ -291,6 +330,19 @@ impl MessagingClient {
                     "reason": error.to_string(),
                 })),
             }
+        }
+        if !local_rows.is_empty() {
+            let local_ids: std::collections::HashSet<_> = local_rows
+                .iter()
+                .filter_map(|row| row["session_id"].as_str())
+                .collect();
+            sessions.retain(|row| {
+                row["session_id"]
+                    .as_str()
+                    .is_none_or(|id| !local_ids.contains(id))
+            });
+            local_rows.append(sessions);
+            *sessions = local_rows;
         }
         directory["reachable_machines"] = json!(reachable);
         directory["unreachable_machines"] = json!(unreachable);
@@ -342,11 +394,22 @@ impl MessagingClient {
         let text = get("text").context("text is required")?;
         let idem = get("idempotency_key").context("idempotency_key is required")?;
         let reply_to = get("reply_to");
+        let registered = link::registered_sessions(&self.local_dir).await?;
         anyhow::ensure!(
-            link::source_registered(&self.local_dir, &self.session).await?,
+            registered.iter().any(|status| status.registration.launch.id == self.session),
             "this session is not registered with the local host; messages are signed only for managed sessions"
         );
-        let machine = self.route_to_paired_machine(&target).await?;
+        let local = registered.iter().any(|status| {
+            let launch = &status.registration.launch;
+            launch.id == target
+                && launch.id != self.session
+                && launch.agent != conversations_core::AgentKind::Zsh
+        });
+        let machine = if local {
+            None
+        } else {
+            self.route_to_paired_machine(&target).await?
+        };
         let now = super::local_host::authz::store::now_secs;
         let begin = link::begin_send(
             &self.local_dir,
@@ -357,6 +420,7 @@ impl MessagingClient {
             &idem,
             now(),
             machine.as_ref(),
+            local,
         )?;
         match begin {
             link::Begin::Done(row) => Ok(json!({
@@ -465,6 +529,12 @@ impl MessagingClient {
         prepared: &super::local_host::agent_link::Prepared,
     ) -> Result<(String, Option<String>)> {
         use super::local_host::{private_peer, settings::Settings};
+        if !prepared.is_paired_message()
+            && super::local_host::authz::store::Store::open(&self.local_dir)?.host_id()?
+                == prepared.host_id
+        {
+            return prepared.exchange_local(&self.local_dir).await;
+        }
         if prepared.is_paired_message() {
             super::local_host::authz::store::Store::open(&self.local_dir)?
                 .require_paired_tools(&self.session)?;
