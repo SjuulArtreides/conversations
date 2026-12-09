@@ -183,9 +183,11 @@ function MobileNavigation() {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation();
-  const sessionPage =
-    pathname.startsWith("/sessions/") || pathname.startsWith("/private/");
-  const widthClass = sessionPage ? "max-w-[112rem]" : "max-w-5xl";
+  const privateSessionPage = pathname.startsWith("/private/");
+  const sessionPage = pathname.startsWith("/sessions/") || privateSessionPage;
+  const widthClass = privateSessionPage
+    ? "max-w-none"
+    : sessionPage ? "max-w-[112rem]" : "max-w-5xl";
 
   return (
     <div className="min-h-full">

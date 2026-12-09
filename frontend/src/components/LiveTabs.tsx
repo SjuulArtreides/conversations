@@ -210,7 +210,9 @@ function SessionTabs({
   currentId,
   onSelect,
   onReorder,
+  singleRow = false,
 }: {
+  singleRow?: boolean;
   items: () => SessionTabItem[];
   currentId: string;
   onSelect: (id: string) => void;
@@ -248,15 +250,24 @@ function SessionTabs({
   const tablistId = React.useId();
   const tabRefs = React.useRef<(HTMLButtonElement | null)[]>([]);
 
-  // The tabs are the session identity now (name + activity dot + private
-  // marker) — they replace the old big session header — so a single tab must
-  // still render. Only hide when the viewer has no live sessions at all.
-  if (sessions.length === 0) return null;
-
   const currentIndex = Math.max(
     0,
     sessions.findIndex((s) => s.id === currentId),
   );
+
+  React.useLayoutEffect(() => {
+    if (!singleRow) return;
+    const tab = tabRefs.current[currentIndex]?.parentElement;
+    const strip = tab?.parentElement;
+    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return;
+    const visible = strip.getBoundingClientRect();
+    const bounds = tab.getBoundingClientRect();
+    if (bounds.left < visible.left) strip.scrollLeft += bounds.left - visible.left;
+    else if (bounds.right > visible.right) strip.scrollLeft += bounds.right - visible.right;
+  }, [currentId, currentIndex, singleRow]);
+
+  // A single tab still identifies the current session.
+  if (sessions.length === 0) return null;
 
   function focusTab(index: number) {
     const clamped = (index + sessions.length) % sessions.length;
@@ -295,7 +306,7 @@ function SessionTabs({
 
   return (
     <>
-      <div className="max-w-full">
+      <div className="min-w-0 max-w-full">
         <button
           type="button"
           aria-controls={tablistId}
@@ -331,6 +342,7 @@ function SessionTabs({
             "max-w-full flex-wrap gap-1 rounded-lg border border-border bg-muted/40 p-1 md:inline-flex",
             mobileOpen ? "mt-2 flex" : "hidden",
             "md:mt-0",
+            singleRow && "md:flex md:flex-nowrap md:overflow-x-auto",
           )}
         >
           {sessions.map((s, i) => {
@@ -344,6 +356,7 @@ function SessionTabs({
                 key={s.id}
                 className={cn(
                   "relative inline-flex max-w-[20rem] items-center rounded-md transition-colors cursor-grab active:cursor-grabbing",
+                  singleRow && "md:shrink-0",
                   attention.length > 0 &&
                     "bg-red-500/20 text-red-700 dark:text-red-100 ring-1 ring-inset ring-red-500/60",
                   active &&
@@ -515,6 +528,7 @@ function SessionTabs({
 
 /** Read each paired host independently without prompting for access. */
 export function AllHostSessionTabs(props: {
+  singleRow?: boolean;
   sessions: SessionEntry[];
   hostId: string;
   currentId: string;
@@ -561,7 +575,9 @@ export function PrivateSessionTabs({
   currentId,
   otherHosts = [],
   hostLabel,
+  singleRow,
 }: {
+  singleRow?: boolean;
   otherHosts?: { hostId: string; label: string; sessions: SessionEntry[] }[];
   hostLabel?: string;
   sessions: SessionEntry[];
@@ -671,6 +687,7 @@ export function PrivateSessionTabs({
     <>
       <SessionTabs
         currentId={currentKey}
+        singleRow={singleRow}
         items={() =>
           running.map((session) => {
             const label = privateSessionTitle(session);

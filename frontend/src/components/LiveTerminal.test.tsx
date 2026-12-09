@@ -4241,6 +4241,40 @@ describe("LiveTerminal automatic grid fitting", () => {
     expect(mockFitInteraction).not.toHaveBeenCalled();
   });
 
+  it("fits a new session on an older host when attachment arrives after replay", async () => {
+    const viewer = openViewer("late-attachment", 1000, {
+      headless: null,
+      newSession: true,
+    });
+    act(() => viewer.handlers.onAttachment?.(false));
+    await waitFor(() => expect(screen.queryByText(/loading terminal/i)).not.toBeInTheDocument());
+    expect(mockResizeLive).not.toHaveBeenCalled();
+
+    act(() => viewer.handlers.onAttachment?.(true));
+    await waitFor(() =>
+      expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("late-attachment", 125, 47),
+    );
+  });
+
+  it("leaves space for an expanded pull request rail on the first fit", async () => {
+    mockPrivatePrCacheRead.mockImplementation(() => new Promise(() => {}));
+    try {
+      const viewer = openViewer("loading-rail", 1288);
+      const rail = screen.getByTestId("live-terminal-rail");
+      // Project the reserved rail width into the box geometry jsdom lacks.
+      Object.defineProperty(viewer.box, "clientWidth", {
+        configurable: true,
+        get: () => (rail.querySelector('.w-60') ? 1036 : 1288),
+      });
+
+      await waitFor(() =>
+        expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("loading-rail", 129, 47),
+      );
+    } finally {
+      mockPrivatePrCacheRead.mockResolvedValue({ prs: [], comments: [] });
+    }
+  });
+
   it("does not claim or resize from a background tab", async () => {
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     try {

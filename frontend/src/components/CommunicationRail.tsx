@@ -82,8 +82,8 @@ const SENT_STATUS: Record<string, { label: string; title: string }> = {
  * The data is owner-only: anyone else (including people who can read this
  * transcript) gets a 403 and the rail renders nothing. A peer's title links to
  * its transcript only when the server reports the viewer can read it —
- * messaging authority never implies transcript access. Renders nothing while
- * loading or when there are no peers, so it only claims width when useful.
+ * messaging authority never implies transcript access. Reserves space while
+ * loading and releases it if there are no peers.
  */
 export function CommunicationRail({
   sessionId,
@@ -92,7 +92,7 @@ export function CommunicationRail({
   sessionId: string;
   hostId?: string;
 }) {
-  const { data, dataUpdatedAt, error, refetch } = useQuery({
+  const { data, dataUpdatedAt, error, isLoading, refetch } = useQuery({
     queryKey: hostId
       ? ["private", hostId, ...sessionCommunicationsKey(sessionId)]
       : sessionCommunicationsKey(sessionId),
@@ -142,6 +142,8 @@ export function CommunicationRail({
   }, []);
 
   const [showAll, setShowAll] = React.useState(false);
+
+  if (isLoading) return <div aria-hidden className={collapsed ? "w-9" : "w-60"} />;
 
   if (hostId && error)
     return (
