@@ -2039,10 +2039,50 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(read, prefs);
+        assert_eq!(
+            read,
+            json!({
+                "container_paths": ["/work"],
+                "default_agent": "codex",
+                "inline_code_colors": {"palette": [1, 7], "rgb": [1193046]},
+                "fullscreen_pr_rail": true,
+                "fullscreen_linear_rail": true
+            })
+        );
         let saved = super::super::settings::Settings::load(&f.state.dir).unwrap();
         assert!(saved.launch.claude_skip_permissions);
         assert_eq!(saved.ui.default_agent, conversations_core::AgentKind::Codex);
+        assert!(saved.ui.fullscreen_pr_rail);
+        assert!(saved.ui.fullscreen_linear_rail);
+
+        // Toggle fullscreen rails off and confirm a partial PUT preserves them.
+        let disable_resp = reqwest::Client::new()
+            .put(format!("{}/api/local/preferences", f.base))
+            .header("Cookie", &cookie)
+            .header("Origin", &f.base)
+            .json(&json!({
+                "container_paths": ["/work"],
+                "default_agent": "codex",
+                "fullscreen_pr_rail": false,
+                "fullscreen_linear_rail": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disable_resp.status(), 200);
+        let omit_resp: Value = reqwest::Client::new()
+            .put(format!("{}/api/local/preferences", f.base))
+            .header("Cookie", &cookie)
+            .header("Origin", &f.base)
+            .json(&prefs)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(omit_resp["fullscreen_pr_rail"], json!(false));
+        assert_eq!(omit_resp["fullscreen_linear_rail"], json!(false));
     }
     #[tokio::test]
     async fn owner_communication_endpoint_requires_cookie_and_known_session() {

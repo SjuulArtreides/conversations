@@ -293,6 +293,15 @@ export function Settings() {
   // Inline-code colour for Slack-friendly terminal copy, as a #rrggbb hex.
   // Seeded from the saved rgb[0], else the baked-in Claude default.
   const [codeColor, setCodeColor] = React.useState<string>(DEFAULT_CODE_HEX);
+  const [fullscreenPrRail, setFullscreenPrRail] = React.useState(true);
+  const [fullscreenLinearRail, setFullscreenLinearRail] = React.useState(true);
+  const fullscreenColumnsRef = React.useRef<HTMLInputElement>(null);
+  React.useEffect(() => {
+    if (fullscreenColumnsRef.current) {
+      fullscreenColumnsRef.current.indeterminate =
+        fullscreenPrRail !== fullscreenLinearRail;
+    }
+  }, [fullscreenPrRail, fullscreenLinearRail]);
   const [resetLink, setResetLink] = React.useState<{
     email: string;
     url: string;
@@ -343,6 +352,8 @@ export function Settings() {
       setDefaultAgent(data.default_agent ?? "claude");
       const savedRgb = data.inline_code_colors?.rgb?.[0];
       setCodeColor(savedRgb != null ? numberToHex(savedRgb) : DEFAULT_CODE_HEX);
+      setFullscreenPrRail(data.fullscreen_pr_rail ?? true);
+      setFullscreenLinearRail(data.fullscreen_linear_rail ?? true);
     }
   }, [data]);
 
@@ -378,6 +389,8 @@ export function Settings() {
       claudeSkipPermissions: boolean;
       adkStatusline: boolean;
       codeColor: string;
+      fullscreenPrRail: boolean;
+      fullscreenLinearRail: boolean;
       launchSnapshot: {
         id?: string;
         key: readonly unknown[];
@@ -398,9 +411,14 @@ export function Settings() {
               container_paths: next.paths,
               default_agent: next.defaultAgent,
               inline_code_colors: colors,
+              fullscreen_pr_rail: next.fullscreenPrRail,
+              fullscreen_linear_rail: next.fullscreenLinearRail,
             }),
           })
-        : api.setUserSettings(next.paths, next.defaultAgent, colors);
+        : api.setUserSettings(next.paths, next.defaultAgent, colors, {
+            fullscreen_pr_rail: next.fullscreenPrRail,
+            fullscreen_linear_rail: next.fullscreenLinearRail,
+          });
       return preferences.then(async (saved) => {
         const snapshot = next.launchSnapshot;
         if (snapshot.settings) {
@@ -434,6 +452,8 @@ export function Settings() {
       setDefaultAgent(saved.default_agent ?? "claude");
       const savedRgb = saved.inline_code_colors?.rgb?.[0];
       setCodeColor(savedRgb != null ? numberToHex(savedRgb) : DEFAULT_CODE_HEX);
+      setFullscreenPrRail(saved.fullscreen_pr_rail ?? true);
+      setFullscreenLinearRail(saved.fullscreen_linear_rail ?? true);
       toast("Settings saved");
     },
     onError: (err: Error) =>
@@ -511,6 +531,8 @@ export function Settings() {
     (JSON.stringify(paths) !== JSON.stringify(data.container_paths) ||
       defaultAgent !== (data.default_agent ?? "claude") ||
       codeColor.toLowerCase() !== savedCodeColor.toLowerCase() ||
+      fullscreenPrRail !== (data.fullscreen_pr_rail ?? true) ||
+      fullscreenLinearRail !== (data.fullscreen_linear_rail ?? true) ||
       (!!hostLaunch &&
         (defaultLauncher !== hostLaunch.default_launcher ||
           codexSandboxMode !==
@@ -540,6 +562,8 @@ export function Settings() {
           claudeSkipPermissions,
           adkStatusline,
           codeColor,
+          fullscreenPrRail,
+          fullscreenLinearRail,
           launchSnapshot: {
             id: launchHostId,
             key: launchQueryKey,
@@ -1190,7 +1214,7 @@ export function Settings() {
         </div>
       </Card>
 
-      {/* Appearance — terminal font size and the inline-code colour. */}
+      {/* Appearance — terminal font size, fullscreen columns, and inline-code colour. */}
       <Card hidden={activeSection !== "appearance"}>
         <div className="border-b border-border/60 px-5 py-4">
           <h2 className="text-base font-semibold text-foreground">
@@ -1202,6 +1226,44 @@ export function Settings() {
           </p>
         </div>
         <TerminalFontSizeRow />
+        <Row
+          label="Fullscreen columns"
+          hint="Show or hide the side columns beside fullscreen terminals. Turning a column off gives the terminal more space and stops its requests while fullscreen."
+        >
+          <div className="space-y-2.5">
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm font-medium text-foreground">
+              <input
+                ref={fullscreenColumnsRef}
+                type="checkbox"
+                checked={fullscreenPrRail && fullscreenLinearRail}
+                onChange={() => {
+                  const next = !(fullscreenPrRail || fullscreenLinearRail);
+                  setFullscreenPrRail(next);
+                  setFullscreenLinearRail(next);
+                }}
+              />
+              Enable fullscreen columns
+            </label>
+            <div className="ml-5 space-y-2 border-l border-border/60 pl-4">
+              <label className="flex cursor-pointer items-center gap-2.5 text-sm text-foreground">
+                <input
+                  type="checkbox"
+                  checked={fullscreenPrRail}
+                  onChange={(e) => setFullscreenPrRail(e.target.checked)}
+                />
+                Enable PR column
+              </label>
+              <label className="flex cursor-pointer items-center gap-2.5 text-sm text-foreground">
+                <input
+                  type="checkbox"
+                  checked={fullscreenLinearRail}
+                  onChange={(e) => setFullscreenLinearRail(e.target.checked)}
+                />
+                Enable Linear column
+              </label>
+            </div>
+          </div>
+        </Row>
         <Row
           label="Inline code colour"
           hint={

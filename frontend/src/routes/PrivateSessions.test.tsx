@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { usePairedHosts } from "@/lib/hostPairing";
+import { LinearDocsCard } from "@/components/LinearDocsCard";
+import { readPrivatePrCache } from "@/lib/privatePrCache";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { renderWithProviders } from "@/test/utils";
 import type {
@@ -10,7 +12,9 @@ import type {
   SessionEntry,
 } from "@/lib/privateChannel";
 
-vi.mock("@/components/LinearDocsCard", () => ({ LinearDocsCard: () => null }));
+vi.mock("@/components/LinearDocsCard", () => ({
+  LinearDocsCard: vi.fn(() => null),
+}));
 
 vi.mock("@/lib/privatePrCache", () => ({
   readPrivatePrCache: vi.fn().mockResolvedValue({
@@ -1741,4 +1745,45 @@ it("clears cached Ready evidence when the active host query fails", async () => 
     });
   });
   expect(await screen.findByText("true:unknown")).toBeInTheDocument();
+});
+
+it("does not mount hidden PR or Linear page cards underneath fullscreen mode", async () => {
+  listed = [
+    {
+      id: SESSION,
+      agent: "claude",
+      cwd: "/work",
+      title: "Running",
+      messages: 1,
+      last_activity: null,
+      running: true,
+    },
+  ];
+  vi.mocked(readPrivatePrCache).mockClear();
+  vi.mocked(LinearDocsCard).mockClear();
+  const fsView = renderWithProviders(
+    <Routes>
+      <Route path="/private/:id" element={<PrivateSessionView />} />
+    </Routes>,
+    { route: `/private/${SESSION}?fullscreen=1&host=${HOST}` },
+  );
+  await screen.findByTestId("live-terminal");
+  expect(
+    screen.queryByRole("heading", { name: "Pull requests" }),
+  ).not.toBeInTheDocument();
+  expect(readPrivatePrCache).not.toHaveBeenCalled();
+  expect(LinearDocsCard).not.toHaveBeenCalled();
+  fsView.unmount();
+
+  renderWithProviders(
+    <Routes>
+      <Route path="/private/:id" element={<PrivateSessionView />} />
+    </Routes>,
+    { route: `/private/${SESSION}?host=${HOST}` },
+  );
+  expect(
+    await screen.findByRole("heading", { name: "Pull requests" }),
+  ).toBeInTheDocument();
+  await waitFor(() => expect(readPrivatePrCache).toHaveBeenCalled());
+  expect(LinearDocsCard).toHaveBeenCalled();
 });

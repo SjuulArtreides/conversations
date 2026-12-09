@@ -107,3 +107,46 @@ it("rejects corrupted cache bytes rather than exposing unverified comments", asy
     "digest did not match",
   );
 });
+it("stops fetching subsequent chunks when all callers abort, but completes while one stays active", async () => {
+  const data = await snapshot("é😀".repeat(12_000));
+  let releaseFirst!: () => void;
+  const operation = vi.fn(async (_op, _session, args) => {
+    const offset = args.offset as number;
+    if (offset === 0) {
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    const end = Math.min(offset + 24_576, data.bytes.length);
+    return chunk(
+      data.bytes.slice(offset, end),
+      data.sha256,
+      end === data.bytes.length ? null : end,
+    );
+  });
+  vi.mocked(hostControl.privateRead).mockImplementation(async (_host, read) =>
+    read({ operation } as never),
+  );
+
+  // Single caller aborts before chunk 1 resolves: chunk 2 is never requested.
+  const only = new AbortController();
+  const abortedRead = readPrivatePrCache("host-abort", "s", only.signal);
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
+  only.abort();
+  releaseFirst();
+  await expect(abortedRead).rejects.toMatchObject({ name: "AbortError" });
+  expect(operation).toHaveBeenCalledTimes(1);
+
+  // Two concurrent callers share inFlight: aborting one lets the other finish.
+  operation.mockClear();
+  const first = new AbortController();
+  const second = new AbortController();
+  const p1 = readPrivatePrCache("host-shared", "s", first.signal);
+  const p2 = readPrivatePrCache("host-shared", "s", second.signal);
+  await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
+  first.abort();
+  releaseFirst();
+  expect(await p2).toEqual(data.value);
+  expect(await p1).toEqual(data.value);
+  expect(operation.mock.calls.length).toBeGreaterThan(1);
+});

@@ -5,7 +5,7 @@ import type { SessionLinearDoc } from "./types";
 
 export interface SessionLinearSource {
   key(base: readonly unknown[]): readonly unknown[];
-  list(id: string): Promise<SessionLinearDoc[]>;
+  list(id: string, signal?: AbortSignal): Promise<SessionLinearDoc[]>;
   unlink(id: string, url: string): Promise<void>;
 }
 const remote: SessionLinearSource = {
@@ -13,17 +13,24 @@ const remote: SessionLinearSource = {
   list: (id) => api.listSessionLinearDocs(id),
   unlink: (id, url) => api.unlinkSessionLinearDoc(id, url),
 };
+function abortError(): Error {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("Aborted", "AbortError")
+    : Object.assign(new Error("Aborted"), { name: "AbortError" });
+}
 export function privateSessionLinearSource(
   hostId: string,
 ): SessionLinearSource {
   return {
     key: (base) => ["private", hostId, ...base],
-    list: (id) =>
-      hostControl.privateRead(hostId, async (channel) => {
+    list: (id, signal) => {
+      if (signal?.aborted) return Promise.reject(abortError());
+      return hostControl.privateRead(hostId, async (channel) => {
         const docs: SessionLinearDoc[] = [];
         const cursors = new Set<string>();
         let after: string | null = null;
         do {
+          if (signal?.aborted) throw abortError();
           const result = await channel.operation("linear.list", id, {
             session: id,
             after,
@@ -42,7 +49,8 @@ export function privateSessionLinearSource(
           }
         } while (after !== null);
         return docs;
-      }),
+      });
+    },
     unlink: async (id, url) => {
       const result = await hostControl.privateRead(
         hostId,

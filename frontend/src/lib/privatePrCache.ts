@@ -6,8 +6,17 @@ export interface PrCache {
   comments: PrComment[];
 }
 const parsed = new Map<string, { sha: string; value: PrCache }>();
-const inFlight = new Map<string, Promise<PrCache>>();
+const inFlight = new Map<
+  string,
+  { promise: Promise<PrCache>; signals: Set<AbortSignal | undefined> }
+>();
 const changed = "PR cache changed; restart from offset 0";
+
+function abortError(): Error {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("Aborted", "AbortError")
+    : Object.assign(new Error("Aborted"), { name: "AbortError" });
+}
 
 function validate(value: unknown): PrCache {
   if (!value || typeof value !== "object")
@@ -56,16 +65,25 @@ function validate(value: unknown): PrCache {
 export function readPrivatePrCache(
   hostId: string,
   session: string,
+  signal?: AbortSignal,
 ): Promise<PrCache> {
+  if (signal?.aborted) return Promise.reject(abortError());
   const key = `${hostId}:${session}`;
   const pending = inFlight.get(key);
-  if (pending) return pending;
+  if (pending) {
+    pending.signals.add(signal);
+    return pending.promise;
+  }
+  const signals = new Set<AbortSignal | undefined>([signal]);
+  const allAborted = () =>
+    signals.size > 0 && Array.from(signals).every((s) => s?.aborted === true);
   const promise = (async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       let offset = 0,
         sha: string | undefined;
       const chunks: Uint8Array[] = [];
       while (true) {
+        if (allAborted()) throw abortError();
         const reply = await hostControl.privateRead(hostId, (channel) =>
           channel.operation("pr.cache.list", session, {
             session,
@@ -118,6 +136,6 @@ export function readPrivatePrCache(
     }
     throw new Error("The host's PR cache kept changing. Retry the PR list.");
   })().finally(() => inFlight.delete(key));
-  inFlight.set(key, promise);
+  inFlight.set(key, { promise, signals });
   return promise;
 }

@@ -58,4 +58,26 @@ describe("private Linear references", () => {
       url: doc("T-1").url,
     });
   });
+  it("stops paginated reads before fetching a second page when aborted", async () => {
+    let releasePage1!: () => void;
+    operation.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releasePage1 = () =>
+            resolve({
+              body: { kind: "linear", docs: [doc("T-1")], next: doc("T-1").url },
+            });
+        }),
+    );
+    const controller = new AbortController();
+    const pending = privateSessionLinearSource("host").list(
+      "session",
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
+    controller.abort();
+    releasePage1();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(operation).toHaveBeenCalledTimes(1);
+  });
 });

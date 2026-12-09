@@ -4846,6 +4846,113 @@ async fn user_settings_inline_code_colors_roundtrip() {
     assert!(body.get("inline_code_colors").is_none());
 }
 
+/// Fullscreen PR and Linear rail visibility settings default to enabled, can
+/// be toggled independently, and are preserved when omitted on a later PUT.
+#[tokio::test]
+async fn user_settings_fullscreen_rails_roundtrip_and_preserve_on_omit() {
+    let (state, _tmp) = test_state().await;
+    let app = build_router(state);
+
+    // No viewer -> both default to true.
+    let body = body_json(
+        app.clone()
+            .oneshot(get("/api/user/settings"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(body["fullscreen_pr_rail"], json!(true));
+    assert_eq!(body["fullscreen_linear_rail"], json!(true));
+
+    // Disable only the PR column; Linear stays enabled.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": [],
+                        "default_agent": "claude",
+                        "fullscreen_pr_rail": false,
+                        "fullscreen_linear_rail": true
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_pr_rail"], json!(false));
+    assert_eq!(body["fullscreen_linear_rail"], json!(true));
+
+    // Omitting both fields on a subsequent PUT preserves the stored values.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": ["/work"],
+                        "default_agent": "codex"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_pr_rail"], json!(false));
+    assert_eq!(body["fullscreen_linear_rail"], json!(true));
+
+    // Disable Linear too, then GET back to confirm persistence.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": ["/work"],
+                        "default_agent": "codex",
+                        "fullscreen_linear_rail": false
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/user/settings")
+                .header("x-demo-user", "alice@x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_pr_rail"], json!(false));
+    assert_eq!(body["fullscreen_linear_rail"], json!(false));
+}
+
 /// PUT settings without an authenticated viewer (auth ON, no cookie) -> 401.
 #[tokio::test]
 async fn user_settings_put_unauthenticated_is_401() {

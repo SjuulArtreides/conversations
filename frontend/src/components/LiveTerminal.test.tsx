@@ -282,6 +282,7 @@ const {
   mockPrivateLinearDocs,
   mockPrivatePrCacheRead,
   mockListPrComments,
+  mockGetUserSettings,
 } = vi.hoisted(() => ({
   mockSendFiles: vi.fn().mockResolvedValue(undefined),
   mockUnlockAgain: vi.fn().mockResolvedValue(undefined),
@@ -304,6 +305,10 @@ const {
   // (every other test). The PR-rail test overrides them per-case.
   mockListSessionPrs: vi.fn().mockResolvedValue([]),
   mockListPrComments: vi.fn().mockResolvedValue([]),
+  mockGetUserSettings: vi.fn().mockResolvedValue({
+    container_paths: [],
+    default_agent: "claude",
+  }),
 }));
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -316,10 +321,7 @@ vi.mock("@/lib/api", async () => {
       listPrComments: mockListPrComments,
       listPrCommentPreviews: mockListPrComments,
       // The toolbar's new-session dialog reads the default agent.
-      getUserSettings: vi.fn().mockResolvedValue({
-        container_paths: [],
-        default_agent: "claude",
-      }),
+      getUserSettings: mockGetUserSettings,
       liveSessions: vi.fn().mockResolvedValue([]),
       listSessions: vi.fn().mockResolvedValue([]),
     },
@@ -644,6 +646,10 @@ beforeEach(() => {
   mockPrivateSessionListing.mockResolvedValue([]);
   mockListSessionPrs.mockResolvedValue([]);
   mockListPrComments.mockResolvedValue([]);
+  mockGetUserSettings.mockReset().mockResolvedValue({
+    container_paths: [],
+    default_agent: "claude",
+  });
   mockLoadTerminalSnapshot.mockResolvedValue(null);
   mockSerialize.mockReturnValue("serialized terminal");
   capturedHandlers = null;
@@ -2670,6 +2676,178 @@ describe("LiveTerminal", () => {
       expect(mockPrivateLinearDocs).toHaveBeenCalledWith("sess-ld-empty"),
     );
     expect(screen.queryByTestId("rail-linear-row")).not.toBeInTheDocument();
+  });
+
+  it("hides PR and Linear columns in fullscreen and skips their API calls when disabled", async () => {
+    mockGetUserSettings.mockResolvedValue({
+      container_paths: [],
+      default_agent: "claude",
+      fullscreen_pr_rail: false,
+      fullscreen_linear_rail: false,
+    });
+    mockPrivatePrCacheRead.mockResolvedValue({
+      prs: [
+        {
+          url: "https://github.com/acme/widgets/pull/757",
+          owner: "acme",
+          repo: "widgets",
+          number: 757,
+          status: null,
+        },
+      ],
+      comments: [],
+    });
+    mockPrivateLinearDocs.mockResolvedValue([
+      {
+        url: "https://linear.app/example/document/spec-hidden",
+        workspace: "example",
+        kind: "document",
+        identifier: "spec-hidden",
+      },
+    ]);
+    render(<LiveTerminal privateHostId="host" id="sess-rails-off" />, {
+      route: "/private/sess-rails-off?fullscreen=1",
+    });
+
+    await waitFor(() => expect(mockGetUserSettings).toHaveBeenCalled());
+    // Wait one microtask/tick to confirm neither rail mounted or fetched.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockPrivatePrCacheRead).not.toHaveBeenCalled();
+    expect(mockPrivateLinearDocs).not.toHaveBeenCalled();
+    expect(mockListSessionPrs).not.toHaveBeenCalled();
+    expect(mockListPrComments).not.toHaveBeenCalled();
+    expect(mockListSessionLinearDocs).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", { name: /widgets#757/ })).toBeNull();
+    expect(screen.queryByTestId("rail-linear-row")).toBeNull();
+
+    // Exiting fullscreen still shows both rails in windowed mode.
+    await toggleFullscreen();
+    expect(
+      await screen.findByRole("link", { name: /widgets#757/ }),
+    ).toBeInTheDocument();
+    expect(await screen.findByTestId("rail-linear-row")).toBeInTheDocument();
+  });
+
+  it("waits for user settings in fullscreen before calling PR or Linear APIs, and respects per-column toggles", async () => {
+    let resolveSettings!: (value: {
+      container_paths: string[];
+      default_agent: "claude";
+      fullscreen_pr_rail: boolean;
+      fullscreen_linear_rail: boolean;
+    }) => void;
+    mockGetUserSettings.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSettings = resolve;
+        }),
+    );
+    mockPrivatePrCacheRead.mockResolvedValue({
+      prs: [
+        {
+          url: "https://github.com/acme/widgets/pull/888",
+          owner: "acme",
+          repo: "widgets",
+          number: 888,
+          status: null,
+        },
+      ],
+      comments: [],
+    });
+    mockPrivateLinearDocs.mockResolvedValue([
+      {
+        url: "https://linear.app/example/document/spec-only",
+        workspace: "example",
+        kind: "document",
+        identifier: "spec-only",
+      },
+    ]);
+
+    render(<LiveTerminal privateHostId="host" id="sess-rails-pending" />, {
+      route: "/private/sess-rails-pending?fullscreen=1",
+    });
+
+    // While user settings are in flight, neither PR nor Linear requests fire.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockPrivatePrCacheRead).not.toHaveBeenCalled();
+    expect(mockPrivateLinearDocs).not.toHaveBeenCalled();
+
+    // Enable only Linear: Linear fetches and renders; PR still makes zero calls.
+    act(() => {
+      resolveSettings({
+        container_paths: [],
+        default_agent: "claude",
+        fullscreen_pr_rail: false,
+        fullscreen_linear_rail: true,
+      });
+    });
+
+    expect(await screen.findByTestId("rail-linear-row")).toBeInTheDocument();
+    expect(mockPrivateLinearDocs).toHaveBeenCalledWith("sess-rails-pending");
+    expect(mockPrivatePrCacheRead).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", { name: /widgets#888/ })).toBeNull();
+  });
+
+  it("fails closed in fullscreen when user settings fail to load so PR and Linear APIs stay uncalled", async () => {
+    mockGetUserSettings.mockRejectedValue(new Error("settings unavailable"));
+    render(<LiveTerminal privateHostId="host" id="sess-rails-err" />, {
+      route: "/private/sess-rails-err?fullscreen=1",
+    });
+
+    await waitFor(() => expect(mockGetUserSettings).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockPrivatePrCacheRead).not.toHaveBeenCalled();
+    expect(mockPrivateLinearDocs).not.toHaveBeenCalled();
+    expect(mockListSessionPrs).not.toHaveBeenCalled();
+    expect(mockListPrComments).not.toHaveBeenCalled();
+    expect(mockListSessionLinearDocs).not.toHaveBeenCalled();
+  });
+
+  it("fails closed in fullscreen when cached settings fail a refetch", async () => {
+    let client!: QueryClient;
+    function CaptureClient() {
+      client = useQueryClient();
+      return null;
+    }
+    mockGetUserSettings
+      .mockResolvedValueOnce({
+        container_paths: [],
+        default_agent: "claude",
+        fullscreen_pr_rail: true,
+        fullscreen_linear_rail: true,
+      })
+      .mockRejectedValueOnce(new Error("settings refetch failed"));
+
+    render(
+      <>
+        <CaptureClient />
+        <LiveTerminal privateHostId="host" id="sess-rails-stale-err" />
+      </>,
+      { route: "/private/sess-rails-stale-err?fullscreen=1" },
+    );
+
+    await waitFor(() =>
+      expect(mockPrivatePrCacheRead).toHaveBeenCalledWith(
+        "host",
+        "sess-rails-stale-err",
+        expect.any(AbortSignal),
+      ),
+    );
+    mockPrivatePrCacheRead.mockClear();
+    mockPrivateLinearDocs.mockClear();
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["user-settings"] });
+    });
+
+    await waitFor(() => expect(mockGetUserSettings).toHaveBeenCalledTimes(2));
+    expect(mockPrivatePrCacheRead).not.toHaveBeenCalled();
+    expect(mockPrivateLinearDocs).not.toHaveBeenCalled();
   });
 
   it("in the PR rail, hides resolved CodeRabbit rollups and dots open findings by severity", async () => {

@@ -2851,6 +2851,48 @@ impl Repository for PostgresRepo {
         .await?;
         Ok(())
     }
+
+    async fn get_fullscreen_rail_settings(
+        &self,
+        email: &str,
+    ) -> Result<super::FullscreenRailSettings> {
+        let row = sqlx::query(
+            "SELECT fullscreen_pr_rail, fullscreen_linear_rail \
+             FROM user_settings WHERE user_email = $1",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(super::FullscreenRailSettings::default());
+        };
+        Ok(super::FullscreenRailSettings {
+            pr_rail: row.try_get::<bool, _>("fullscreen_pr_rail").unwrap_or(true),
+            linear_rail: row
+                .try_get::<bool, _>("fullscreen_linear_rail")
+                .unwrap_or(true),
+        })
+    }
+
+    async fn set_fullscreen_rail_settings(
+        &self,
+        email: &str,
+        settings: super::FullscreenRailSettings,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_settings (user_email, fullscreen_pr_rail, fullscreen_linear_rail) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (user_email) DO UPDATE SET \
+                 fullscreen_pr_rail = EXCLUDED.fullscreen_pr_rail, \
+                 fullscreen_linear_rail = EXCLUDED.fullscreen_linear_rail",
+        )
+        .bind(email)
+        .bind(settings.pr_rail)
+        .bind(settings.linear_rail)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 /// ` AND (...)` clause restricting `alias` (a `sessions` row) to what the

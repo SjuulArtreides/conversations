@@ -68,6 +68,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { useControlAvailable } from "@/lib/useControlAvailable";
+import { localRequest, useLocalHost } from "@/lib/localHost";
 import { api } from "@/lib/api";
 import { useTerminalFileDrop } from "@/lib/useTerminalFileDrop";
 import { prCommentPreviewsKey } from "@/lib/prCommentCache";
@@ -78,6 +79,7 @@ import type {
   PrComment,
   SessionLinearDoc,
   SessionPr,
+  UserSettings,
 } from "@/lib/types";
 import {
   ALL_LAUNCH_TARGETS,
@@ -945,16 +947,30 @@ export function LiveTerminal({
     };
   }, [canAutoFit, fit, fullscreen, headless, postFittedGrid]);
 
-  // The viewer's saved inline-code colour (per-user setting), used by the
-  // Slack-friendly copy handler. Shared cache key with Settings / HostActions.
-  // A localStorage override still wins over this (dev escape hatch); both fall
-  // back to the baked-in Claude colour. Held in a ref so the copy handler
-  // (attached once per mount) always reads the latest without re-subscribing.
-  const { data: userSettings } = useQuery({
-    queryKey: ["user-settings"],
-    queryFn: api.getUserSettings,
+  // The viewer's saved account preferences (inline-code colour and fullscreen
+  // rail visibility). Shared cache key with Settings / HostActions, using the
+  // loopback host preferences endpoint when running in local-host mode.
+  const localHost = useLocalHost();
+  const { data: userSettings, isError: userSettingsError } = useQuery({
+    queryKey: localHost.local ? ["local-user-settings"] : ["user-settings"],
+    queryFn: () =>
+      localHost.local
+        ? localRequest<UserSettings>("/api/local/preferences")
+        : api.getUserSettings(),
     staleTime: 5 * 60_000,
   });
+  const showPrRail =
+    active &&
+    (!fullscreen ||
+      (userSettings !== undefined &&
+        !userSettingsError &&
+        (userSettings.fullscreen_pr_rail ?? true)));
+  const showLinearRail =
+    active &&
+    (!fullscreen ||
+      (userSettings !== undefined &&
+        !userSettingsError &&
+        (userSettings.fullscreen_linear_rail ?? true)));
   const codeColorsRef = React.useRef<CodeColorConfig>(DEFAULT_CODE_COLORS);
   codeColorsRef.current = resolveCodeColors(
     undefined,
@@ -2358,12 +2374,13 @@ export function LiveTerminal({
         />
       )}
 
-      {/* Sit narrow rails to the RIGHT of the terminal — in fullscreen always
-          (the page-level PullRequestsCard + LinearDocsCard are hidden under
-          the overlay), and in windowed mode too on viewports wide enough to
-          seat a 240px rail beside the live terminal (xl: ≥ 1280px); narrow
-          viewports keep rendering the page-level cards below instead. Pending
-          rails reserve their width so the first grid fit leaves space for them. */}
+      {/* Sit narrow rails to the RIGHT of the terminal — in fullscreen when
+          enabled by account settings (the page-level PullRequestsCard +
+          LinearDocsCard are unmounted while fullscreen), and in windowed mode
+          on viewports wide enough to seat a 240px rail beside the live
+          terminal (xl: ≥ 1280px); narrow viewports keep rendering the
+          page-level cards below instead. Pending rails reserve their width so
+          the first grid fit leaves space for them. */}
       <div
         className={
           fullscreen
@@ -2473,16 +2490,20 @@ export function LiveTerminal({
         </div>
         <div
           data-testid="live-terminal-rail"
-          className={`min-h-0 shrink-0 flex-col gap-3 ${
+          className={`min-h-0 shrink-0 flex-col gap-3 empty:hidden ${
             fullscreen ? "flex" : "hidden xl:flex"
           }`}
         >
-          <SessionPrProvider hostId={privateHostId}>
-            <LivePrRail sessionId={id} />
-          </SessionPrProvider>
-          <SessionLinearProvider hostId={privateHostId}>
-            <LiveLinearRail sessionId={id} />
-          </SessionLinearProvider>
+          {showPrRail && (
+            <SessionPrProvider hostId={privateHostId}>
+              <LivePrRail sessionId={id} />
+            </SessionPrProvider>
+          )}
+          {showLinearRail && (
+            <SessionLinearProvider hostId={privateHostId}>
+              <LiveLinearRail sessionId={id} />
+            </SessionLinearProvider>
+          )}
           <CommunicationRail sessionId={id} hostId={privateHostId} />
         </div>
       </div>
@@ -2856,16 +2877,21 @@ function LivePrRail({ sessionId }: { sessionId: string }) {
 
   const { data: prs, isLoading } = useQuery({
     queryKey: source.key(sessionPrsKey(sessionId)),
-    queryFn: () => source.listSessionPrs(sessionId),
+    queryFn: ({ signal }) => source.listSessionPrs(sessionId, signal),
     // A live session may briefly 404 before its first message; don't spam.
     retry: false,
+    refetchInterval: (query) =>
+      query.state.status === "success"
+        ? (source.refetchInterval ?? false)
+        : false,
+    refetchIntervalInBackground: false,
   });
 
   // Bounded PR comment previews, partitioned per-PR below. Best
   // effort: a failure just hides the previews, it never blocks the rail.
   const { data: comments } = useQuery({
     queryKey: source.key(prCommentPreviewsKey(sessionId)),
-    queryFn: () => source.listPrCommentPreviews(sessionId),
+    queryFn: ({ signal }) => source.listPrCommentPreviews(sessionId, signal),
     retry: false,
   });
 
@@ -3129,7 +3155,7 @@ function LiveLinearRail({ sessionId }: { sessionId: string }) {
   const source = useSessionLinearSource();
   const { data: docs, isLoading } = useQuery({
     queryKey: source.key(sessionLinearDocsKey(sessionId)),
-    queryFn: () => source.list(sessionId),
+    queryFn: ({ signal }) => source.list(sessionId, signal),
     // A live session may briefly 404 before its first message; don't spam.
     retry: false,
   });
