@@ -421,6 +421,12 @@ pub enum ClientMessage {
     LocalTerminal {
         id: String,
     },
+    /// Agent message or status signed by this host's agent key, over the owner socket.
+    LocalAgentOperation {
+        p: String,
+        s: String,
+        k: String,
+    },
     /// Passkey administration. Accepted only from the owner-only host socket.
     Passkey {
         request: super::authz::passkey::PasskeyRequest,
@@ -650,6 +656,10 @@ pub enum ServerMessage {
         title: String,
     },
     Released,
+    LocalAgentResult {
+        status: conversations_core::host_relay::OpStatus,
+        detail: Option<String>,
+    },
     EndHandoffResult {
         status: String,
         host_notified: bool,

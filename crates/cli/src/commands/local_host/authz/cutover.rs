@@ -218,7 +218,17 @@ impl Gate {
             .expect("opened above")
             .unchecked_transaction()
             .map_err(anyhow::Error::from)
-            .and_then(|snapshot| current_denial(&snapshot, authority, super::store::now_secs()));
+            .and_then(|snapshot| {
+                let now = super::store::now_secs();
+                if authority.cap == Cap::SessionWrite.as_str()
+                    && super::store::local_agent_key_id(&snapshot)?.as_deref()
+                        == Some(&authority.kid)
+                    && !super::store::paired_tools_allowed(&snapshot, &authority.session, now)?
+                {
+                    return Ok(Some("recipient session allows guest typing"));
+                }
+                current_denial(&snapshot, authority, now)
+            });
         match checked {
             Ok(None) => None,
             Ok(Some(reason)) => Some(reason.into()),

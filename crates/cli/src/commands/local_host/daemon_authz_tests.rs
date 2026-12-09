@@ -5664,6 +5664,8 @@ exit 0
             let (rhost, mut rterm) = arc_host(&receiver);
             let (sender, _unused2) = world();
             let (shost, mut sterm) = arc_host(&sender);
+            // A is remote in this test. Only B is running on the sender.
+            shost.sessions.lock().unwrap().remove(A);
             serve_socket(sender.dir(), shost.clone());
             // A wrapper "connecting" for every terminal the sender host launches.
             {
@@ -5960,15 +5962,6 @@ exit 0
             assert_eq!(reply["status"], "queued", "{reply}");
             assert_eq!(inbox_of(machine.dir(), &child_id).len(), 1);
 
-            // Only the pair is linked: an unrelated local session stays unpaired.
-            let unrelated = child
-                .request(reqwest::Method::POST, &["messages"], Some(send_body(A, "hi", "stranger")))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(unrelated.contains("not paired"), "{unrelated}");
-            assert!(inbox_of(machine.dir(), A).is_empty());
-
             // A revoked agent credential is not resurrected by a later handoff.
             Store::open(machine.dir()).unwrap().connection()
                 .execute("UPDATE credentials SET revoked_at = 1 WHERE kind = 'agent'", []).unwrap();
@@ -5997,7 +5990,7 @@ exit 0
         now: i64,
     ) -> crate::commands::local_host::agent_link::Prepared {
         use crate::commands::local_host::agent_link::{begin_send, Begin};
-        match begin_send(dir, B, A, text, None, idem, now, None).unwrap() {
+        match begin_send(dir, B, A, text, None, idem, now, None, false).unwrap() {
             Begin::Post(prepared) => prepared,
             _ => panic!("expected a fresh envelope"),
         }

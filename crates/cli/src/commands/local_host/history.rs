@@ -620,7 +620,7 @@ impl History {
         })
     }
 
-    pub(super) fn session_title(&self, session_id: &str) -> Result<Option<String>> {
+    pub(crate) fn session_title(&self, session_id: &str) -> Result<Option<String>> {
         let web = self.local_title_with_updated_at(session_id)?;
         let host = self.host_title_with_updated_at(session_id)?;
         let mut title = match (web, host) {
