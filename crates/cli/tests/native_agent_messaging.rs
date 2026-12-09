@@ -169,7 +169,10 @@ async fn private_sessions_on_the_same_host_can_message_with_an_offline_pair() {
         .send_message(T, SECRET, "guest", None)
         .await
         .unwrap_err();
-    assert!(refused.contains("owner-only typing"), "{refused}");
+    assert!(
+        refused.contains("matching sharing permissions"),
+        "{refused}"
+    );
     assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
     assert_eq!(
         sender
@@ -181,6 +184,101 @@ async fn private_sessions_on_the_same_host_can_message_with_an_offline_pair() {
     for marker in [SECRET, REPLY, T] {
         assert!(central.recorded.containing(marker).is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_messaging_requires_matching_shared_credentials_and_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut peer = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    host.start().await;
+    for session in [S, T, U] {
+        host.start_session(session).await;
+    }
+    peer.start().await;
+    let peer_id = peer.id();
+    let host_id = host.id();
+    host.cli(&["machine", "pair", &peer_id]);
+    peer.cli(&["machine", "pair", &host_id]);
+    let remote_requests = central.recorded.relay_requests(&peer_id, "peer_challenge");
+
+    let mut sender = host.mcp(S, false, &[]).await;
+    let mut recipient = host.mcp(T, false, &[]).await;
+    let owner_only = sender
+        .send_message(T, "private before sharing", "owner-only", None)
+        .await
+        .unwrap();
+
+    host.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES
+         ('guest-a','owner','ed25519',x'deadbeef','Guest','history.read,session.write',0,'raw_key'),
+         ('guest-b','owner','ed25519',x'deadface','Guest','history.read,session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at) VALUES
+         ('guest-a','{S}','history.read',0), ('guest-a','{S}','session.write',0),
+         ('guest-a','{T}','history.read',0), ('guest-a','{T}','session.write',0),
+         ('guest-b','{U}','history.read',0), ('guest-b','{U}','session.write',0);"
+    ));
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["session_id"], T);
+    assert_eq!(listed["remote_status"], "source_allows_guest_typing");
+    assert!(sender
+        .send_message(U, SECRET, "different-key", None)
+        .await
+        .is_err());
+
+    let sent = sender
+        .send_message(T, SECRET, "shared", None)
+        .await
+        .unwrap();
+    let id = sent["id"].as_str().unwrap();
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["messages"][0]["text"], SECRET);
+    assert_eq!(
+        sender
+            .status(owner_only["id"].as_str().unwrap())
+            .await
+            .unwrap()["status"],
+        "revoked",
+    );
+    recipient
+        .send_message(S, REPLY, "shared-reply", Some(id))
+        .await
+        .unwrap();
+    assert_eq!(
+        sender.receive(&[]).await.unwrap()["messages"][0]["text"],
+        REPLY
+    );
+    assert_eq!(sender.status(id).await.unwrap()["status"], "acknowledged");
+    let pending = sender
+        .send_message(T, SECRET, "before-access-change", None)
+        .await
+        .unwrap();
+
+    host.authz_sql(&format!(
+        "UPDATE grants SET revoked_at=1 WHERE cred_id='guest-a' AND session_id='{T}' AND cap='history.read';"
+    ));
+    assert!(sender.tool("sessions_list", json!({})).await.is_err());
+    assert!(sender
+        .send_message(T, SECRET, "different-permissions", None)
+        .await
+        .is_err());
+    assert_eq!(recipient.receive(&[]).await.unwrap()["messages"], json!([]));
+    assert_eq!(
+        sender
+            .status(pending["id"].as_str().unwrap())
+            .await
+            .unwrap()["status"],
+        "revoked"
+    );
+    assert_eq!(
+        central.recorded.relay_requests(&peer_id, "peer_challenge"),
+        remote_requests
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

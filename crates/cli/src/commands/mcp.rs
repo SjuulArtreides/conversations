@@ -157,7 +157,7 @@ impl MessagingMcp {
         }
     }
     #[tool(
-        description = "List eligible sessions on this host, paired machines, and the server directory. Local and paired results include private sessions and omit sessions that allow guests to type. Sessions on this host have local=true. Results from paired machines include session ID, machine, working directory, title, owner, agent kind, last_seen_at and connected. Machine lists include reachable hosts with no matches and identify unreachable paired hosts. A central_status of source_not_listed means the server directory cannot contribute results for this session. Local and paired discovery work without publishing your session. A discovery result alone does not route messages to private sessions.",
+        description = "List eligible sessions on this host, paired machines, and the server directory. Local and paired results include private sessions. Sessions on this host have local=true. Guest-writable sessions can discover local peers with matching sharing permissions. Cross-machine discovery requires owner-only typing. Results from paired machines include session ID, machine, working directory, title, owner, agent kind, last_seen_at and connected. Machine lists include reachable hosts with no matches and identify unreachable paired hosts. A central_status of source_not_listed means the server directory cannot contribute results for this session. Local and paired discovery work without publishing your session. A discovery result alone does not route messages to private sessions.",
         annotations(read_only_hint = true)
     )]
     async fn sessions_list(&self, context: RequestContext<RoleServer>) -> CallToolResult {

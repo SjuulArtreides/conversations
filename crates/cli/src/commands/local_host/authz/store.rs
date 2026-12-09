@@ -251,7 +251,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 26;
+pub(super) const SCHEMA_VERSION: i64 = 27;
 const PAIRED_START_SCHEMA_VERSION: i64 = 24;
 
 /// The per-sender watermark, approval history, and durable outbound delivery
@@ -1090,11 +1090,10 @@ fn authority_denial(
     } = &op.op
     {
         if local_agent_key_id(tx)?.as_deref() == Some(cred_id)
-            && !(paired_tools_allowed(tx, source, now)?
-                && paired_tools_allowed(tx, op.op.session_id(), now)?)
+            && !local_message_allowed(tx, source, op.op.session_id(), now)?
         {
             return Ok(Some(
-                "local agent messaging requires owner-only typing on both sessions",
+                "local agent messaging requires matching sharing permissions",
             ));
         }
     }
@@ -1388,13 +1387,17 @@ pub(super) fn local_agent_key_id(conn: &Connection) -> Result<Option<String>> {
         .map(|key| key_id(&key)))
 }
 
-/// Paired tools require every effective writer to hold host-wide owner access.
-pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
-    if conn.query_row(
+fn guest_writes_draining(conn: &Connection, session: &str) -> Result<bool> {
+    Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_interactions WHERE session_id=?1 AND drain_pending=1)",
         [session],
-        |r| r.get::<_, bool>(0),
-    )? {
+        |r| r.get(0),
+    )?)
+}
+
+/// Paired tools require every effective writer to hold host-wide owner access.
+pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -> Result<bool> {
+    if guest_writes_draining(conn, session)? {
         return Ok(false);
     }
     let local_agent = local_agent_key_id(conn)?;
@@ -1435,6 +1438,166 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
         }
     }
     Ok(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LocalMessageAccess {
+    OwnerOnly,
+    Shared(Vec<u8>),
+}
+
+/// Compare the two session-scoped audiences on this host. Wildcard grants
+/// apply to both. The shared audience fingerprint also tracks grant activations
+/// and delegation IDs so a queued message cannot cross a sharing change.
+fn local_message_access(
+    conn: &Connection,
+    source: &str,
+    target: &str,
+    now: i64,
+) -> Result<Option<LocalMessageAccess>> {
+    match (
+        paired_tools_allowed(conn, source, now)?,
+        paired_tools_allowed(conn, target, now)?,
+    ) {
+        (true, true) => return Ok(Some(LocalMessageAccess::OwnerOnly)),
+        (false, false) => {}
+        _ => return Ok(None),
+    }
+    if guest_writes_draining(conn, source)? || guest_writes_draining(conn, target)? {
+        return Ok(None);
+    }
+    let local_agent = local_agent_key_id(conn)?;
+    let mut scoped = conn.prepare(
+        "SELECT g.cred_id,g.cap,COALESCE(g.epoch,0) FROM grants g JOIN credentials c USING(cred_id)
+         WHERE g.session_id=?1 AND g.revoked_at IS NULL AND c.revoked_at IS NULL
+           AND g.cred_id IS NOT ?2 ORDER BY g.cred_id,g.cap",
+    )?;
+    let grants =
+        |session: &str, stmt: &mut rusqlite::Statement<'_>| -> Result<Vec<(String, String, i64)>> {
+            let rows = stmt.query_map(params![session, local_agent], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+    let source_grants = grants(source, &mut scoped)?;
+    let target_grants = grants(target, &mut scoped)?;
+    if !source_grants
+        .iter()
+        .map(|(kid, cap, _)| (kid, cap))
+        .eq(target_grants.iter().map(|(kid, cap, _)| (kid, cap)))
+    {
+        return Ok(None);
+    }
+    let mut delegations = conn.prepare(
+        "SELECT d.parent_cred,d.browser_kid,d.caps,d.dlg_id FROM delegations d
+         JOIN credentials c ON c.cred_id=d.parent_cred
+         WHERE d.revoked_at IS NULL AND c.revoked_at IS NULL AND d.not_after>=?1",
+    )?;
+    let mut source_scopes = std::collections::BTreeSet::new();
+    let mut target_scopes = std::collections::BTreeSet::new();
+    for row in delegations.query_map([now], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (parent, browser, caps, delegation) = row?;
+        for grant in caps.split(',').filter_map(|cap| Grant::parse(cap).ok()) {
+            match grant.session.as_deref() {
+                Some(session) if session == source => {
+                    source_scopes.insert((
+                        parent.clone(),
+                        browser.clone(),
+                        grant.cap.as_str(),
+                        delegation.clone(),
+                    ));
+                }
+                Some(session) if session == target => {
+                    target_scopes.insert((
+                        parent.clone(),
+                        browser.clone(),
+                        grant.cap.as_str(),
+                        delegation.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    let viewers = |scopes: &std::collections::BTreeSet<(String, String, &str, String)>| {
+        scopes
+            .iter()
+            .map(|(parent, browser, cap, _)| (parent.clone(), browser.clone(), cap.to_string()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if viewers(&source_scopes) != viewers(&target_scopes) {
+        return Ok(None);
+    }
+    let snapshot = serde_json::to_vec(&(
+        source_grants,
+        target_grants,
+        source_scopes,
+        target_scopes,
+        grants("*", &mut scoped)?,
+    ))?;
+    Ok(Some(LocalMessageAccess::Shared(
+        ring::digest::digest(&ring::digest::SHA256, &snapshot)
+            .as_ref()
+            .to_vec(),
+    )))
+}
+
+pub(super) fn local_message_allowed(
+    conn: &Connection,
+    source: &str,
+    target: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(local_message_access(conn, source, target, now)?.is_some())
+}
+
+fn local_message_access_unchanged(
+    conn: &Connection,
+    id: &str,
+    source: &str,
+    target: &str,
+    now: i64,
+) -> Result<bool> {
+    let sealed: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT fingerprint FROM local_message_audiences WHERE message_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match local_message_access(conn, source, target, now)? {
+        Some(LocalMessageAccess::OwnerOnly) => sealed.is_none(),
+        Some(LocalMessageAccess::Shared(current)) => sealed.as_ref() == Some(&current),
+        None => false,
+    })
+}
+
+pub(super) fn shared_message_authority_allowed(
+    conn: &Connection,
+    id: &str,
+    kid: &str,
+    target: &str,
+    now: i64,
+) -> Result<bool> {
+    let source = conn
+        .query_row(
+            "SELECT source_session FROM agent_inbox JOIN local_message_audiences USING(message_id)
+         WHERE message_id=?1 AND kid=?2 AND session_id=?3",
+            params![id, kid, target],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    match source {
+        Some(source) => local_message_access_unchanged(conn, id, &source, target, now),
+        None => Ok(false),
+    }
 }
 
 impl Store {
@@ -1480,6 +1643,11 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS op_journal_unsettled_starts ON op_journal(session_id)
              WHERE cap = 'session.start' AND state NOT IN ('done', 'failed');",
+        )?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_message_audiences(
+                message_id TEXT PRIMARY KEY REFERENCES agent_inbox(message_id),
+                fingerprint BLOB NOT NULL);",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -3818,6 +3986,16 @@ impl Store {
             let count = tx.execute("INSERT INTO agent_message_audit SELECT ?1, ?2, ?3, ?4, session_id, agent, cwd, ?6 FROM sessions WHERE session_id=?5",
                 params![id, source_host, source, now, op.op.session_id(), paired])?;
             ensure!(count == 1, "recipient has no local registration");
+            if !paired && local_agent_key_id(&tx)?.as_deref() == Some(op.kid.as_str()) {
+                let access = local_message_access(&tx, source, op.op.session_id(), now)?
+                    .context("local agent messaging requires matching sharing permissions")?;
+                if let LocalMessageAccess::Shared(fingerprint) = access {
+                    tx.execute(
+                        "INSERT INTO local_message_audiences(message_id,fingerprint) VALUES(?1,?2)",
+                        params![id, fingerprint],
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         Ok(id)
@@ -3832,13 +4010,14 @@ impl Store {
         now: i64,
         deadline: i64,
     ) -> Result<Option<super::cutover::Authority>> {
-        let row: Option<(String, bool, Option<i64>)> = self.conn.query_row(
-            "SELECT m.kid,COALESCE(a.paired,0),e.epoch FROM agent_inbox m
+        let row: Option<(String, bool, Option<i64>, bool)> = self.conn.query_row(
+            "SELECT m.kid,COALESCE(a.paired,0),e.epoch,s.message_id IS NOT NULL FROM agent_inbox m
+             LEFT JOIN local_message_audiences s USING(message_id)
              LEFT JOIN agent_message_audit a USING(message_id)
              LEFT JOIN paired_machines p ON p.host_id=a.source_machine AND p.agent_kid=m.kid AND p.unpaired_at IS NULL
              LEFT JOIN pairing_activations e ON e.host_id=p.host_id WHERE m.session_id=?1 AND m.message_id=?2",
-            params![session,message],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let Some((kid, paired, activation)) = row else {
+            params![session,message],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let Some((kid, paired, activation, shared)) = row else {
             return Ok(None);
         };
         let mut authority = super::cutover::Authority::sender(&kid, session, None, Some(deadline));
@@ -3846,6 +4025,9 @@ impl Store {
             authority.cap = super::cutover::PAIRED_MESSAGE.into();
             authority.epoch = activation;
         } else {
+            if shared {
+                authority.cap = format!("{}{message}", super::cutover::LOCAL_SHARED_MESSAGE);
+            }
             authority.epoch = self.current_epoch(&authority, now)?;
         }
         Ok(authority.epoch.map(|_| authority))
@@ -3893,11 +4075,18 @@ impl Store {
                 |r| r.get(0),
             )?;
             let local = local_agent.as_deref() == Some(&row.kid);
-            let guest_writable = ((paired || local) && !paired_tools_allowed(&tx, session, now)?)
-                || (local && !paired_tools_allowed(&tx, &row.source_session, now)?);
+            let sharing_denied = (paired && !paired_tools_allowed(&tx, session, now)?)
+                || (local
+                    && !local_message_access_unchanged(
+                        &tx,
+                        &row.message_id,
+                        &row.source_session,
+                        session,
+                        now,
+                    )?);
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
-            } else if guest_writable
+            } else if sharing_denied
                 || holds_authority(&tx, &row.kid, Cap::SessionWrite, Some(session), false)?
                     .is_some()
             {
@@ -4618,6 +4807,11 @@ impl Store {
         paired_tools_allowed(&self.conn, session, now)
     }
 
+    pub fn local_message_allowed(&self, source: &str, target: &str, now: i64) -> Result<bool> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        local_message_allowed(&snapshot, source, target, now)
+    }
+
     /// Serialize the last source and pairing check with the encrypted channel write.
     pub fn with_paired_source<R>(
         &self,
@@ -4687,14 +4881,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(source) = source {
-            ensure!(
-                paired_tools_allowed(&tx, source, now)?,
-                "local agent messaging requires owner-only typing on both sessions"
-            );
             for (target, _) in recipients {
                 ensure!(
-                    paired_tools_allowed(&tx, target, now)?,
-                    "local agent messaging requires owner-only typing on both sessions"
+                    local_message_allowed(&tx, source, target, now)?,
+                    "local agent messaging requires matching sharing permissions"
                 );
                 let pin: Option<String> = tx
                     .query_row(
@@ -6088,13 +6278,14 @@ fn assert_browser_vouch_upgrade(version: i64) {
         "from schema {version}",
     );
     if version == 24 {
+        let added = ["op_journal_unsettled_starts", "local_message_audiences"];
         let unchanged: Vec<_> = existing_objects
             .iter()
-            .filter(|(name, _)| name != "op_journal_unsettled_starts")
+            .filter(|(name, _)| !added.contains(&name.as_str()))
             .cloned()
             .collect();
         assert_eq!(unchanged, schema_before);
-        assert_eq!(existing_objects.len(), schema_before.len() + 1);
+        assert_eq!(existing_objects.len(), schema_before.len() + added.len());
     }
     for table in [
         "paired_session_starts",

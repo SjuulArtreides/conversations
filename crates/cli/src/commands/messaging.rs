@@ -247,6 +247,11 @@ impl MessagingClient {
             })
             .collect();
         local.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        if !store
+            .paired_tools_allowed(&self.session, super::local_host::authz::store::now_secs())?
+        {
+            return self.shared_local_directory(store, local);
+        }
         if paired.is_empty() && local.is_empty() {
             return central.await;
         }
@@ -255,9 +260,6 @@ impl MessagingClient {
             origin: &self.origin,
             cookie: self.cookie.as_deref(),
         };
-        if !paired.is_empty() {
-            store.require_paired_tools(&self.session)?;
-        }
         drop(store);
         let results = futures::future::join_all(paired.iter().map(|machine| {
             machines::discover_sessions(&relay, &self.local_dir, machine, &self.session)
@@ -275,34 +277,12 @@ impl MessagingClient {
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
         };
         let mut store = Store::open(&self.local_dir)?;
-        if !paired.is_empty() {
-            store.require_paired_tools(&self.session)?;
+        if !store
+            .paired_tools_allowed(&self.session, super::local_host::authz::store::now_secs())?
+        {
+            return self.shared_local_directory(store, local);
         }
-        let now = super::local_host::authz::store::now_secs();
-        let mut local_rows = Vec::new();
-        if !local.is_empty() && store.paired_tools_allowed(&self.session, now)? {
-            let history = super::local_host::history::History::open(&self.local_dir)?;
-            let host_id = store.host_id()?;
-            for launch in local {
-                let pinned_locally = store
-                    .target(&launch.id)?
-                    .is_none_or(|(pinned, _, _)| pinned == host_id);
-                if pinned_locally && store.paired_tools_allowed(&launch.id, now)? {
-                    let title = history
-                        .session_title(&launch.id)?
-                        .unwrap_or_else(|| launch.title());
-                    local_rows.push(json!({
-                        "session_id": launch.id,
-                        "title": title,
-                        "agent": launch.agent,
-                        "owner": "you",
-                        "connected": true,
-                        "cwd": launch.cwd,
-                        "local": true,
-                    }));
-                }
-            }
-        }
+        let mut local_rows = self.local_peer_rows(&mut store, local)?;
         let current = store.paired_machines()?;
         let mut reachable = Vec::new();
         let mut unreachable = Vec::new();
@@ -351,6 +331,55 @@ impl MessagingClient {
         directory["reachable_machines"] = json!(reachable);
         directory["unreachable_machines"] = json!(unreachable);
         Ok(directory)
+    }
+
+    fn shared_local_directory(
+        &self,
+        mut store: super::local_host::authz::store::Store,
+        local: Vec<super::local_host::protocol::Launch>,
+    ) -> Result<Value> {
+        let sessions = self.local_peer_rows(&mut store, local)?;
+        if sessions.is_empty() {
+            bail!("Other people can type into this session. No same-host session has matching sharing permissions.");
+        }
+        Ok(json!({
+            "sessions": sessions,
+            "remote_status": "source_allows_guest_typing",
+        }))
+    }
+
+    fn local_peer_rows(
+        &self,
+        store: &mut super::local_host::authz::store::Store,
+        local: Vec<super::local_host::protocol::Launch>,
+    ) -> Result<Vec<Value>> {
+        if local.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = super::local_host::authz::store::now_secs();
+        let host_id = store.host_id()?;
+        let history = super::local_host::history::History::open(&self.local_dir)?;
+        let mut rows = Vec::new();
+        for launch in local {
+            let pinned_locally = store
+                .target(&launch.id)?
+                .is_none_or(|(pinned, _, _)| pinned == host_id);
+            if pinned_locally && store.local_message_allowed(&self.session, &launch.id, now)? {
+                let title = history
+                    .session_title(&launch.id)?
+                    .unwrap_or_else(|| launch.title());
+                rows.push(json!({
+                    "session_id": launch.id,
+                    "title": title,
+                    "agent": launch.agent,
+                    "owner": "you",
+                    "connected": true,
+                    "cwd": launch.cwd,
+                    "local": true,
+                }));
+            }
+        }
+        Ok(rows)
     }
 
     async fn central_directory(&self) -> Result<Value> {

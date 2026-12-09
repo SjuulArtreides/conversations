@@ -121,6 +121,9 @@ pub(super) fn current_epoch(
 /// A paired message must still belong to its original machine pairing at the
 /// terminal. Older wrappers reject this unknown authority at their final check.
 pub(super) const PAIRED_MESSAGE: &str = "agent.paired.message";
+/// Carry the message ID through the final terminal write and
+/// interaction journal. Older wrappers reject this unrecognized capability.
+pub(super) const LOCAL_SHARED_MESSAGE: &str = "agent.local.shared.message:";
 
 fn check(
     conn: &Connection,
@@ -156,6 +159,30 @@ fn check(
             None,
         )?
         .map(|_| activation));
+    }
+    if let Some(message) = authority.cap.strip_prefix(LOCAL_SHARED_MESSAGE) {
+        if authority.dlg.is_some()
+            || super::store::local_agent_key_id(conn)?.as_deref() != Some(&authority.kid)
+            || !super::store::shared_message_authority_allowed(
+                conn,
+                message,
+                &authority.kid,
+                &authority.session,
+                now,
+            )?
+        {
+            return Ok(Err(
+                "local agent messaging requires matching sharing permissions",
+            ));
+        }
+        return current_grant(
+            conn,
+            &authority.kid,
+            Cap::SessionWrite,
+            Some(&authority.session),
+            false,
+            epoch,
+        );
     }
     let Some(cap) = Cap::parse(&authority.cap) else {
         return Ok(Err("unknown capability"));

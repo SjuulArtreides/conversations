@@ -171,7 +171,10 @@ the call is safe, but do not treat it as a successful task result.
 A managed session can use `sessions_list` to find other running agent sessions
 on the same host. These entries have `local: true`. Pass their session ID to
 `messages_send` to send and reply through the host's local socket. Both
-sessions must have owner-only typing. The host can deliver local messages
+sessions can use owner-only typing or matching live sharing permissions. For shared
+sessions the host compares the active credentials and permissions on both sides.
+Central project membership has no effect on these checks. Guest-writable sessions
+can discover matching local peers only. The host can deliver local messages
 when a paired machine is offline or the central directory is unavailable.
 The host and the calling MCP process both need a version with local messaging.
 
