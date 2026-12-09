@@ -274,7 +274,7 @@ impl MessagingClient {
             Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
         };
-        let store = Store::open(&self.local_dir)?;
+        let mut store = Store::open(&self.local_dir)?;
         if !paired.is_empty() {
             store.require_paired_tools(&self.session)?;
         }
@@ -282,8 +282,12 @@ impl MessagingClient {
         let mut local_rows = Vec::new();
         if !local.is_empty() && store.paired_tools_allowed(&self.session, now)? {
             let history = super::local_host::history::History::open(&self.local_dir)?;
+            let host_id = store.host_id()?;
             for launch in local {
-                if store.paired_tools_allowed(&launch.id, now)? {
+                let pinned_locally = store
+                    .target(&launch.id)?
+                    .is_none_or(|(pinned, _, _)| pinned == host_id);
+                if pinned_locally && store.paired_tools_allowed(&launch.id, now)? {
                     let title = history
                         .session_title(&launch.id)?
                         .unwrap_or_else(|| launch.title());
@@ -399,12 +403,21 @@ impl MessagingClient {
             registered.iter().any(|status| status.registration.launch.id == self.session),
             "this session is not registered with the local host; messages are signed only for managed sessions"
         );
-        let local = registered.iter().any(|status| {
+        let registered_locally = registered.iter().any(|status| {
             let launch = &status.registration.launch;
             launch.id == target
                 && launch.id != self.session
                 && launch.agent != conversations_core::AgentKind::Zsh
         });
+        let local = if registered_locally {
+            let mut store = super::local_host::authz::store::Store::open(&self.local_dir)?;
+            let host_id = store.host_id()?;
+            store
+                .target(&target)?
+                .is_none_or(|(pinned, _, _)| pinned == host_id)
+        } else {
+            false
+        };
         let machine = if local {
             None
         } else {

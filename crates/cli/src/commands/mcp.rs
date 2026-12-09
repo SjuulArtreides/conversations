@@ -293,7 +293,7 @@ impl MessagingMcp {
     }
 
     #[tool(
-        description = "Check a message sent or received by this session. queued means stored, received means fetched by the recipient client, acknowledged means explicitly accepted or replied to. For a sent message the recipient host is asked and its signed answer checked; stale=true means no fresh answer could be had and the last state that host vouched for is shown. These states do not prove that work completed.",
+        description = "Check a message sent or received by this session. queued means stored, received means fetched by the recipient client, acknowledged means explicitly accepted or replied to. For a sent message, status comes from the local socket or a signed answer from the remote recipient host; stale=true means no fresh answer could be had and the last state that host vouched for is shown. These states do not prove that work completed.",
         annotations(read_only_hint = true)
     )]
     async fn messages_status(
