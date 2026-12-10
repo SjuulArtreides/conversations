@@ -433,11 +433,24 @@ export type LiveFrame =
 
 // ── Explicit, user-named projects + chat (slice 5/6) ───────────────────────
 
+export const PROJECT_COLORS = [
+  "slate",
+  "blue",
+  "emerald",
+  "amber",
+  "violet",
+  "rose",
+  "cyan",
+] as const;
+
+export type ProjectColor = (typeof PROJECT_COLORS)[number];
+
 /** An explicit, user-named project that groups sessions and carries chats. */
 export interface Project {
   id: string;
   name: string;
   description: string | null;
+  color?: ProjectColor | null;
   owner_email: string | null;
   session_count: number;
   created_at: string;

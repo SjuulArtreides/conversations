@@ -17,6 +17,7 @@ import type { AttentionIdentity, HostNotification } from "./privateAttention";
  */
 
 import type { AgentReadiness, Project, SessionLinearDoc } from "./types";
+import { isProjectColor } from "./projectColors";
 import {
   HOST_SCOPE,
   OP_LIFETIME_SECS,
@@ -123,6 +124,8 @@ export interface SessionEntry {
   /** False when native continuation data is unavailable; absent on older hosts. */
   reopenable?: boolean;
   resume_mode?: "native" | "continuation" | "migration_pending";
+  /** Host-local project id when requested via `projects: true` by an owner credential. */
+  project_id?: string | null;
 }
 
 export interface AccessCredential {
@@ -1214,7 +1217,11 @@ export function channel(
       operation("history.fragment", session, { session, seq, offset }),
     historySearch: (session, query, limit = 10) =>
       operation("history.search", session, { session, query, limit }),
-    sessionsList: sessionListing(operation, migrationWindow !== undefined),
+    sessionsList: sessionListing(
+      operation,
+      migrationWindow !== undefined,
+      host.id,
+    ),
     settingsGet: () => operation("settings.get", HOST_SCOPE, {}),
     sendFiles,
     pasteImage,
@@ -1232,14 +1239,39 @@ export function withoutReadiness(sessions: SessionEntry[]): SessionEntry[] {
   return sessions.map((session) => ({ ...session, readiness: "unknown" }));
 }
 
+const sessionProjectsSupport = new Map<string, boolean>();
+
+/**
+ * Whether `hostId` accepted `projects: true` on `sessions.list`.
+ * Returns `false` only after observing an older host refuse the field.
+ */
+export function hostSupportsSessionProjects(
+  hostId: string | null | undefined,
+): boolean | undefined {
+  return hostId ? sessionProjectsSupport.get(hostId) : undefined;
+}
+
+export function noteSessionProjectsSupport(
+  hostId: string,
+  supported: boolean,
+): void {
+  sessionProjectsSupport.set(hostId, supported);
+}
+
+export function resetSessionProjectsSupport(): void {
+  sessionProjectsSupport.clear();
+}
+
 /** New metadata is opt-in because older browsers reject extra session fields. */
 export function sessionListing(
   operation: PrivateChannel["operation"],
   migrationStatus = false,
+  hostId?: string,
 ): PrivateChannel["sessionsList"] {
   let listOp: OperationName = "sessions.list.with_origin";
   let readiness = true;
   let terminalFit = true;
+  let projects = true;
   return async (after = null, limit = 50, running_only = false) => {
     const args = { after, limit, ...(running_only ? { running_only } : {}) };
     for (;;) {
@@ -1248,6 +1280,7 @@ export function sessionListing(
         ...(readiness ? { readiness: true } : {}),
         ...(terminalFit ? { terminal_fit: true } : {}),
         ...(migrationStatus ? { migration_status: true } : {}),
+        ...(projects ? { projects: true } : {}),
       });
       if (answer.status === "refused") {
         if (
@@ -1255,6 +1288,16 @@ export function sessionListing(
           answer.detail === "unknown operation"
         ) {
           listOp = "sessions.list";
+          continue;
+        }
+        if (
+          projects &&
+          answer.detail?.startsWith(
+            "malformed operation: unknown field `projects`",
+          )
+        ) {
+          projects = false;
+          if (hostId) sessionProjectsSupport.set(hostId, false);
           continue;
         }
         if (migrationStatus && answer.detail?.startsWith("malformed operation: unknown field `migration_status`")) {
@@ -1272,6 +1315,8 @@ export function sessionListing(
           readiness = false;
           continue;
         }
+      } else if (hostId) {
+        sessionProjectsSupport.set(hostId, projects);
       }
       return answer;
     }
@@ -1397,6 +1442,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           paired_source: s.paired_source,
           can_write: s.can_write,
           headless: s.headless,
+          project_id: s.project_id,
         },
         [
           "id",
@@ -1413,6 +1459,7 @@ export function checkBody(body: unknown): ReplyBody | null {
           "paired_source",
           "can_write",
           "headless",
+          "project_id",
         ],
       );
       if (s.paired_source != null) {
@@ -1435,6 +1482,9 @@ export function checkBody(body: unknown): ReplyBody | null {
         typeof s.running !== "boolean" ||
         (s.can_write !== undefined && typeof s.can_write !== "boolean") ||
         (s.headless !== undefined && typeof s.headless !== "boolean") ||
+        (s.project_id !== undefined &&
+          s.project_id !== null &&
+          typeof s.project_id !== "string") ||
         (s.readiness !== undefined &&
           ![
             "unknown",
@@ -1707,15 +1757,22 @@ export function checkBody(body: unknown): ReplyBody | null {
     if (!Array.isArray(b.projects)) throw bad();
     for (const raw of b.projects) {
       const project = record(raw);
-      exactKeys(project, [
-        "id",
-        "name",
-        "description",
-        "owner_email",
-        "session_count",
-        "created_at",
-        "updated_at",
-      ]);
+      exactKeys(
+        {
+          ...project,
+          color: project.color,
+        },
+        [
+          "id",
+          "name",
+          "description",
+          "color",
+          "owner_email",
+          "session_count",
+          "created_at",
+          "updated_at",
+        ],
+      );
       if (
         ![
           project.id,
@@ -1726,6 +1783,9 @@ export function checkBody(body: unknown): ReplyBody | null {
         !count(project.session_count) ||
         (project.description !== null &&
           typeof project.description !== "string") ||
+        (project.color !== undefined &&
+          project.color !== null &&
+          !isProjectColor(project.color)) ||
         (project.owner_email !== null &&
           typeof project.owner_email !== "string")
       )

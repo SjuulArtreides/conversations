@@ -4,6 +4,9 @@ import {
 } from "@/lib/sessionLinearSource";
 import { SessionPrProvider, useSessionPrSource } from "@/lib/sessionPrSource";
 import { privateProjects } from "@/lib/privateProjects";
+import { ProjectDot } from "@/components/ProjectColorPicker";
+import { projectColorSpec } from "@/lib/projectColors";
+import { cn } from "@/lib/utils";
 import { privateTerminalGenerationKey } from "@/lib/privateSessionLifecycle";
 import { PrivateSessionActionsMenu } from "./PrivateSessionActionsMenu";
 import type { SessionEntry } from "@/lib/privateChannel";
@@ -2164,6 +2167,19 @@ export function LiveTerminal({
       ? userSettings.fullscreen_tab_position
       : "top";
   const verticalTabs = fullscreenTabPosition !== "top";
+  const currentPrivateEntry =
+    privateSessions.find((entry) => entry.id === id) ?? null;
+  const activeProjectId = currentPrivateEntry?.project_id ?? null;
+  const hostProjectsQuery = useQuery({
+    queryKey: ["private", privateHostId, "projects"],
+    queryFn: () => privateProjects.list(privateHostId!),
+    enabled: Boolean(privateHostId && activeProjectId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const activeProject = activeProjectId
+    ? (hostProjectsQuery.data?.find((p) => p.id === activeProjectId) ?? null)
+    : null;
 
   const hint =
     conn === "connecting"
@@ -2312,6 +2328,21 @@ export function LiveTerminal({
               />
               Keyboard captured
             </Button>
+          )}
+          {privateHostId && activeProject && (
+            <Link
+              to={`/projects/private/${encodeURIComponent(privateHostId)}/${encodeURIComponent(activeProject.id)}`}
+              data-testid="terminal-project-pill"
+              title={`Open project ${activeProject.name}`}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                compactToolbar ? "max-w-32" : "max-w-44",
+                projectColorSpec(activeProject.color).pill,
+              )}
+            >
+              <ProjectDot color={activeProject.color} className="size-2" />
+              <span className="truncate">{activeProject.name}</span>
+            </Link>
           )}
           {!compactToolbar && (
             <Button

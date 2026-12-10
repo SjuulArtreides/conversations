@@ -65,28 +65,32 @@ it("validates the opted-in origin fields", () => {
   ).toThrow();
 });
 
-it("negotiates origin, readiness and terminal fit with old hosts", async () => {
+it("negotiates origin, projects, readiness and terminal fit with old hosts", async () => {
   const calls: unknown[] = [];
   const operation: PrivateChannel["operation"] = async (op, _session, args) => {
     calls.push([op, args]);
     const detail =
       op === "sessions.list.with_origin"
         ? "unknown operation"
-        : args?.readiness
-          ? "malformed operation: unknown field `readiness`"
-          : args?.terminal_fit
-            ? "malformed operation: unknown field `terminal_fit`"
-            : null;
+        : args?.projects
+          ? "malformed operation: unknown field `projects`"
+          : args?.readiness
+            ? "malformed operation: unknown field `readiness`"
+            : args?.terminal_fit
+              ? "malformed operation: unknown field `terminal_fit`"
+              : null;
     return { status: detail ? "refused" : "executed", detail, body: null };
   };
   const list = sessionListing(operation);
   await list(null, 50, true);
   await list("next", 50, true);
   const args = { after: null, limit: 50, running_only: true };
-  const all = { ...args, readiness: true, terminal_fit: true };
+  const all = { ...args, readiness: true, terminal_fit: true, projects: true };
+  const withoutProjects = { ...args, readiness: true, terminal_fit: true };
   expect(calls).toEqual([
     ["sessions.list.with_origin", all],
     ["sessions.list", all],
+    ["sessions.list", withoutProjects],
     ["sessions.list", { ...args, terminal_fit: true }],
     ["sessions.list", args],
     ["sessions.list", { ...args, after: "next" }],
@@ -109,4 +113,14 @@ it("accepts host-reported terminal sizing metadata and checks its types", () => 
   );
   expect(() => checkBody(body({ can_write: "true" }))).toThrow();
   expect(() => checkBody(body({ headless: null }))).toThrow();
+});
+
+it("accepts optional project_id on session entries and rejects non-strings", () => {
+  expect(checkBody(body({ project_id: "proj-1" }))).toEqual(
+    body({ project_id: "proj-1" }),
+  );
+  expect(checkBody(body({ project_id: null }))).toEqual(
+    body({ project_id: null }),
+  );
+  expect(() => checkBody(body({ project_id: 123 }))).toThrow();
 });

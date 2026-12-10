@@ -3,7 +3,8 @@ use super::super::history::{validate_title, History};
 use super::*;
 #[cfg(test)]
 use conversations_core::Project;
-use rusqlite::{params, OptionalExtension};
+use conversations_core::ProjectColor;
+use rusqlite::OptionalExtension;
 
 use super::super::projects::Projects;
 
@@ -11,18 +12,23 @@ use super::super::projects::Projects;
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectInput {
     name: String,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    color: Option<ProjectColor>,
 }
 impl ProjectInput {
-    fn validated(&self) -> Result<(&str, Option<&str>)> {
+    fn validated(&self) -> Result<(&str, Option<&str>, Option<ProjectColor>)> {
         let name = validate_title(&self.name)?.context("project name must not be empty")?;
-        Ok((
-            name,
-            self.description
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-        ))
+        let description = self
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(desc) = description {
+            anyhow::ensure!(desc.len() <= 4096, "project description is too long");
+        }
+        Ok((name, description, self.color))
     }
 }
 #[derive(Deserialize)]
@@ -53,10 +59,10 @@ pub(super) async fn create(
         return error(StatusCode::BAD_REQUEST, &reason.to_string());
     }
     blocking(move || {
-        let (name, description) = input.validated()?;
+        let (name, description, color) = input.validated()?;
         Ok((
             StatusCode::CREATED,
-            Json(Projects::open(&state.dir)?.create(name, description)?),
+            Json(Projects::open(&state.dir)?.create(name, description, color)?),
         )
             .into_response())
     })
@@ -94,15 +100,11 @@ pub(super) async fn update(
     }
     blocking(move || {
         let projects = Projects::open(&state.dir)?;
-        let (name, description) = input.validated()?;
-        let changed = projects.conn.execute(
-            "UPDATE projects SET name=?2,description=?3,updated_at=?4 WHERE id=?1",
-            params![id, name, description, chrono::Utc::now().to_rfc3339()],
-        )?;
-        if changed == 0 {
+        let (name, description, color) = input.validated()?;
+        let Some(updated) = projects.update(&id, name, description, color)? else {
             return Ok(error(StatusCode::NOT_FOUND, "Unknown local project."));
-        }
-        Ok(Json(projects.get(&id)?.context("updated project disappeared")?).into_response())
+        };
+        Ok(Json(updated).into_response())
     })
     .await
 }
@@ -111,10 +113,8 @@ pub(super) async fn delete(
     RoutePath(id): RoutePath<String>,
 ) -> Response {
     blocking(move || {
-        let changed = Projects::open(&state.dir)?
-            .conn
-            .execute("DELETE FROM projects WHERE id=?1", [id])?;
-        Ok(if changed == 0 {
+        let deleted = Projects::open(&state.dir)?.delete(&id)?;
+        Ok(if !deleted {
             error(StatusCode::NOT_FOUND, "Unknown local project.")
         } else {
             StatusCode::NO_CONTENT.into_response()
@@ -325,7 +325,7 @@ mod tests {
             400
         );
         let renamed: Project = request(reqwest::Method::PUT, &format!("/api/projects/{}", ids[1]))
-            .json(&json!({"name":"Updated project","description":"Updated description"}))
+            .json(&json!({"name":"Updated project","description":"Updated description","color":"violet"}))
             .send()
             .await
             .unwrap()
@@ -333,7 +333,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renamed.name, "Updated project");
+        assert_eq!(renamed.color, Some(ProjectColor::Violet));
         assert_eq!(renamed.session_count, 1);
+        let sessions_with_projects: Value = request(
+            reqwest::Method::GET,
+            "/api/local/sessions?projects=true",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(sessions_with_projects["sessions"][0]["project_id"], ids[1]);
+        let sessions_without_projects: Value = request(
+            reqwest::Method::GET,
+            "/api/local/sessions",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert!(sessions_without_projects["sessions"][0].get("project_id").is_none());
         assert_eq!(
             request(
                 reqwest::Method::DELETE,

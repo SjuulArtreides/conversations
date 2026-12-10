@@ -329,7 +329,7 @@ pub struct ProjectCount {
     pub session_count: usize,
 }
 
-pub use conversations_core::Project;
+pub use conversations_core::{Project, ProjectColor};
 
 /// A project together with its member session summaries (newest first).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -908,13 +908,14 @@ pub trait Repository:
     ) -> Result<()>;
 
     /// Create a new explicit project with a generated id. `owner_email` records
-    /// the creator (may be `None` when auth is off). `description` is optional
-    /// (stored as `NULL` when `None`).
+    /// the creator (may be `None` when auth is off). `description` and `color`
+    /// are optional (stored as `NULL` when `None`).
     async fn create_project(
         &self,
         owner_email: Option<&str>,
         name: &str,
         description: Option<&str>,
+        color: Option<ProjectColor>,
     ) -> Result<Project>;
 
     /// List explicit projects, newest first, each with its `session_count`.
@@ -944,10 +945,16 @@ pub trait Repository:
     /// otherwise.
     async fn get_project_owner(&self, id: &str) -> Result<Option<Option<String>>>;
 
-    /// Rename a project (and set its `description`), bumping `updated_at`.
-    /// `NotFound` if absent. `description` is always set to the provided value
-    /// (so passing `None` clears it) — the edit form always sends both fields.
-    async fn update_project(&self, id: &str, name: &str, description: Option<&str>) -> Result<()>;
+    /// Rename a project (and set its `description` and `color`), bumping `updated_at`.
+    /// `NotFound` if absent. `description` and `color` are always set to the provided
+    /// values (so passing `None` clears them) — the edit form always sends all fields.
+    async fn update_project(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+    ) -> Result<()>;
 
     /// Delete a project. No-op if absent. Member sessions survive with their
     /// `project_id` set to NULL (FK SET NULL); the project's project-chats and

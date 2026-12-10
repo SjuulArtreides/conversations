@@ -2112,19 +2112,32 @@ async fn project_crud_and_membership() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // Rename.
+    // Rename + set color.
     let resp = app
         .clone()
         .oneshot(json_req(
             "PUT",
             &format!("/api/projects/{pid}"),
-            &json!({ "name": "Beta" }),
+            &json!({ "name": "Beta", "color": "amber" }),
         ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
     assert_eq!(body["name"], json!("Beta"));
+    assert_eq!(body["color"], json!("amber"));
+
+    // Invalid color token is rejected cleanly.
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            "PUT",
+            &format!("/api/projects/{pid}"),
+            &json!({ "name": "Beta", "color": "neon-octarine" }),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error());
 
     // Rename a missing project -> 404.
     let resp = app

@@ -1866,6 +1866,7 @@ fn answer_read(
             paired_source,
             include_paired_origin,
             terminal_fit,
+            projects,
             ..
         } => {
             let (listed, next) = Store::open(dir)?.readable_sessions(
@@ -1877,6 +1878,14 @@ fn answer_read(
             )?;
             let history = History::open(dir)?;
             let mut store = Store::open(dir)?;
+            let memberships = if *projects
+                && paired_source.is_none()
+                && store.can_read_projects(op, now)?
+            {
+                super::super::projects::Projects::open(dir)?.memberships()?
+            } else {
+                std::collections::HashMap::new()
+            };
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
@@ -1900,6 +1909,7 @@ fn answer_read(
                 } else {
                     summary.title
                 };
+                let project_id = memberships.get(&row.session_id).cloned();
                 sessions.push(SessionEntry {
                     readiness: None,
                     headless: None,
@@ -1937,6 +1947,7 @@ fn answer_read(
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
                     paired_source: paired_origin,
+                    project_id,
                 });
             }
             if paired_source.is_some() {
@@ -2018,9 +2029,15 @@ fn answer_read(
         Operation::AccessList { lineage } => ReplyBody::Access {
             credentials: super::super::access_metadata::list_with_lineage(dir, *lineage)?,
         },
-        Operation::ProjectsList => ReplyBody::Projects {
-            projects: super::super::projects::Projects::open(dir)?.list()?,
-        },
+        Operation::ProjectsList { colors } => {
+            let mut projects = super::super::projects::Projects::open(dir)?.list()?;
+            if !*colors {
+                for project in &mut projects {
+                    project.color = None;
+                }
+            }
+            ReplyBody::Projects { projects }
+        }
         Operation::SessionProjectGet { session } => ReplyBody::ProjectMembership {
             project_id: super::super::projects::Projects::open(dir)?.membership(session)?,
         },
@@ -3951,6 +3968,305 @@ mod tests {
             .unwrap(),
             Decision::Refused(reason) if reason.contains("owner")
         ));
+    }
+
+    #[test]
+    fn signed_project_update_delete_and_sessions_list_project_membership() {
+        use crate::commands::local_host::projects::{self, Projects};
+        let owner = Signer::new();
+        let dir = host(&owner, &["session.write", "history.read"]);
+        let now = authz::store::now_secs();
+        let admit = |name: &str, target: &str, args: &str| {
+            let decision = authz::dispatch::decide(
+                dir.path(),
+                &op(dir.path(), &owner, name, target, args, now),
+                now,
+            )
+            .unwrap();
+            match decision {
+                Decision::Execute(op) => op,
+                other => panic!("project {name} not admitted: {other:?}"),
+            }
+        };
+
+        let created = admit(
+            "projects.create",
+            "host",
+            r#"{"name":"Launch","description":"Initial","color":"blue"}"#,
+        );
+        let project: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &created).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &created, &Ok(())).unwrap();
+        assert_eq!(project.color, Some(conversations_core::ProjectColor::Blue));
+
+        // Older browsers omit `colors` in `projects.list` and reject unknown keys on `Project`:
+        // verify `color` is stripped unless opted in via `{"colors":true}`.
+        let legacy_projects_list = op(dir.path(), &owner, "projects.list", "host", "{}", now);
+        let (_, _, Some((ReplyBody::Projects { projects }, _))) =
+            read(dir.path(), &legacy_projects_list)
+        else {
+            panic!("expected legacy projects list");
+        };
+        assert_eq!(projects[0].color, None);
+        assert!(
+            !serde_json::to_string(&projects[0])
+                .unwrap()
+                .contains("\"color\""),
+            "older browsers reject unexpected color key"
+        );
+
+        let colored_projects_list = op(
+            dir.path(),
+            &owner,
+            "projects.list",
+            "host",
+            r#"{"colors":true}"#,
+            now,
+        );
+        let (_, _, Some((ReplyBody::Projects { projects }, _))) =
+            read(dir.path(), &colored_projects_list)
+        else {
+            panic!("expected opted-in projects list");
+        };
+        assert_eq!(
+            projects[0].color,
+            Some(conversations_core::ProjectColor::Blue)
+        );
+
+        let assign = admit(
+            "session.project.set",
+            SESSION,
+            &serde_json::json!({"session":SESSION,"project_id":project.id}).to_string(),
+        );
+        projects::execute(dir.path(), &assign).unwrap();
+        authz::dispatch::finish(dir.path(), &assign, &Ok(())).unwrap();
+
+        // Owner listing WITHOUT `projects: true` omits `project_id`.
+        let plain_list = op(
+            dir.path(),
+            &owner,
+            "sessions.list",
+            "host",
+            r#"{"after":null,"limit":50}"#,
+            now,
+        );
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) =
+            read(dir.path(), &plain_list)
+        else {
+            panic!("expected sessions list");
+        };
+        assert_eq!(
+            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            None
+        );
+
+        // Owner listing WITH `projects: true` includes `project_id`.
+        let with_projects = op(
+            dir.path(),
+            &owner,
+            "sessions.list",
+            "host",
+            r#"{"after":null,"limit":50,"projects":true}"#,
+            now,
+        );
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) =
+            read(dir.path(), &with_projects)
+        else {
+            panic!("expected sessions list with projects");
+        };
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.id == SESSION)
+                .unwrap()
+                .project_id
+                .as_deref(),
+            Some(project.id.as_str())
+        );
+
+        // Owner can update name, description and color via signed `projects.update`.
+        let updated_op = admit(
+            "projects.update",
+            "host",
+            &serde_json::json!({
+                "id": project.id,
+                "name": "Launch v2",
+                "description": "Updated desc",
+                "color": "emerald"
+            })
+            .to_string(),
+        );
+        let updated: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &updated_op).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &updated_op, &Ok(())).unwrap();
+        assert_eq!(updated.name, "Launch v2");
+        assert_eq!(updated.description.as_deref(), Some("Updated desc"));
+        assert_eq!(
+            updated.color,
+            Some(conversations_core::ProjectColor::Emerald)
+        );
+
+        // A read-only credential requesting `projects: true` still lists sessions
+        // but does NOT receive owner project metadata.
+        let readonly = delegate_caps(dir.path(), &owner, "history.read", now);
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) = read(
+            dir.path(),
+            &readonly.op(
+                dir.path(),
+                "sessions.list",
+                "host",
+                r#"{"after":null,"limit":50,"projects":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected readonly sessions list");
+        };
+        assert_eq!(
+            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            None
+        );
+
+        // Narrow/non-global delegation cannot update or delete projects.
+        db(dir.path())
+            .execute("DELETE FROM delegations WHERE dlg_id = ?1", [DLG])
+            .unwrap();
+        let narrow = delegate_caps(dir.path(), &owner, &format!("session.write:{SESSION}"), now);
+        for (op_name, args) in [
+            (
+                "projects.update",
+                serde_json::json!({"id":project.id,"name":"Nope","description":null,"color":null})
+                    .to_string(),
+            ),
+            (
+                "projects.delete",
+                serde_json::json!({"id":project.id}).to_string(),
+            ),
+        ] {
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &narrow.op(dir.path(), op_name, "host", &args, now),
+                    now
+                )
+                .unwrap(),
+                Decision::Refused(_)
+            ));
+        }
+
+        // A non-owner credential (even with history.read + per-session session.write)
+        // never receives project_id on sessions.list and is refused on projects.update / delete.
+        let guest = Signer::new();
+        authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&guest.public),
+            "guest",
+            &[
+                format!("history.read:{SESSION}"),
+                format!("session.write:{SESSION}"),
+            ],
+        )
+        .unwrap();
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) = read(
+            dir.path(),
+            &op(
+                dir.path(),
+                &guest,
+                "sessions.list",
+                "host",
+                r#"{"after":null,"limit":50,"projects":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected guest sessions list");
+        };
+        assert_eq!(
+            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            None
+        );
+        for (op_name, args) in [
+            (
+                "projects.update",
+                serde_json::json!({"id":project.id,"name":"Hijack","description":null,"color":null})
+                    .to_string(),
+            ),
+            (
+                "projects.delete",
+                serde_json::json!({"id":project.id}).to_string(),
+            ),
+        ] {
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &op(dir.path(), &guest, op_name, "host", &args, now),
+                    now
+                )
+                .unwrap(),
+                Decision::Refused(reason) if reason.contains("owner")
+            ));
+        }
+
+        // Global owner browser delegation can delete via signed `projects.delete`,
+        // and revoking the delegation between admission and execution fails closed.
+        db(dir.path())
+            .execute("DELETE FROM delegations WHERE dlg_id = ?1", [DLG])
+            .unwrap();
+        let full_browser = delegate_caps(dir.path(), &owner, "session.write", now);
+        let Decision::Execute(revoked_update) = authz::dispatch::decide(
+            dir.path(),
+            &full_browser.op(
+                dir.path(),
+                "projects.update",
+                "host",
+                &serde_json::json!({"id": project.id, "name": "Revoked", "description": null, "color": null}).to_string(),
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("delegated owner update refused");
+        };
+        db(dir.path())
+            .execute(
+                "UPDATE delegations SET revoked_at=?1 WHERE dlg_id=?2",
+                rusqlite::params![now, DLG],
+            )
+            .unwrap();
+        assert!(projects::execute(dir.path(), &revoked_update).is_err());
+
+        db(dir.path())
+            .execute("DELETE FROM delegations WHERE dlg_id = ?1", [DLG])
+            .unwrap();
+        let full_browser = delegate_caps(dir.path(), &owner, "session.write", now);
+        let Decision::Execute(deleted_op) = authz::dispatch::decide(
+            dir.path(),
+            &full_browser.op(
+                dir.path(),
+                "projects.delete",
+                "host",
+                &serde_json::json!({"id": project.id}).to_string(),
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("delegated owner delete refused");
+        };
+        projects::execute(dir.path(), &deleted_op).unwrap();
+        authz::dispatch::finish(dir.path(), &deleted_op, &Ok(())).unwrap();
+        assert!(Projects::open(dir.path())
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            Projects::open(dir.path())
+                .unwrap()
+                .membership(SESSION)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -3416,6 +3416,8 @@ async fn execute_signed_operation(
                 .and_then(|result| result)
         }
         authz::envelope::Operation::ProjectCreate { .. }
+        | authz::envelope::Operation::ProjectUpdate { .. }
+        | authz::envelope::Operation::ProjectDelete { .. }
         | authz::envelope::Operation::SessionProjectSet { .. } => {
             let (dir, op) = (host.dir.clone(), op.clone());
             tokio::task::spawn_blocking(move || super::projects::execute(&dir, &op))
@@ -3574,7 +3576,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::SessionsList { .. }
         | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
-        | authz::envelope::Operation::ProjectsList
+        | authz::envelope::Operation::ProjectsList { .. }
         | authz::envelope::Operation::AccessList { .. }
         | authz::envelope::Operation::LinearList { .. }
         | authz::envelope::Operation::SessionProjectGet { .. }

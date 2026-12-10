@@ -22,7 +22,8 @@ use super::publication::SourceContext;
 use super::session::SessionBackend;
 use super::{
     validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, LiveSession, LiveShare,
-    LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectCount,
+    LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectColor,
+    ProjectCount,
     ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
     SessionPrWithStatus, SessionSummary, StoredPrComment, StoredRepoLink, StoredSession,
     StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED, LIVE_STATUS_GRADUATED,
@@ -1359,19 +1360,21 @@ impl Repository for SqliteRepo {
         owner_email: Option<&str>,
         name: &str,
         description: Option<&str>,
+        color: Option<ProjectColor>,
     ) -> Result<Project> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         sqlx::query(
             r#"
-            INSERT INTO projects (id, name, description, owner_email, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO projects (id, name, description, color, owner_email, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
         .bind(name)
         .bind(description)
+        .bind(color.map(ProjectColor::as_str))
         .bind(owner_email)
         .bind(&now_str)
         .bind(&now_str)
@@ -1382,6 +1385,7 @@ impl Repository for SqliteRepo {
             id,
             name: name.to_string(),
             description: description.map(str::to_string),
+            color,
             owner_email: owner_email.map(str::to_string),
             session_count: 0,
             created_at: now,
@@ -1407,7 +1411,7 @@ impl Repository for SqliteRepo {
         };
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
             FROM projects p
@@ -1440,7 +1444,7 @@ impl Repository for SqliteRepo {
         };
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
             FROM projects p WHERE p.id = ?
@@ -1515,14 +1519,21 @@ impl Repository for SqliteRepo {
         Ok(row.map(|r| r.get::<Option<String>, _>("owner_email")))
     }
 
-    async fn update_project(&self, id: &str, name: &str, description: Option<&str>) -> Result<()> {
-        // `description` is always set to the provided value (passing `None`
-        // clears it) — the edit form always sends both fields.
+    async fn update_project(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+    ) -> Result<()> {
+        // `description` and `color` are always set to the provided values (passing `None`
+        // clears them) — the edit form always sends all fields.
         let res = sqlx::query(
-            "UPDATE projects SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+            "UPDATE projects SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(description)
+        .bind(color.map(ProjectColor::as_str))
         .bind(Utc::now().to_rfc3339())
         .bind(id)
         .execute(&self.pool)
@@ -2990,6 +3001,10 @@ fn project_from_row(row: &SqliteRow) -> Project {
         id: row.get("id"),
         name: row.get("name"),
         description: row.get("description"),
+        color: row
+            .get::<Option<String>, _>("color")
+            .as_deref()
+            .and_then(ProjectColor::parse),
         owner_email: row.get("owner_email"),
         session_count: row.get::<i64, _>("session_count") as usize,
         created_at: str_to_ts(row.get("created_at")).unwrap_or_else(Utc::now),
@@ -3957,7 +3972,7 @@ mod tests {
         let repo = &t.repo;
 
         let proj = repo
-            .create_project(Some("o@x"), "My Project", None)
+            .create_project(Some("o@x"), "My Project", None, None)
             .await
             .unwrap();
         assert_eq!(proj.name, "My Project");
@@ -4002,7 +4017,7 @@ mod tests {
         let t = temp_repo().await;
         let repo = &t.repo;
 
-        let proj = repo.create_project(None, "P", None).await.unwrap();
+        let proj = repo.create_project(None, "P", None, None).await.unwrap();
         repo.upsert_session("u@x", None, None, &sample_session("ga"))
             .await
             .unwrap();
@@ -4033,19 +4048,27 @@ mod tests {
         let t = temp_repo().await;
         let repo = &t.repo;
 
-        // Create with a description => round-trips in get_project + list.
+        // Create with a description and color => round-trips in get_project + list.
         let proj = repo
-            .create_project(Some("o@x"), "Described", Some("a blurb"))
+            .create_project(
+                Some("o@x"),
+                "Described",
+                Some("a blurb"),
+                Some(ProjectColor::Emerald),
+            )
             .await
             .unwrap();
         assert_eq!(proj.description.as_deref(), Some("a blurb"));
+        assert_eq!(proj.color, Some(ProjectColor::Emerald));
 
         let detail = repo.get_project(None, &proj.id).await.unwrap().unwrap();
         assert_eq!(detail.project.description.as_deref(), Some("a blurb"));
+        assert_eq!(detail.project.color, Some(ProjectColor::Emerald));
 
         let listed = repo.list_projects_detailed(None).await.unwrap();
         let row = listed.iter().find(|p| p.id == proj.id).unwrap();
         assert_eq!(row.description.as_deref(), Some("a blurb"));
+        assert_eq!(row.color, Some(ProjectColor::Emerald));
     }
 
     #[tokio::test]
@@ -4053,29 +4076,38 @@ mod tests {
         let t = temp_repo().await;
         let repo = &t.repo;
 
-        let proj = repo.create_project(None, "Orig", None).await.unwrap();
+        let proj = repo.create_project(None, "Orig", None, None).await.unwrap();
         assert!(proj.description.is_none());
+        assert!(proj.color.is_none());
         let detail = repo.get_project(None, &proj.id).await.unwrap().unwrap();
         assert!(detail.project.description.is_none());
+        assert!(detail.project.color.is_none());
 
-        // Update sets a new description and renames.
-        repo.update_project(&proj.id, "Renamed", Some("now described"))
-            .await
-            .unwrap();
+        // Update sets a new description, color and renames.
+        repo.update_project(
+            &proj.id,
+            "Renamed",
+            Some("now described"),
+            Some(ProjectColor::Blue),
+        )
+        .await
+        .unwrap();
         let detail = repo.get_project(None, &proj.id).await.unwrap().unwrap();
         assert_eq!(detail.project.name, "Renamed");
         assert_eq!(detail.project.description.as_deref(), Some("now described"));
+        assert_eq!(detail.project.color, Some(ProjectColor::Blue));
 
-        // Update can clear it back to None.
-        repo.update_project(&proj.id, "Renamed", None)
+        // Update can clear description and color back to None.
+        repo.update_project(&proj.id, "Renamed", None, None)
             .await
             .unwrap();
         let detail = repo.get_project(None, &proj.id).await.unwrap().unwrap();
         assert!(detail.project.description.is_none());
+        assert!(detail.project.color.is_none());
 
         // Updating a missing project still 404s.
         let err = repo
-            .update_project("ghost", "x", Some("y"))
+            .update_project("ghost", "x", Some("y"), None)
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::NotFound));
@@ -4085,7 +4117,7 @@ mod tests {
     async fn set_session_project_validations() {
         let t = temp_repo().await;
         let repo = &t.repo;
-        let proj = repo.create_project(None, "P", None).await.unwrap();
+        let proj = repo.create_project(None, "P", None, None).await.unwrap();
         repo.upsert_session("u@x", None, None, &sample_session("v1"))
             .await
             .unwrap();
@@ -4110,8 +4142,8 @@ mod tests {
         use crate::store::messaging::AgentMessagingRepository;
         let t = temp_repo().await;
         let repo = &t.repo;
-        let project = repo.create_project(None, "P", None).await.unwrap();
-        let other = repo.create_project(None, "Q", None).await.unwrap();
+        let project = repo.create_project(None, "P", None, None).await.unwrap();
+        let other = repo.create_project(None, "Q", None, None).await.unwrap();
         for id in ["moving", "peer-p", "peer-q"] {
             repo.upsert_session("u@x", None, None, &sample_session(id))
                 .await
@@ -4150,7 +4182,7 @@ mod tests {
         let t = temp_repo().await;
         let repo = &t.repo;
 
-        let proj = repo.create_project(None, "P", None).await.unwrap();
+        let proj = repo.create_project(None, "P", None, None).await.unwrap();
         repo.upsert_session("u@x", None, None, &sample_session("dp1"))
             .await
             .unwrap();
@@ -4220,7 +4252,7 @@ mod tests {
         repo.upsert_session("u@x", None, None, &sample_session("cc1"))
             .await
             .unwrap();
-        let proj = repo.create_project(None, "P", None).await.unwrap();
+        let proj = repo.create_project(None, "P", None, None).await.unwrap();
 
         // Valid session chat.
         let sc = repo

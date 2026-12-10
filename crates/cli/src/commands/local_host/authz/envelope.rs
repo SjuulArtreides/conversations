@@ -9,10 +9,11 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use conversations_core::{
     private_channel::{
-        LinearListArgs, LinearUnlinkArgs, ProjectCreateArgs, SessionProjectArgs,
-        SessionProjectSetArgs, SessionRenameArgs, SessionsListArgs,
+        LinearListArgs, LinearUnlinkArgs, ProjectCreateArgs, ProjectDeleteArgs, ProjectUpdateArgs,
+        ProjectsListArgs, SessionProjectArgs, SessionProjectSetArgs, SessionRenameArgs,
+        SessionsListArgs,
     },
-    AgentKind, AgentLauncher,
+    AgentKind, AgentLauncher, ProjectColor,
 };
 use ring::{digest, signature};
 use serde::{Deserialize, Serialize};
@@ -172,10 +173,22 @@ pub enum Operation {
         session: String,
         input: conversations_core::attention::AttentionRequest,
     },
-    ProjectsList,
+    ProjectsList {
+        colors: bool,
+    },
     ProjectCreate {
         name: String,
         description: Option<String>,
+        color: Option<ProjectColor>,
+    },
+    ProjectUpdate {
+        id: String,
+        name: String,
+        description: Option<String>,
+        color: Option<ProjectColor>,
+    },
+    ProjectDelete {
+        id: String,
     },
     SessionProjectGet {
         session: String,
@@ -364,6 +377,7 @@ pub enum Operation {
         include_paired_origin: bool,
         terminal_fit: bool,
         migration_status: bool,
+        projects: bool,
     },
     /// Full-text search within one session's local history. Answered only on the
     /// private channel; the query never crosses the relay.
@@ -551,8 +565,10 @@ impl Operation {
             Self::MigrationImport { .. }
             | Self::NotificationsList { .. }
             | Self::AccessList { .. }
-            | Self::ProjectsList
+            | Self::ProjectsList { .. }
             | Self::ProjectCreate { .. }
+            | Self::ProjectUpdate { .. }
+            | Self::ProjectDelete { .. }
             | Self::StartupFolder
             | Self::SettingsGet
             | Self::SettingsUpdate { .. }
@@ -572,7 +588,11 @@ impl Operation {
     pub fn global_owner_metadata(&self) -> bool {
         matches!(
             self,
-            Self::ProjectsList | Self::ProjectCreate { .. } | Self::AccessList { .. }
+            Self::ProjectsList { .. }
+                | Self::ProjectCreate { .. }
+                | Self::ProjectUpdate { .. }
+                | Self::ProjectDelete { .. }
+                | Self::AccessList { .. }
         )
     }
     pub fn owner_metadata(&self) -> bool {
@@ -607,8 +627,10 @@ impl Operation {
             | Self::SessionRename { .. }
             | Self::AttentionRequest { .. }
             | Self::LinearUnlink { .. }
-            | Self::ProjectsList
+            | Self::ProjectsList { .. }
             | Self::ProjectCreate { .. }
+            | Self::ProjectUpdate { .. }
+            | Self::ProjectDelete { .. }
             | Self::AccessList { .. }
             | Self::SessionProjectGet { .. }
             | Self::SessionProjectSet { .. }
@@ -1155,6 +1177,8 @@ pub fn channel_only(op: &str) -> bool {
             | "attention.request"
             | "linear.unlink"
             | "projects.create"
+            | "projects.update"
+            | "projects.delete"
             | "session.project.set"
             | "session.reply"
             | "session.rename"
@@ -1722,9 +1746,11 @@ pub fn verify_as(
             }))
         }
         "projects.list" => {
-            let envelope: Envelope<NoArgs> = expect.envelope()?;
+            let envelope: Envelope<ProjectsListArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
-            Ok(verified(envelope, frame, |_| Operation::ProjectsList))
+            Ok(verified(envelope, frame, |args| Operation::ProjectsList {
+                colors: args.colors,
+            }))
         }
         "projects.create" => {
             let envelope: Envelope<ProjectCreateArgs> = expect.envelope()?;
@@ -1744,6 +1770,40 @@ pub fn verify_as(
             Ok(verified(envelope, frame, |a| Operation::ProjectCreate {
                 name: a.name,
                 description: a.description,
+                color: a.color,
+            }))
+        }
+        "projects.update" => {
+            let envelope: Envelope<ProjectUpdateArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.id)
+                || super::super::history::validate_title(&envelope.args.name)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                || envelope
+                    .args
+                    .description
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 4096)
+            {
+                return Err(Reject::Malformed("project".into()));
+            }
+            Ok(verified(envelope, frame, |a| Operation::ProjectUpdate {
+                id: a.id,
+                name: a.name,
+                description: a.description,
+                color: a.color,
+            }))
+        }
+        "projects.delete" => {
+            let envelope: Envelope<ProjectDeleteArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.id) {
+                return Err(Reject::Malformed("project id".into()));
+            }
+            Ok(verified(envelope, frame, |a| Operation::ProjectDelete {
+                id: a.id,
             }))
         }
         "session.project.get" => {
@@ -2189,6 +2249,7 @@ pub fn verify_as(
                 include_paired_origin: false,
                 terminal_fit: false,
                 migration_status: false,
+                projects: false,
             }))
         }
         name @ ("sessions.list" | "sessions.list.with_origin") => {
@@ -2212,6 +2273,7 @@ pub fn verify_as(
                 include_paired_origin: name == "sessions.list.with_origin",
                 terminal_fit: a.terminal_fit,
                 migration_status: a.migration_status,
+                projects: a.projects,
             }))
         }
         "history.search" => {

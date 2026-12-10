@@ -1226,6 +1226,31 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let project_write_grants = if matches!(
+        op.op,
+        Operation::SessionsList { projects: true, .. }
+    ) {
+        let mut stmt = tx.prepare(
+            "SELECT session_id, COALESCE(epoch, 0) FROM grants
+             WHERE cred_id = ?1 AND cap = ?2 AND revoked_at IS NULL
+               AND (session_id = ?3 OR session_id = ?4)
+             ORDER BY session_id",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    parent,
+                    Cap::SessionWrite.as_str(),
+                    ANY_SESSION,
+                    super::envelope::HOST_SCOPE
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    } else {
+        Vec::new()
+    };
     let pairing_epoch = match &op.op {
         Operation::PairedAgentStart { source_host, .. }
         | Operation::PairedStartOutcome { source_host, .. }
@@ -1243,6 +1268,7 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
         credential,
         delegation,
         grants,
+        project_write_grants,
         pairing_epoch,
     ))?)
 }
@@ -2277,6 +2303,16 @@ impl Store {
             rows: 24,
             interaction_ms: None,
         };
+        Ok(current(&self.conn.transaction()?, &probe, now)?.is_ok())
+    }
+
+    pub(in crate::commands::local_host) fn can_read_projects(
+        &mut self,
+        op: &Verified,
+        now: i64,
+    ) -> Result<bool> {
+        let mut probe = op.clone();
+        probe.op = Operation::ProjectsList { colors: false };
         Ok(current(&self.conn.transaction()?, &probe, now)?.is_ok())
     }
 

@@ -9,8 +9,10 @@ import { Badge } from "@/components/ui/badge";
 import { VisibilityBadge } from "@/components/VisibilityBadge";
 import { ChatPanel } from "@/components/ChatPanel";
 import { ErrorState, Spinner } from "@/components/states";
+import { ProjectColorPicker, ProjectDot } from "@/components/ProjectColorPicker";
 import { useToast } from "@/components/ui/toast";
 import { humanizeTime, shortProject } from "@/lib/utils";
+import type { ProjectColor } from "@/lib/types";
 
 export function ProjectDetail() {
   const { id = "" } = useParams();
@@ -30,17 +32,22 @@ export function ProjectDetail() {
   const [editing, setEditing] = React.useState(false);
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
+  const [color, setColor] = React.useState<ProjectColor | null>(null);
 
   React.useEffect(() => {
-    if (data) {
+    if (data && !editing) {
       setName(data.project.name);
       setDescription(data.project.description ?? "");
+      setColor(data.project.color ?? null);
     }
-  }, [data]);
+  }, [data, editing]);
 
   const rename = useMutation({
-    mutationFn: (patch: { name: string; description?: string }) =>
-      api.updateProject(id, patch),
+    mutationFn: (patch: {
+      name: string;
+      description?: string;
+      color?: ProjectColor | null;
+    }) => api.updateProject(id, patch),
     onSuccess: () => {
       setEditing(false);
       queryClient.invalidateQueries({ queryKey: ["project", id] });
@@ -89,7 +96,12 @@ export function ProjectDetail() {
                 const trimmed = name.trim();
                 if (trimmed) {
                   const desc = description.trim();
-                  rename.mutate({ name: trimmed, description: desc || undefined });
+                  const colorChanged = color !== (project.color ?? null);
+                  rename.mutate({
+                    name: trimmed,
+                    description: desc || undefined,
+                    ...(colorChanged || color !== null ? { color } : {}),
+                  });
                 }
               }}
             >
@@ -110,6 +122,7 @@ export function ProjectDetail() {
                   onClick={() => {
                     setName(project.name);
                     setDescription(project.description ?? "");
+                    setColor(project.color ?? null);
                     setEditing(false);
                   }}
                 >
@@ -124,13 +137,23 @@ export function ProjectDetail() {
                 rows={2}
                 className="flex w-full rounded-md border border-input bg-card/60 px-3 py-2 text-sm shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50"
               />
+              <ProjectColorPicker
+                value={color}
+                onChange={setColor}
+                disabled={rename.isPending}
+              />
             </form>
           ) : (
             <div className="flex flex-1 flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <h1 className="text-xl font-semibold leading-snug tracking-tight">
-                  {project.name}
-                </h1>
+                <div className="flex items-center gap-2">
+                  {project.color && (
+                    <ProjectDot color={project.color} className="size-3" />
+                  )}
+                  <h1 className="text-xl font-semibold leading-snug tracking-tight">
+                    {project.name}
+                  </h1>
+                </div>
                 {project.description && (
                   <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
                     {project.description}

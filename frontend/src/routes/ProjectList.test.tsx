@@ -3,6 +3,46 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "@/test/utils";
 import { ProjectList } from "./ProjectList";
+import { HostControlError } from "@/lib/hostControl";
+
+let pairedHosts: Array<{ id: string; label: string; key?: string }> = [];
+
+vi.mock("@/lib/hostPairing", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/hostPairing")>(
+    "@/lib/hostPairing",
+  );
+  return {
+    ...actual,
+    usePairedHosts: () => ({
+      hosts: pairedHosts,
+      active: pairedHosts[0]?.id ?? null,
+    }),
+  };
+});
+
+vi.mock("@/lib/useActiveHost", () => ({
+  useActiveHost: () => pairedHosts[0]?.id ?? null,
+}));
+
+vi.mock("@/lib/privateProjects", () => ({
+  privateProjects: {
+    list: vi.fn(),
+    create: vi.fn(),
+  },
+}));
+
+vi.mock("@/lib/hostControl", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/hostControl")>(
+    "@/lib/hostControl",
+  );
+  return {
+    ...actual,
+    hostControl: {
+      ...actual.hostControl,
+      privateRead: vi.fn(),
+    },
+  };
+});
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -24,9 +64,14 @@ vi.mock("@/lib/api", async () => {
 });
 
 import { api } from "@/lib/api";
+import { privateProjects } from "@/lib/privateProjects";
+import { hostControl } from "@/lib/hostControl";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  pairedHosts = [];
+  vi.mocked(api.projects).mockResolvedValue([]);
+  vi.mocked(hostControl.privateRead).mockResolvedValue([]);
 });
 
 describe("ProjectList create form", () => {
@@ -56,5 +101,130 @@ describe("ProjectList create form", () => {
     await waitFor(() =>
       expect(api.createProject).toHaveBeenCalledWith("Harkonnen", undefined),
     );
+  });
+});
+
+describe("ProjectList multi-host private projects", () => {
+  it("lists private projects across multiple paired hosts with host badges, active counts, and target-host creation", async () => {
+    const user = userEvent.setup();
+    pairedHosts = [
+      { id: "host-laptop", label: "MacBook", key: "pk-laptop" },
+      { id: "host-coder", label: "Coder", key: "pk-coder" },
+    ];
+    vi.mocked(privateProjects.list).mockImplementation(async (hostId) => {
+      if (hostId === "host-laptop") {
+        return [
+          {
+            id: "p-lap",
+            name: "Local Experiments",
+            description: "Quick prototypes",
+            color: "blue",
+            owner_email: null,
+            session_count: 3,
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-10T10:00:00Z",
+          },
+        ];
+      }
+      return [
+        {
+          id: "p-cod",
+          name: "Platform Rollout",
+          description: "Cluster release work",
+          color: "emerald",
+          owner_email: null,
+          session_count: 2,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-10T12:00:00Z",
+        },
+      ];
+    });
+    vi.mocked(hostControl.privateRead).mockImplementation(async (hostId) => {
+      if (hostId === "host-coder") {
+        return [
+          {
+            id: "s1",
+            agent: "opencode",
+            cwd: "/work",
+            title: "Active",
+            messages: 5,
+            last_activity: "2026-12-10T12:00:00Z",
+            running: true,
+            project_id: "p-cod",
+          },
+        ] as never;
+      }
+      return [] as never;
+    });
+    vi.mocked(privateProjects.create).mockResolvedValue({
+      id: "p-new",
+      name: "Benchmarks",
+      description: null,
+      color: "violet",
+      owner_email: null,
+      session_count: 0,
+      created_at: "2026-12-10T13:00:00Z",
+      updated_at: "2026-12-10T13:00:00Z",
+    });
+
+    renderWithProviders(<ProjectList />);
+
+    expect(await screen.findByText("Platform Rollout")).toBeInTheDocument();
+    expect(screen.getByText("Local Experiments")).toBeInTheDocument();
+    expect(screen.getByText("1 active")).toBeInTheDocument();
+    expect(screen.getAllByText("MacBook").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Coder").length).toBeGreaterThanOrEqual(1);
+
+    await user.selectOptions(
+      screen.getByLabelText("Host for new private project"),
+      "host-coder",
+    );
+    await user.type(
+      screen.getByLabelText("New private project name"),
+      "Benchmarks",
+    );
+    await user.click(screen.getAllByRole("button", { name: "Violet color" })[0]);
+    await user.click(
+      screen.getByRole("button", { name: "Create private project" }),
+    );
+
+    await waitFor(() =>
+      expect(privateProjects.create).toHaveBeenCalledWith("host-coder", {
+        name: "Benchmarks",
+        description: undefined,
+        color: "violet",
+      }),
+    );
+  });
+
+  it("keeps healthy host projects visible when another paired host is locked", async () => {
+    pairedHosts = [
+      { id: "host-laptop", label: "MacBook", key: "pk-laptop" },
+      { id: "host-coder", label: "Coder", key: "pk-coder" },
+    ];
+    vi.mocked(privateProjects.list).mockImplementation(async (hostId) => {
+      if (hostId === "host-laptop") {
+        throw new HostControlError("Unlock required", "locked");
+      }
+      return [
+        {
+          id: "p-cod",
+          name: "Coder Project",
+          description: null,
+          color: "cyan",
+          owner_email: null,
+          session_count: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-10T12:00:00Z",
+        },
+      ];
+    });
+
+    renderWithProviders(<ProjectList />);
+
+    expect(await screen.findByText("Coder Project")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Unlock with passkey" }),
+    ).toBeInTheDocument();
   });
 });

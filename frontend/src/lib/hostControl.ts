@@ -1134,10 +1134,11 @@ export const hostControl = {
   async startSession(
     agent: AgentKind,
     launcher?: AgentLauncher,
+    hostId?: string,
   ): Promise<{ delivered: true; sessionId: string }> {
-    const hostId = pairedHostOrThrow();
+    const targetHostId = hostOrActive(hostId);
     const sessionId = crypto.randomUUID();
-    await channelOperation(hostId, "session.start", sessionId, {
+    await channelOperation(targetHostId, "session.start", sessionId, {
       agent,
       ...(launcher && launcher !== "opencode" ? { launcher } : {}),
     });

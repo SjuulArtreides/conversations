@@ -133,7 +133,9 @@ it("loads and assigns a hosted-private project through the selected host without
   await userEvent.click(await screen.findByRole("button", { name: "Two" }));
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(close).toHaveBeenCalledWith(false));
-  expect(operation).toHaveBeenCalledWith("projects.list", "host", {});
+  expect(operation).toHaveBeenCalledWith("projects.list", "host", {
+    colors: true,
+  });
   expect(operation).toHaveBeenCalledWith("session.project.set", "s", {
     session: "s",
     project_id: "p2",
