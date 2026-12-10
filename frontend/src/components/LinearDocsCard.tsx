@@ -38,7 +38,7 @@ export function LinearDocsCard({ sessionId }: { sessionId: string }) {
     refetch,
   } = useQuery({
     queryKey: source.key(sessionLinearDocsKey(sessionId)),
-    queryFn: () => source.list(sessionId),
+    queryFn: ({ signal }) => source.list(sessionId, signal),
     // A live session may briefly 404 before its first message; don't spam.
     retry: false,
   });

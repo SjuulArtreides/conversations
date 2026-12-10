@@ -326,11 +326,10 @@ pub(super) async fn preferences(State(state): State<Arc<WebState>>) -> Response 
 }
 pub(super) async fn save_preferences(
     State(state): State<Arc<WebState>>,
-    Json(input): Json<super::super::settings::LocalPreferences>,
+    Json(input): Json<super::super::settings::LocalPreferencesInput>,
 ) -> Response {
     match tokio::task::spawn_blocking(move || {
-        super::super::settings::replace_preferences(&state.dir, input.clone())?;
-        Ok::<_, anyhow::Error>(input)
+        super::super::settings::replace_preferences(&state.dir, input)
     })
     .await
     {

@@ -303,6 +303,22 @@ pub struct OpenCodeLaunchSettings {
     pub adk_statusline: bool,
 }
 
+/// Per-user visibility for the fullscreen pull-request and Linear side rails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenRailSettings {
+    pub pr_rail: bool,
+    pub linear_rail: bool,
+}
+
+impl Default for FullscreenRailSettings {
+    fn default() -> Self {
+        Self {
+            pr_rail: true,
+            linear_rail: true,
+        }
+    }
+}
+
 /// Distinct project path with the number of sessions under it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectCount {
@@ -1317,6 +1333,17 @@ pub trait Repository:
         &self,
         email: &str,
         settings: OpenCodeLaunchSettings,
+    ) -> Result<()>;
+
+    /// Visibility for the fullscreen pull-request and Linear side rails. Both
+    /// default to enabled when no settings row exists.
+    async fn get_fullscreen_rail_settings(&self, email: &str) -> Result<FullscreenRailSettings>;
+
+    /// Replace the user's fullscreen pull-request and Linear side rail settings.
+    async fn set_fullscreen_rail_settings(
+        &self,
+        email: &str,
+        settings: FullscreenRailSettings,
     ) -> Result<()>;
 }
 

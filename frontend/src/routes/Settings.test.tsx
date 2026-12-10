@@ -84,11 +84,13 @@ beforeEach(() => {
     default_agent: "claude",
   });
   vi.mocked(api.setUserSettings).mockImplementation(
-    (paths, default_agent, inline_code_colors) =>
+    (paths, default_agent, inline_code_colors, fullscreen_rails) =>
       Promise.resolve({
         container_paths: paths,
         default_agent,
         inline_code_colors,
+        fullscreen_pr_rail: fullscreen_rails?.fullscreen_pr_rail ?? true,
+        fullscreen_linear_rail: fullscreen_rails?.fullscreen_linear_rail ?? true,
       }),
   );
   vi.mocked(hostControl.getHostSettings).mockResolvedValue({ ...HOST_DEFAULT });
@@ -98,6 +100,10 @@ beforeEach(() => {
 
 // The baked-in Claude default the colour picker seeds to → its stored shape.
 const DEFAULT_COLORS = { palette: [], rgb: [0xb1b9f9] };
+const DEFAULT_FULLSCREEN_RAILS = {
+  fullscreen_pr_rail: true,
+  fullscreen_linear_rail: true,
+};
 
 // What a host with nothing overridden answers to a signed settings read. The
 // launch flags are the host's; the server never carries them.
@@ -218,6 +224,7 @@ describe("Settings — container repositories", () => {
         ["/srv/other"],
         "claude",
         DEFAULT_COLORS,
+        DEFAULT_FULLSCREEN_RAILS,
       ),
     );
   });
@@ -238,6 +245,7 @@ describe("Settings — container repositories", () => {
         ["/Users/dev/mono"],
         "codex",
         DEFAULT_COLORS,
+        DEFAULT_FULLSCREEN_RAILS,
       ),
     );
   });
@@ -304,6 +312,7 @@ describe("Settings — container repositories", () => {
         ["/Users/dev/mono"],
         "claude",
         DEFAULT_COLORS,
+        DEFAULT_FULLSCREEN_RAILS,
       ),
     );
     expect(hostControl.updateHostSettings).toHaveBeenCalledWith({
@@ -350,7 +359,7 @@ describe("Settings — container repositories", () => {
     );
     // The server only ever sees account preferences.
     for (const call of vi.mocked(api.setUserSettings).mock.calls) {
-      expect(call).toHaveLength(3);
+      expect(call).toHaveLength(4);
     }
   });
 
@@ -450,6 +459,7 @@ describe("Settings — container repositories", () => {
       ["/Users/dev/mono"],
       "claude",
       DEFAULT_COLORS,
+      DEFAULT_FULLSCREEN_RAILS,
     );
   });
 
@@ -528,8 +538,77 @@ describe("Settings — container repositories", () => {
           palette: [],
           rgb: [0x123456],
         },
+        DEFAULT_FULLSCREEN_RAILS,
       ),
     );
+  });
+
+  it("toggles fullscreen PR and Linear columns individually and together", async () => {
+    const user = userEvent.setup();
+    await renderSettings("Appearance");
+    await screen.findByText("/Users/dev/mono");
+
+    const master = screen.getByRole("checkbox", {
+      name: "Enable fullscreen columns",
+    }) as HTMLInputElement;
+    const pr = screen.getByRole("checkbox", {
+      name: "Enable PR column",
+    }) as HTMLInputElement;
+    const linear = screen.getByRole("checkbox", {
+      name: "Enable Linear column",
+    }) as HTMLInputElement;
+
+    expect(master.checked).toBe(true);
+    expect(master.indeterminate).toBe(false);
+    expect(pr.checked).toBe(true);
+    expect(linear.checked).toBe(true);
+
+    // Master off disables both columns.
+    await user.click(master);
+    expect(master.checked).toBe(false);
+    expect(master.indeterminate).toBe(false);
+    expect(pr.checked).toBe(false);
+    expect(linear.checked).toBe(false);
+
+    // Enabling only Linear sets the master checkbox to indeterminate.
+    await user.click(linear);
+    expect(pr.checked).toBe(false);
+    expect(linear.checked).toBe(true);
+    expect(master.checked).toBe(false);
+    expect(master.indeterminate).toBe(true);
+    expect(screen.getByRole("button", { name: "Save" })).toHaveAttribute(
+      "title",
+      "Unsaved changes",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.setUserSettings).toHaveBeenCalledWith(
+        ["/Users/dev/mono"],
+        "claude",
+        DEFAULT_COLORS,
+        { fullscreen_pr_rail: false, fullscreen_linear_rail: true },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save" })).toHaveAttribute(
+        "title",
+        "Settings saved",
+      ),
+    );
+
+    // Clicking the indeterminate master turns both off in one step; clicking
+    // it again when both are off turns both back on.
+    await user.click(master);
+    expect(pr.checked).toBe(false);
+    expect(linear.checked).toBe(false);
+    expect(master.indeterminate).toBe(false);
+
+    await user.click(master);
+    expect(pr.checked).toBe(true);
+    expect(linear.checked).toBe(true);
+    expect(master.checked).toBe(true);
+    expect(master.indeterminate).toBe(false);
   });
 });
 
@@ -795,6 +874,8 @@ describe("Settings on the local host", () => {
       container_paths: ["/local/repo"],
       default_agent: "claude",
       inline_code_colors: DEFAULT_COLORS,
+      fullscreen_pr_rail: true,
+      fullscreen_linear_rail: true,
     });
     expect(api.authConfig).not.toHaveBeenCalled();
     expect(api.getUserSettings).not.toHaveBeenCalled();
@@ -877,6 +958,7 @@ describe("Settings sections", () => {
         ["/Users/dev/mono", "/work/new"],
         "codex",
         { palette: [], rgb: [0x123456] },
+        DEFAULT_FULLSCREEN_RAILS,
       ),
     );
   });

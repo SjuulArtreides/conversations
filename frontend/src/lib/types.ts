@@ -124,6 +124,10 @@ export interface UserSettings {
   default_launcher?: AgentLauncher;
   /** Inline-code colour config for terminal copy; absent ⇒ client default. */
   inline_code_colors?: InlineCodeColors | null;
+  /** Show the pull-requests side column in fullscreen mode; absent ⇒ true. */
+  fullscreen_pr_rail?: boolean;
+  /** Show the Linear side column in fullscreen mode; absent ⇒ true. */
+  fullscreen_linear_rail?: boolean;
 }
 
 /** Canonical repo-link fields editable from the web UI (PUT body shape). */

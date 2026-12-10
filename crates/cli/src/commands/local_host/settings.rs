@@ -409,6 +409,26 @@ pub struct LocalPreferences {
     pub default_launcher: Option<conversations_core::AgentLauncher>,
     #[serde(default)]
     pub inline_code_colors: Option<InlineCodeColors>,
+    #[serde(default = "default_fullscreen_rail")]
+    pub fullscreen_pr_rail: bool,
+    #[serde(default = "default_fullscreen_rail")]
+    pub fullscreen_linear_rail: bool,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPreferencesInput {
+    #[serde(default)]
+    pub container_paths: Vec<String>,
+    #[serde(default = "default_owner_agent")]
+    pub default_agent: conversations_core::AgentKind,
+    #[serde(default)]
+    pub default_launcher: Option<conversations_core::AgentLauncher>,
+    #[serde(default)]
+    pub inline_code_colors: Option<InlineCodeColors>,
+    #[serde(default)]
+    pub fullscreen_pr_rail: Option<bool>,
+    #[serde(default)]
+    pub fullscreen_linear_rail: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,6 +441,9 @@ pub struct InlineCodeColors {
 fn default_owner_agent() -> conversations_core::AgentKind {
     conversations_core::AgentKind::Claude
 }
+fn default_fullscreen_rail() -> bool {
+    true
+}
 impl Default for LocalPreferences {
     fn default() -> Self {
         Self {
@@ -428,11 +451,13 @@ impl Default for LocalPreferences {
             default_agent: conversations_core::AgentKind::Claude,
             default_launcher: None,
             inline_code_colors: None,
+            fullscreen_pr_rail: true,
+            fullscreen_linear_rail: true,
         }
     }
 }
-pub fn replace_preferences(dir: &Path, preferences: LocalPreferences) -> Result<()> {
-    if let Some(colors) = &preferences.inline_code_colors {
+pub fn replace_preferences(dir: &Path, input: LocalPreferencesInput) -> Result<LocalPreferences> {
+    if let Some(colors) = &input.inline_code_colors {
         anyhow::ensure!(
             colors.rgb.iter().all(|c| *c <= 0xffffff),
             "invalid RGB color"
@@ -440,8 +465,21 @@ pub fn replace_preferences(dir: &Path, preferences: LocalPreferences) -> Result<
     }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = Settings::load(dir)?;
-    settings.ui = preferences;
-    settings.save()
+    let next = LocalPreferences {
+        container_paths: input.container_paths,
+        default_agent: input.default_agent,
+        default_launcher: input.default_launcher,
+        inline_code_colors: input.inline_code_colors,
+        fullscreen_pr_rail: input
+            .fullscreen_pr_rail
+            .unwrap_or(settings.ui.fullscreen_pr_rail),
+        fullscreen_linear_rail: input
+            .fullscreen_linear_rail
+            .unwrap_or(settings.ui.fullscreen_linear_rail),
+    };
+    settings.ui = next.clone();
+    settings.save()?;
+    Ok(next)
 }
 
 /// Replace ONLY the launch block of the local settings file, keeping everything

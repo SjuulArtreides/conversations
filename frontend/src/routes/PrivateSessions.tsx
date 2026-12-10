@@ -783,7 +783,7 @@ function PrivateSessionContent({
           autoFitCanWrite={entry?.can_write ?? null}
         />
       )}
-      {hostId && (
+      {hostId && !fullscreen && (
         <div className="grid grid-cols-1 gap-4 [&>*]:min-w-0 @7xl:grid-cols-2">
           <div className={terminal ? "xl:hidden" : ""}>
             <PullRequestsCard sessionId={id} />

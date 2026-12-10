@@ -8,9 +8,13 @@ export interface SessionPrSource {
   /** Host cache refresh cadence; remote lists are updated by their existing events. */
   refetchInterval?: number;
   key(base: readonly unknown[]): readonly unknown[];
-  listSessionPrs(id: string): Promise<SessionPr[]>;
-  listPrComments(id: string, since?: number): Promise<PrComment[]>;
-  listPrCommentPreviews(id: string): Promise<PrComment[]>;
+  listSessionPrs(id: string, signal?: AbortSignal): Promise<SessionPr[]>;
+  listPrComments(
+    id: string,
+    since?: number,
+    signal?: AbortSignal,
+  ): Promise<PrComment[]>;
+  listPrCommentPreviews(id: string, signal?: AbortSignal): Promise<PrComment[]>;
   syncPrs(id: string): Promise<{ delivered: boolean }>;
   unlinkSessionPr(
     id: string,
@@ -39,11 +43,12 @@ export function privateSessionPrSource(hostId: string): SessionPrSource {
   return {
     refetchInterval: 30_000,
     key: (base) => ["private", hostId, ...base],
-    listSessionPrs: async (id) => (await readPrivatePrCache(hostId, id)).prs,
-    listPrComments: async (id) =>
-      (await readPrivatePrCache(hostId, id)).comments,
-    listPrCommentPreviews: async (id) =>
-      (await readPrivatePrCache(hostId, id)).comments,
+    listSessionPrs: async (id, signal) =>
+      (await readPrivatePrCache(hostId, id, signal)).prs,
+    listPrComments: async (id, _since, signal) =>
+      (await readPrivatePrCache(hostId, id, signal)).comments,
+    listPrCommentPreviews: async (id, signal) =>
+      (await readPrivatePrCache(hostId, id, signal)).comments,
     syncPrs: async (id) => {
       for (const pr of (await readPrivatePrCache(hostId, id)).prs)
         await hostControl.syncPr(id, pr, hostId);

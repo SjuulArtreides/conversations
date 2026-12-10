@@ -33,7 +33,7 @@ export function PullRequestsCard({ sessionId }: { sessionId: string }) {
     refetch,
   } = useQuery({
     queryKey: source.key(sessionPrsKey(sessionId)),
-    queryFn: () => source.listSessionPrs(sessionId),
+    queryFn: ({ signal }) => source.listSessionPrs(sessionId, signal),
     // A live session may briefly 404 before its first message; don't spam.
     retry: false,
     // Pick up host-driven cache changes (the daemon re-fetches PR metadata

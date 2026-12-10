@@ -25,8 +25,9 @@ use crate::live::LiveEvent;
 use crate::llm::ChatTurn;
 use crate::state::AppState;
 use crate::store::{
-    ChatParent, CodexLaunchSettings, LiveSession, LiveShare, LiveShareRequest,
-    OpenCodeLaunchSettings, RepoLinkInput, SessionPr, SessionSummary, SourceContext, StoredSession,
+    ChatParent, CodexLaunchSettings, FullscreenRailSettings, LiveSession, LiveShare,
+    LiveShareRequest, OpenCodeLaunchSettings, RepoLinkInput, SessionPr, SessionSummary,
+    SourceContext, StoredSession,
 };
 
 /// Request body for uploading (creating or replacing) a session.
@@ -162,6 +163,14 @@ pub struct UserSettingsBody {
     /// web terminal would mirror instead of the OpenCode TUI.
     #[serde(default)]
     pub adk_statusline: bool,
+    /// Show the pull-requests side column in fullscreen mode. Enabled by
+    /// default; omitted on PUT preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_pr_rail: Option<bool>,
+    /// Show the Linear side column in fullscreen mode. Enabled by default;
+    /// omitted on PUT preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_linear_rail: Option<bool>,
 }
 
 /// Public metadata for the running application build.
@@ -527,6 +536,7 @@ async fn get_user_settings(
         codex_launch,
         opencode_launch,
         claude_skip_permissions,
+        fullscreen_rails,
     ) = match viewer.as_deref() {
         Some(email) => (
             state.repo.get_container_paths(email).await?,
@@ -535,6 +545,7 @@ async fn get_user_settings(
             normalize_codex_launch_settings(state.repo.get_codex_launch_settings(email).await?),
             state.repo.get_opencode_launch_settings(email).await?,
             state.repo.get_claude_skip_permissions(email).await?,
+            state.repo.get_fullscreen_rail_settings(email).await?,
         ),
         None => (
             Vec::new(),
@@ -543,6 +554,7 @@ async fn get_user_settings(
             CodexLaunchSettings::default(),
             OpenCodeLaunchSettings::default(),
             false,
+            FullscreenRailSettings::default(),
         ),
     };
     Ok(Json(UserSettingsBody {
@@ -556,6 +568,8 @@ async fn get_user_settings(
         claude_skip_permissions,
         adk_reopen: opencode_launch.adk_reopen,
         adk_statusline: opencode_launch.adk_statusline,
+        fullscreen_pr_rail: Some(fullscreen_rails.pr_rail),
+        fullscreen_linear_rail: Some(fullscreen_rails.linear_rail),
     }))
 }
 
@@ -660,6 +674,19 @@ async fn set_user_settings(
         .repo
         .set_claude_skip_permissions(email, body.claude_skip_permissions)
         .await?;
+    if body.fullscreen_pr_rail.is_some() || body.fullscreen_linear_rail.is_some() {
+        let existing = state.repo.get_fullscreen_rail_settings(email).await?;
+        state
+            .repo
+            .set_fullscreen_rail_settings(
+                email,
+                FullscreenRailSettings {
+                    pr_rail: body.fullscreen_pr_rail.unwrap_or(existing.pr_rail),
+                    linear_rail: body.fullscreen_linear_rail.unwrap_or(existing.linear_rail),
+                },
+            )
+            .await?;
+    }
     let claude_skip_permissions = state.repo.get_claude_skip_permissions(email).await?;
     let container_paths = state.repo.get_container_paths(email).await?;
     let default_agent = state.repo.get_default_agent(email).await?;
@@ -668,6 +695,7 @@ async fn set_user_settings(
     let codex_launch =
         normalize_codex_launch_settings(state.repo.get_codex_launch_settings(email).await?);
     let opencode_launch = state.repo.get_opencode_launch_settings(email).await?;
+    let fullscreen_rails = state.repo.get_fullscreen_rail_settings(email).await?;
     Ok(Json(UserSettingsBody {
         container_paths,
         default_agent,
@@ -679,6 +707,8 @@ async fn set_user_settings(
         claude_skip_permissions,
         adk_reopen: opencode_launch.adk_reopen,
         adk_statusline: opencode_launch.adk_statusline,
+        fullscreen_pr_rail: Some(fullscreen_rails.pr_rail),
+        fullscreen_linear_rail: Some(fullscreen_rails.linear_rail),
     }))
 }
 
