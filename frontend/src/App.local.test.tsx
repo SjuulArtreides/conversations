@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
+import { useLocation } from "react-router-dom";
 import { renderWithProviders } from "@/test/utils";
 import App from "./App";
 import { api } from "@/lib/api";
@@ -39,11 +40,15 @@ vi.mock("@/routes/ResetPassword", () => ({ ResetPassword: () => null }));
 vi.mock("@/routes/HostLink", () => ({ HostLink: () => null }));
 vi.mock("@/routes/PrivateSessions", () => ({
   PrivateSessionList: () => null,
-  PrivateSessionView: () => null,
+  PrivateSessionView: () => {
+    const { pathname, search } = useLocation();
+    return <div>{pathname + search}</div>;
+  },
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  sessionStorage.clear();
   vi.mocked(useLocalHost).mockReturnValue({
     local: false,
     authenticated: false,
@@ -110,4 +115,24 @@ describe("shared application local owner gate", () => {
     await waitFor(() => expect(api.authConfig).toHaveBeenCalled());
     expect(screen.queryByText("Session data loaded")).not.toBeInTheDocument();
   });
+});
+
+it.each([
+  ["/sessions/shared-id", "Session detail loaded"],
+  [
+    "/private/shared-id?host=owner&fullscreen=1",
+    "/private/shared-id?host=owner&fullscreen=1",
+  ],
+])("restores %s after Google sign-in returns to the home page", async (route, expected) => {
+  const loggedOut = renderWithProviders(<App />, { route });
+  expect(await screen.findByText("Hosted sign in")).toBeInTheDocument();
+  loggedOut.unmount();
+
+  vi.mocked(api.authConfig).mockResolvedValue({
+    user: { email: "reader@example.com", display_name: "Reader" },
+    google_enabled: true,
+    password_enabled: false,
+  });
+  renderWithProviders(<App />);
+  expect(await screen.findByText(expected)).toBeInTheDocument();
 });
