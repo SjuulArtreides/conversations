@@ -222,6 +222,8 @@ export type OperationName =
   | "access.list"
   | "projects.list"
   | "projects.create"
+  | "projects.update"
+  | "projects.delete"
   | "session.project.get"
   | "session.project.set"
   | "session.input"

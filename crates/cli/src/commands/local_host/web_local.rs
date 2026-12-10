@@ -19,6 +19,8 @@ pub(super) struct Page {
     terminal_fit: bool,
     #[serde(default)]
     migration_status: bool,
+    #[serde(default)]
+    projects: bool,
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -45,6 +47,11 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
             page.running_only.then_some(running.as_slice()),
         )?;
         let history = History::open(&state.dir)?;
+        let memberships = if page.projects {
+            super::super::projects::Projects::open(&state.dir)?.memberships()?
+        } else {
+            std::collections::HashMap::new()
+        };
         let sessions = rows
             .into_iter()
             .map(|row| {
@@ -64,6 +71,10 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                 } else {
                     summary.title
                 };
+                let project_id = page
+                    .projects
+                    .then(|| memberships.get(&row.session_id).cloned())
+                    .flatten();
                 Ok(SessionEntry {
                     readiness: page
                         .readiness
@@ -102,6 +113,7 @@ pub(super) async fn list(State(state): State<Arc<WebState>>, Query(page): Query<
                         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
                         .map(|at| at.to_rfc3339()),
                     paired_source: paired_origin,
+                    project_id,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

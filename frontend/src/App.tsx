@@ -17,6 +17,7 @@ import { SessionList } from "./routes/SessionList";
 import { SessionRoute } from "./routes/SessionRoute";
 import { ProjectList } from "./routes/ProjectList";
 import { ProjectDetail } from "./routes/ProjectDetail";
+import { PrivateProjectDetail } from "./routes/PrivateProjectDetail";
 import { Settings } from "./routes/Settings";
 import { Login } from "./routes/Login";
 import { HostLink } from "./routes/HostLink";
@@ -125,6 +126,10 @@ export default function App() {
                 links (bookmarks, copied URLs) to the unified session route. */}
             <Route path="/live/:id" element={<LiveRedirect />} />
             <Route path="/projects" element={protect(<ProjectList />)} />
+            <Route
+              path="/projects/private/:hostId/:projectId"
+              element={protect(<PrivateProjectDetail />)}
+            />
             <Route path="/projects/:id" element={protect(<ProjectDetail />)} />
             <Route path="/settings" element={protect(<Settings />)} />
             <Route

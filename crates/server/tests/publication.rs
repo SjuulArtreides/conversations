@@ -390,7 +390,7 @@ async fn exercise(repo: Arc<dyn Repository>, probe: Probe) {
     let bob = login(&app, "bob@example.com").await;
     let eve = login(&app, "eve@example.com").await;
     let project = repo
-        .create_project(Some(ALICE), "acme", None)
+        .create_project(Some(ALICE), "acme", None, None)
         .await
         .unwrap();
     let project = project.id.as_str();

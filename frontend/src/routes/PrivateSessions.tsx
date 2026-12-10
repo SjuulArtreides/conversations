@@ -7,6 +7,14 @@ import { PrActivityPanel } from "@/components/PrActivityPanel";
 import { exactTitleFirst } from "@/lib/sessionSearchRank";
 import { RenameSessionDialog } from "@/components/RenameSessionDialog";
 import { SessionCollectionToolbar } from "@/components/SessionCollectionToolbar";
+import {
+  ConversationsProjectFilter,
+  NO_PROJECT_FILTER,
+} from "@/components/ConversationsProjectFilter";
+import { ProjectDot } from "@/components/ProjectColorPicker";
+import { privateProjects } from "@/lib/privateProjects";
+import { projectColorSpec } from "@/lib/projectColors";
+import { cn } from "@/lib/utils";
 import { type SortOrder } from "@/components/SortControl";
 import { ReplyComposer } from "@/components/ReplyComposer";
 import { useActiveHost } from "@/lib/useActiveHost";
@@ -40,6 +48,7 @@ import {
   unlockAgain,
 } from "@/lib/hostControl";
 import {
+  hostSupportsSessionProjects,
   listSessions,
   withoutReadiness,
   readHistory,
@@ -126,6 +135,7 @@ export function useHostSessions(
   return {
     ...archive,
     data,
+    archiveLoading: archive.isLoading,
     isFetched: archive.isFetched || !!data,
     isLoading: !data && (archive.isLoading || active.isLoading),
     isError: !data && archive.isError && active.isError,
@@ -212,6 +222,7 @@ export function PrivateSessionList({
   const [emptyOpen, setEmptyOpen] = React.useState(false);
   const [search, setSearch] = React.useState("");
   const [project, setProject] = React.useState("");
+  const [namedProject, setNamedProject] = React.useState("");
   const [sort, setSort] = React.useState<SortOrder>("activity_desc");
   React.useEffect(() => {
     setRecentLimit(24);
@@ -219,9 +230,18 @@ export function PrivateSessionList({
     setEmptyOpen(false);
     setSearch("");
     setProject("");
+    setNamedProject("");
     setSort("activity_desc");
   }, [hostId]);
   const { data, isLoading, error, refetch } = useHostSessions(hostId);
+  const hostProjectsQuery = useQuery({
+    queryKey: ["private", hostId, "projects"],
+    queryFn: () => privateProjects.list(hostId!),
+    enabled: Boolean(hostId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const hostProjects = hostProjectsQuery.data ?? [];
   if (!hostId)
     return embedded ? null : <ErrorState {...unavailable(NOT_PAIRED)} />;
   if (isLoading) return <Spinner label="Connecting to your host privately…" />;
@@ -234,7 +254,12 @@ export function PrivateSessionList({
           onRetry={failure.action ? undefined : () => void refetch()}
         />
         {error instanceof HostControlError && error.code === "locked" && (
-          <UnlockPrivate hostId={hostId} onUnlocked={() => void refetch()} />
+          <UnlockPrivate
+            hostId={hostId}
+            onUnlocked={() =>
+              void Promise.all([refetch(), hostProjectsQuery.refetch()])
+            }
+          />
         )}
       </div>
     );
@@ -250,14 +275,44 @@ export function PrivateSessionList({
   const activity = (value: string | null) =>
     value ? Date.parse(value) || 0 : 0;
   const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const supportsSessionProjects = hostSupportsSessionProjects(hostId) !== false;
+  const showProjectFilter = supportsSessionProjects && hostProjects.length > 0;
+  const effectiveNamedProject =
+    !showProjectFilter ||
+    !namedProject ||
+    namedProject === NO_PROJECT_FILTER ||
+    hostProjects.some((p) => p.id === namedProject)
+      ? showProjectFilter
+        ? namedProject
+        : ""
+      : "";
   const matches = data.filter((session) => {
     const text =
       `${privateSessionTitle(session)} ${session.cwd} ${session.agent}`.toLocaleLowerCase();
+    const matchesNamedProject =
+      !effectiveNamedProject ||
+      (effectiveNamedProject === NO_PROJECT_FILTER
+        ? !session.project_id
+        : session.project_id === effectiveNamedProject);
     return (
       (!project || session.cwd === project) &&
+      matchesNamedProject &&
       terms.every((term) => text.includes(term))
     );
   });
+  const projectCounts = new Map<string, number>();
+  const projectsById = new Map(hostProjects.map((p) => [p.id, p]));
+  let unassignedCount = 0;
+  for (const session of data) {
+    if (session.project_id) {
+      projectCounts.set(
+        session.project_id,
+        (projectCounts.get(session.project_id) ?? 0) + 1,
+      );
+    } else {
+      unassignedCount += 1;
+    }
+  }
   const sorted = exactTitleFirst(
     matches.sort(
       (a, b) =>
@@ -303,6 +358,17 @@ export function PrivateSessionList({
         }}
         project={project}
         onProject={setProject}
+        extraControls={
+          showProjectFilter ? (
+            <ConversationsProjectFilter
+              projects={hostProjects}
+              counts={projectCounts}
+              unassignedCount={unassignedCount}
+              value={effectiveNamedProject}
+              onChange={setNamedProject}
+            />
+          ) : undefined
+        }
         projects={Array.from(new Set(data.map((entry) => entry.cwd)))
           .sort()
           .map((cwd) => ({
@@ -322,7 +388,13 @@ export function PrivateSessionList({
       )}
       <div className="grid items-start gap-3 sm:grid-cols-2">
         {visible.map((session) => (
-          <PrivateSessionCard key={session.id} session={session} />
+          <PrivateSessionCard
+            key={session.id}
+            session={session}
+            project={
+              session.project_id ? projectsById.get(session.project_id) : null
+            }
+          />
         ))}
       </div>
       {recent.length > recentLimit && (
@@ -347,7 +419,15 @@ export function PrivateSessionList({
               empty
                 .slice(0, emptyLimit)
                 .map((session) => (
-                  <PrivateSessionCard key={session.id} session={session} />
+                  <PrivateSessionCard
+                    key={session.id}
+                    session={session}
+                    project={
+                      session.project_id
+                        ? projectsById.get(session.project_id)
+                        : null
+                    }
+                  />
                 ))}
             {emptyOpen && empty.length > emptyLimit && (
               <Button
@@ -415,6 +495,17 @@ function PrivateSessionContent({
     refetch: refetchSessions,
   } = useHostSessions(hostId, id);
   const entry = sessions?.find((s) => s.id === id);
+  const entryProjectId = entry?.project_id ?? null;
+  const entryProjectsQuery = useQuery({
+    queryKey: ["private", hostId, "projects"],
+    queryFn: () => privateProjects.list(hostId!),
+    enabled: Boolean(hostId && entryProjectId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const entryProject = entryProjectId
+    ? (entryProjectsQuery.data?.find((p) => p.id === entryProjectId) ?? null)
+    : null;
   const title = entry ? privateSessionTitle(entry) : "This session";
   const readOnly = entry?.reopenable === false;
   const continuation = entry?.resume_mode === "continuation";
@@ -657,6 +748,20 @@ function PrivateSessionContent({
           >
             {title}
           </h1>
+          {hostId && entryProject && (
+            <Link
+              to={`/projects/private/${encodeURIComponent(hostId)}/${encodeURIComponent(entryProject.id)}`}
+              data-testid="session-project-pill"
+              title={`Open project ${entryProject.name}`}
+              className={cn(
+                "inline-flex h-8 max-w-44 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                projectColorSpec(entryProject.color).pill,
+              )}
+            >
+              <ProjectDot color={entryProject.color} className="size-2" />
+              <span className="truncate">{entryProject.name}</span>
+            </Link>
+          )}
           {reopenButton}
           {hostId && (
             <Button

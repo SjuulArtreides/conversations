@@ -1,10 +1,12 @@
 import { AgentReadinessIndicator } from "./AgentReadinessIndicator";
 import { SessionCardFrame } from "./SessionCardFrame";
 import type { SessionEntry } from "@/lib/privateChannel";
-import { ALL_AGENTS } from "@/lib/types";
-import { fullTimestamp, humanizeTime, shortProject } from "@/lib/utils";
+import { ALL_AGENTS, type Project } from "@/lib/types";
+import { cn, fullTimestamp, humanizeTime, shortProject } from "@/lib/utils";
+import { projectColorSpec } from "@/lib/projectColors";
 import { AgentBadge } from "./AgentBadge";
 import { LiveBadge } from "./LiveBadge";
+import { ProjectDot } from "./ProjectColorPicker";
 import { Badge } from "./ui/badge";
 
 const agentNames: Record<string, string> = {
@@ -49,10 +51,12 @@ export function PrivateSessionCard({
   session,
   hostId,
   hostLabel,
+  project,
 }: {
   session: SessionEntry;
   hostId?: string;
   hostLabel?: string;
+  project?: Project | null;
 }) {
   const agent = ALL_AGENTS.find((a) => a === session.agent);
   const activity =
@@ -112,6 +116,18 @@ export function PrivateSessionCard({
           </Badge>
         )}
         {agent === "claude" && <Badge variant="outline">Claude</Badge>}
+        {project && (
+          <span
+            className={cn(
+              "inline-flex max-w-36 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
+              projectColorSpec(project.color).pill,
+            )}
+            title={`Project: ${project.name}`}
+          >
+            <ProjectDot color={project.color} className="size-1.5" />
+            <span className="truncate">{project.name}</span>
+          </span>
+        )}
         <span
           className="max-w-full truncate font-mono text-foreground/80"
           title={session.cwd}
@@ -119,7 +135,10 @@ export function PrivateSessionCard({
           {shortProject(session.cwd)}
         </span>
         <span>·</span>
-        <span>{session.messages.toLocaleString()} messages</span>
+        <span>
+          {session.messages.toLocaleString()}{" "}
+          {session.messages === 1 ? "message" : "messages"}
+        </span>
       </div>
       {session.paired_source && (
         <PairedSessionOrigin source={session.paired_source} />

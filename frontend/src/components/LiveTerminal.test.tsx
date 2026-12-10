@@ -19,6 +19,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { sessionPrsKey } from "@/components/ChatPanel";
 import { sessionLinearDocsKey } from "@/components/LinearDocsCard";
 import { writePreferredFontSize } from "@/lib/terminalFontSize";
+import { privateProjects } from "@/lib/privateProjects";
 
 vi.mock("@/lib/useLiveStream", () => ({
   useLiveStream: vi.fn(() => ({
@@ -7860,4 +7861,50 @@ it("shows private active sessions in the shared fullscreen switcher", async () =
   await userEvent.keyboard("{Escape}");
   await userEvent.click(screen.getByRole("tab", { name: /Private Beta/ }));
   expect(inFullscreen()).toBe(true);
+});
+
+it("shows a clickable project pill in the compact bar when the private session belongs to a project", async () => {
+  const spy = vi.spyOn(privateProjects, "list").mockResolvedValue([
+    {
+      id: "proj-42",
+      name: "Core Platform",
+      description: null,
+      color: "emerald",
+      owner_email: null,
+      session_count: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+  ]);
+  const sessions = [
+    {
+      id: "private-one",
+      title: "Private Alpha",
+      agent: "codex",
+      cwd: "/work",
+      messages: 1,
+      running: true,
+      last_activity: null,
+      project_id: "proj-42",
+    },
+  ];
+  try {
+    render(
+      <LiveTerminal
+        id="private-one"
+        privateHostId="host-a"
+        privateSessions={sessions}
+        viewerCanWrite
+      />,
+      { route: "/private/private-one?fullscreen=1" },
+    );
+    const pill = await screen.findByTestId("terminal-project-pill");
+    expect(pill).toHaveTextContent("Core Platform");
+    expect(pill).toHaveAttribute(
+      "href",
+      "/projects/private/host-a/proj-42",
+    );
+  } finally {
+    spy.mockRestore();
+  }
 });

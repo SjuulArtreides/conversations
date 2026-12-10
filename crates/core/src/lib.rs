@@ -26,7 +26,7 @@ pub use linear::SessionLinearDoc;
 mod model;
 mod parser;
 mod projects;
-pub use projects::Project;
+pub use projects::{Project, ProjectColor};
 pub mod private_channel;
 pub mod publication;
 mod repos;

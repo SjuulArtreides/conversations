@@ -15,13 +15,13 @@ export function ProjectFilter({
   value,
   onChange,
 }: ProjectFilterProps) {
-  const label = value ? shortProject(value) : "All projects";
+  const label = value ? shortProject(value) : "All folders";
 
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
         <Button variant="secondary" className="min-w-48 justify-between">
-          <span className="truncate" title={value || "All projects"}>
+          <span className="truncate" title={value || "All folders"}>
             {label}
           </span>
           <Chevron />
@@ -37,7 +37,7 @@ export function ProjectFilter({
             onSelect={() => onChange("")}
             className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-sm outline-hidden data-highlighted:bg-accent"
           >
-            <span>All projects</span>
+            <span>All folders</span>
             {!value && <span className="text-primary">✓</span>}
           </DropdownMenu.Item>
           {projects.length > 0 && (

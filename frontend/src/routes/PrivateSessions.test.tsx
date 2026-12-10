@@ -1652,7 +1652,7 @@ it("uses the shared project and activity-sort controls for private cards", async
   expect(
     screen.getAllByRole("link").map((link) => link.getAttribute("href")),
   ).toEqual(["/private/older", "/private/newer"]);
-  await userEvent.click(screen.getByRole("button", { name: "All projects" }));
+  await userEvent.click(screen.getByRole("button", { name: "All folders" }));
   await userEvent.click(screen.getByRole("menuitem", { name: /two/ }));
   expect(screen.queryByText("Older task")).toBeNull();
   expect(screen.getByText("Newer task")).toBeVisible();
@@ -1786,4 +1786,69 @@ it("does not mount hidden PR or Linear page cards underneath fullscreen mode", a
   ).toBeInTheDocument();
   await waitFor(() => expect(readPrivatePrCache).toHaveBeenCalled());
   expect(LinearDocsCard).toHaveBeenCalled();
+});
+
+it("filters private sessions by Conversations project including No project", async () => {
+  const { privateProjects } = await import("@/lib/privateProjects");
+  const spy = vi.spyOn(privateProjects, "list").mockResolvedValue([
+    {
+      id: "proj-a",
+      name: "Alpha Workstream",
+      description: null,
+      color: "blue",
+      owner_email: null,
+      session_count: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+  ]);
+  listed = [
+    {
+      id: "sess-a",
+      title: "In Alpha",
+      agent: "claude",
+      cwd: "/work/one",
+      running: false,
+      messages: 2,
+      last_activity: "2026-12-10T00:00:00Z",
+      project_id: "proj-a",
+    },
+    {
+      id: "sess-b",
+      title: "Standalone",
+      agent: "claude",
+      cwd: "/work/one",
+      running: false,
+      messages: 2,
+      last_activity: "2026-12-09T00:00:00Z",
+      project_id: null,
+    },
+  ];
+  try {
+    renderWithProviders(<PrivateSessionList />);
+    await screen.findByText("In Alpha");
+    expect(screen.getByText("Standalone")).toBeVisible();
+    expect(
+      await screen.findByTitle("Project: Alpha Workstream"),
+    ).toHaveTextContent("Alpha Workstream");
+
+    const trigger = await screen.findByRole("button", {
+      name: "Filter by project",
+    });
+    await userEvent.click(trigger);
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: /Alpha Workstream/ }),
+    );
+    expect(screen.getByText("In Alpha")).toBeVisible();
+    expect(screen.queryByText("Standalone")).toBeNull();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Filter by project" }),
+    );
+    await userEvent.click(screen.getByRole("menuitem", { name: /No project/ }));
+    expect(screen.queryByText("In Alpha")).toBeNull();
+    expect(screen.getByText("Standalone")).toBeVisible();
+  } finally {
+    spy.mockRestore();
+  }
 });

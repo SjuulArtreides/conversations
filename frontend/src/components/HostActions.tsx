@@ -74,7 +74,7 @@ const otherTargets = (target: LaunchTarget): LaunchTarget[] =>
 /**
  * The primary button starts the saved default agent and launcher.
  */
-function defaultSettingsQuery() {
+export function defaultSettingsQuery() {
   const local = isLocalHost();
   return {
     queryKey: local ? (["local-user-settings"] as const) : SETTINGS_QUERY_KEY,
@@ -94,7 +94,7 @@ function useDefaultTarget(): LaunchTarget {
 
 /** Wait on the host that accepted the launch, then prime its active-session cache.
  * Central live sessions are used only when no private host is selected. */
-async function waitForLive(
+export async function waitForLive(
   queryClient: QueryClient,
   hostId: string | null,
   match: (id: string) => boolean,

@@ -1,3 +1,4 @@
+import type * as React from "react";
 import { Input } from "./ui/input";
 import { ProjectFilter } from "./ProjectFilter";
 import { SortControl, type SortOrder } from "./SortControl";
@@ -8,6 +9,7 @@ export function SessionCollectionToolbar({
   project,
   onProject,
   projects,
+  extraControls,
   sort,
   onSort,
   sortOptions,
@@ -19,6 +21,7 @@ export function SessionCollectionToolbar({
   project: string;
   onProject: (value: string) => void;
   projects: ProjectInfo[];
+  extraControls?: React.ReactNode;
   sort: SortOrder;
   onSort: (value: SortOrder) => void;
   sortOptions?: readonly SortOrder[];
@@ -50,6 +53,7 @@ export function SessionCollectionToolbar({
           className="pl-9"
         />
       </div>
+      {extraControls}
       <ProjectFilter projects={projects} value={project} onChange={onProject} />
       <SortControl value={sort} onChange={onSort} options={sortOptions} />
     </div>
