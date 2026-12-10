@@ -826,16 +826,19 @@ export function LiveTerminal({
   }, [fullscreen, postFittedGrid, setFullscreen]);
 
   const headless = privateSessions.find((session) => session.id === id)?.headless;
-  const autoFitIdRef = React.useRef<string | null>(null);
+  const initialFitIdRef = React.useRef<string | null>(null);
   // A viewer who can type is also allowed to ask the host for a grid size — the
   // same gate `session.resize` is checked against on the host (see the capability
   // list in `authz/envelope.rs`). Read-only viewers never auto-fit.
   const canAutoFit =
     active && !loading && cliAttached &&
-    (headless ?? fitNewSession) &&
-    (autoFitCanWrite === true || (autoFitCanWrite === null && fitNewSession));
+    (headless === true || fitNewSession) &&
+    (autoFitCanWrite === true ||
+      (autoFitCanWrite === null && headless === undefined && fitNewSession));
   React.useEffect(() => {
-    if (headless !== undefined || !canAutoFit) return;
+    // Browser-started cmux panes get one initial resize through the same
+    // path as the manual fit. Continuous fitting belongs to headless sessions.
+    if (headless === true || !canAutoFit) return;
     let frame = 0;
     let attempts = 0;
     let disposed = false;
@@ -843,7 +846,7 @@ export function LiveTerminal({
     const fitWhenMeasured = () => {
       frame = 0;
       if (postFittedGrid(true)) {
-        autoFitIdRef.current = id;
+        initialFitIdRef.current = id;
       } else if (++attempts < 10 && terminalForeground()) {
         frame = requestAnimationFrame(fitWhenMeasured);
       }
@@ -855,8 +858,8 @@ export function LiveTerminal({
         frame = requestAnimationFrame(fitWhenMeasured);
       });
     };
-    const fitLegacySession = () => {
-      if (checkingGrant || frame || autoFitIdRef.current === id ||
+    const fitInitialGrid = () => {
+      if (checkingGrant || frame || initialFitIdRef.current === id ||
           !terminalForeground() || !attachedRef.current || manualFitOverride.current) return;
       attempts = 0;
       if (autoFitCanWrite === null) {
@@ -869,17 +872,17 @@ export function LiveTerminal({
         schedule();
       }
     };
-    window.addEventListener("focus", fitLegacySession);
-    document.addEventListener("visibilitychange", fitLegacySession);
+    window.addEventListener("focus", fitInitialGrid);
+    document.addEventListener("visibilitychange", fitInitialGrid);
     // Replay, attachment and layout can become ready on separate turns.
-    scheduleAutoFitRef.current = fitLegacySession;
-    fitLegacySession();
+    scheduleAutoFitRef.current = fitInitialGrid;
+    fitInitialGrid();
     return () => {
       disposed = true;
       scheduleAutoFitRef.current = () => {};
       cancelAnimationFrame(frame);
-      window.removeEventListener("focus", fitLegacySession);
-      document.removeEventListener("visibilitychange", fitLegacySession);
+      window.removeEventListener("focus", fitInitialGrid);
+      document.removeEventListener("visibilitychange", fitInitialGrid);
     };
   }, [id, privateHostId, headless, canAutoFit, autoFitCanWrite, postFittedGrid, setFullscreen]);
 

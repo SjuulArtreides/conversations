@@ -50,7 +50,7 @@ function render(
   ui: ReactNode,
   {
     route = "/",
-  }: { route?: string | { pathname: string; state: unknown } } = {},
+  }: { route?: string | { pathname: string; search?: string; state: unknown } } = {},
 ) {
   return renderWithProviders(
     <>
@@ -4164,9 +4164,11 @@ describe("LiveTerminal automatic grid fitting", () => {
       <LiveTerminal id={id} privateHostId="host" viewerCanWrite={hostWrite !== false}
         autoFitCanWrite={hostWrite} privateSessions={[fitSession(id, options.headless)]} />,
       {
-        route: options.fullscreen
-          ? `/private/${id}?fullscreen=1`
-          : { pathname: `/private/${id}`, state: options.newSession ? { fitNewSession: id } : null },
+        route: {
+          pathname: `/private/${id}`,
+          search: options.fullscreen ? "?fullscreen=1" : "",
+          state: options.newSession ? { fitNewSession: id } : null,
+        },
       },
     );
     const scope = within(result.container);
@@ -4231,7 +4233,7 @@ describe("LiveTerminal automatic grid fitting", () => {
   });
 
   it.each([
-    ["local pane", false, true, 0],
+    ["existing local pane", false, false, 0],
     ["older host opened directly", null, false, 0],
     ["older host browser New session", null, true, 1],
   ] as const)("fits only when eligible: %s", async (_label, headless, newSession, requests) => {
@@ -4239,6 +4241,34 @@ describe("LiveTerminal automatic grid fitting", () => {
     await waitForScheduledFit();
     expect(mockResizeLive).toHaveBeenCalledTimes(requests);
     expect(mockFitInteraction).not.toHaveBeenCalled();
+  });
+
+  it("fits a new cmux terminal in fullscreen once and leaves later sizing to cmux", async () => {
+    const viewer = openViewer("new-cmux", 1600, {
+      height: 800,
+      headless: false,
+      newSession: true,
+      fullscreen: true,
+    });
+    await waitFor(() =>
+      expect(mockResizeLive).toHaveBeenCalledExactlyOnceWith("new-cmux", 200, 50),
+    );
+
+    viewer.source(80, 24);
+    fireEvent(window, new Event("focus"));
+    await waitForScheduledFit();
+    expect(mockResizeLive).toHaveBeenCalledTimes(1);
+    expect(mockFitInteraction).not.toHaveBeenCalled();
+  });
+
+  it("does not fit a new cmux terminal without write access", async () => {
+    openViewer("read-only-cmux", 1600, {
+      headless: false,
+      newSession: true,
+      writable: false,
+    });
+    await waitForScheduledFit();
+    expect(mockResizeLive).not.toHaveBeenCalled();
   });
 
   it("fits a new session on an older host when attachment arrives after replay", async () => {
