@@ -16,8 +16,12 @@ import type { AttentionIdentity, HostNotification } from "./privateAttention";
  * Wire types: `crates/core/src/private_channel.rs`.
  */
 
-import type { AgentReadiness, Project, SessionLinearDoc } from "./types";
-import { isProjectColor } from "./projectColors";
+import {
+  PROJECT_COLORS,
+  type AgentReadiness,
+  type Project,
+  type SessionLinearDoc,
+} from "./types";
 import {
   HOST_SCOPE,
   OP_LIFETIME_SECS,
@@ -1785,7 +1789,8 @@ export function checkBody(body: unknown): ReplyBody | null {
           typeof project.description !== "string") ||
         (project.color !== undefined &&
           project.color !== null &&
-          !isProjectColor(project.color)) ||
+          (typeof project.color !== "string" ||
+            !(PROJECT_COLORS as readonly string[]).includes(project.color))) ||
         (project.owner_email !== null &&
           typeof project.owner_email !== "string")
       )

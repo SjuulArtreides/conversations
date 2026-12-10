@@ -335,28 +335,25 @@ mod tests {
         assert_eq!(renamed.name, "Updated project");
         assert_eq!(renamed.color, Some(ProjectColor::Violet));
         assert_eq!(renamed.session_count, 1);
-        let sessions_with_projects: Value = request(
-            reqwest::Method::GET,
-            "/api/local/sessions?projects=true",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let sessions_with_projects: Value =
+            request(reqwest::Method::GET, "/api/local/sessions?projects=true")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(sessions_with_projects["sessions"][0]["project_id"], ids[1]);
-        let sessions_without_projects: Value = request(
-            reqwest::Method::GET,
-            "/api/local/sessions",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-        assert!(sessions_without_projects["sessions"][0].get("project_id").is_none());
+        let sessions_without_projects: Value = request(reqwest::Method::GET, "/api/local/sessions")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sessions_without_projects["sessions"][0]
+            .get("project_id")
+            .is_none());
         assert_eq!(
             request(
                 reqwest::Method::DELETE,

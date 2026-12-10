@@ -1226,10 +1226,7 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let project_write_grants = if matches!(
-        op.op,
-        Operation::SessionsList { projects: true, .. }
-    ) {
+    let project_write_grants = if matches!(op.op, Operation::SessionsList { projects: true, .. }) {
         let mut stmt = tx.prepare(
             "SELECT session_id, COALESCE(epoch, 0) FROM grants
              WHERE cred_id = ?1 AND cap = ?2 AND revoked_at IS NULL

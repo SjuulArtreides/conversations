@@ -1878,14 +1878,12 @@ fn answer_read(
             )?;
             let history = History::open(dir)?;
             let mut store = Store::open(dir)?;
-            let memberships = if *projects
-                && paired_source.is_none()
-                && store.can_read_projects(op, now)?
-            {
-                super::super::projects::Projects::open(dir)?.memberships()?
-            } else {
-                std::collections::HashMap::new()
-            };
+            let memberships =
+                if *projects && paired_source.is_none() && store.can_read_projects(op, now)? {
+                    super::super::projects::Projects::open(dir)?.memberships()?
+                } else {
+                    std::collections::HashMap::new()
+                };
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
@@ -4050,13 +4048,16 @@ mod tests {
             r#"{"after":null,"limit":50}"#,
             now,
         );
-        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) =
-            read(dir.path(), &plain_list)
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) = read(dir.path(), &plain_list)
         else {
             panic!("expected sessions list");
         };
         assert_eq!(
-            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            sessions
+                .iter()
+                .find(|s| s.id == SESSION)
+                .unwrap()
+                .project_id,
             None
         );
 
@@ -4122,7 +4123,11 @@ mod tests {
             panic!("expected readonly sessions list");
         };
         assert_eq!(
-            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            sessions
+                .iter()
+                .find(|s| s.id == SESSION)
+                .unwrap()
+                .project_id,
             None
         );
 
@@ -4182,7 +4187,11 @@ mod tests {
             panic!("expected guest sessions list");
         };
         assert_eq!(
-            sessions.iter().find(|s| s.id == SESSION).unwrap().project_id,
+            sessions
+                .iter()
+                .find(|s| s.id == SESSION)
+                .unwrap()
+                .project_id,
             None
         );
         for (op_name, args) in [

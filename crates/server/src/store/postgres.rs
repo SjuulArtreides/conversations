@@ -23,8 +23,7 @@ use super::session::SessionBackend;
 use super::{
     validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, LiveSession, LiveShare,
     LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectColor,
-    ProjectCount,
-    ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
+    ProjectCount, ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
     SessionPrWithStatus, SessionSummary, StoredPrComment, StoredRepoLink, StoredSession,
     StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED, LIVE_STATUS_GRADUATED,
     LIVE_STATUS_LIVE, USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION, VISIBILITY_RESTRICTED,

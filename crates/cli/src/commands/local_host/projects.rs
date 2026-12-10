@@ -45,9 +45,7 @@ impl Projects {
     ) -> Result<Project> {
         let name =
             super::history::validate_title(name)?.context("project name must not be empty")?;
-        let description = description
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let description = description.map(str::trim).filter(|value| !value.is_empty());
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().to_rfc3339();
         self.conn.execute("INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,name,description,color.map(ProjectColor::as_str),now])?;
@@ -62,9 +60,7 @@ impl Projects {
     ) -> Result<Option<Project>> {
         let name =
             super::history::validate_title(name)?.context("project name must not be empty")?;
-        let description = description
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let description = description.map(str::trim).filter(|value| !value.is_empty());
         let changed = self.conn.execute(
             "UPDATE projects SET name=?2,description=?3,color=?4,updated_at=?5 WHERE id=?1",
             params![
@@ -78,9 +74,7 @@ impl Projects {
         if changed == 0 {
             return Ok(None);
         }
-        Ok(Some(
-            self.get(id)?.context("updated project disappeared")?,
-        ))
+        Ok(Some(self.get(id)?.context("updated project disappeared")?))
     }
     pub(super) fn delete(&self, id: &str) -> Result<bool> {
         let changed = self
@@ -111,7 +105,9 @@ impl Projects {
         let mut stmt = self
             .conn
             .prepare("SELECT session_id, project_id FROM project_sessions")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut map = HashMap::new();
         for pair in rows {
             let (session_id, project_id) = pair?;
@@ -282,7 +278,10 @@ mod tests {
         assert!(!projects.delete(&legacy_id).unwrap());
         assert!(projects.memberships().unwrap().is_empty());
 
-        projects.conn.pragma_update(None, "user_version", 99).unwrap();
+        projects
+            .conn
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
         drop(projects);
         assert!(Projects::open(dir.path()).is_err());
     }
