@@ -115,6 +115,9 @@ export interface InlineCodeColors {
   rgb?: number[];
 }
 
+/** Placement of session tabs in fullscreen mode. */
+export type FullscreenTabPosition = "top" | "left" | "right";
+
 /** A user's per-account settings (`GET`/`PUT /api/user/settings`). */
 export interface UserSettings {
   /** Absolute "container" repo paths treated as monorepo containers, not work repos. */
@@ -128,6 +131,8 @@ export interface UserSettings {
   fullscreen_pr_rail?: boolean;
   /** Show the Linear side column in fullscreen mode; absent ⇒ true. */
   fullscreen_linear_rail?: boolean;
+  /** Where session tabs sit in fullscreen mode; absent ⇒ "top". */
+  fullscreen_tab_position?: FullscreenTabPosition;
 }
 
 /** Canonical repo-link fields editable from the web UI (PUT body shape). */

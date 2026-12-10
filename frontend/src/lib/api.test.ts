@@ -249,9 +249,10 @@ describe("api client", () => {
     expect("inline_code_colors" in body).toBe(false);
     expect("fullscreen_pr_rail" in body).toBe(false);
     expect("fullscreen_linear_rail" in body).toBe(false);
+    expect("fullscreen_tab_position" in body).toBe(false);
   });
 
-  it("setUserSettings includes fullscreen rail preferences when provided", async () => {
+  it("setUserSettings includes fullscreen layout preferences when provided", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ container_paths: [] }),
@@ -261,6 +262,7 @@ describe("api client", () => {
     await api.setUserSettings([], "claude", undefined, {
       fullscreen_pr_rail: false,
       fullscreen_linear_rail: true,
+      fullscreen_tab_position: "left",
     });
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body).toEqual({
@@ -268,6 +270,7 @@ describe("api client", () => {
       default_agent: "claude",
       fullscreen_pr_rail: false,
       fullscreen_linear_rail: true,
+      fullscreen_tab_position: "left",
     });
   });
 });

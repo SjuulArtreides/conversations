@@ -2857,7 +2857,7 @@ impl Repository for PostgresRepo {
         email: &str,
     ) -> Result<super::FullscreenRailSettings> {
         let row = sqlx::query(
-            "SELECT fullscreen_pr_rail, fullscreen_linear_rail \
+            "SELECT fullscreen_pr_rail, fullscreen_linear_rail, fullscreen_tab_position \
              FROM user_settings WHERE user_email = $1",
         )
         .bind(email)
@@ -2871,6 +2871,11 @@ impl Repository for PostgresRepo {
             linear_rail: row
                 .try_get::<bool, _>("fullscreen_linear_rail")
                 .unwrap_or(true),
+            tab_position: row
+                .try_get::<String, _>("fullscreen_tab_position")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default(),
         })
     }
 
@@ -2880,15 +2885,17 @@ impl Repository for PostgresRepo {
         settings: super::FullscreenRailSettings,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO user_settings (user_email, fullscreen_pr_rail, fullscreen_linear_rail) \
-             VALUES ($1, $2, $3) \
+            "INSERT INTO user_settings (user_email, fullscreen_pr_rail, fullscreen_linear_rail, fullscreen_tab_position) \
+             VALUES ($1, $2, $3, $4) \
              ON CONFLICT (user_email) DO UPDATE SET \
                  fullscreen_pr_rail = EXCLUDED.fullscreen_pr_rail, \
-                 fullscreen_linear_rail = EXCLUDED.fullscreen_linear_rail",
+                 fullscreen_linear_rail = EXCLUDED.fullscreen_linear_rail, \
+                 fullscreen_tab_position = EXCLUDED.fullscreen_tab_position",
         )
         .bind(email)
         .bind(settings.pr_rail)
         .bind(settings.linear_rail)
+        .bind(settings.tab_position.as_str())
         .execute(&self.pool)
         .await?;
         Ok(())

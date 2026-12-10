@@ -171,6 +171,10 @@ pub struct UserSettingsBody {
     /// omitted on PUT preserves the existing value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fullscreen_linear_rail: Option<bool>,
+    /// Placement of session tabs in fullscreen mode ("top", "left", or "right").
+    /// Defaults to "top"; omitted on PUT preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_tab_position: Option<core::FullscreenTabPosition>,
 }
 
 /// Public metadata for the running application build.
@@ -570,6 +574,7 @@ async fn get_user_settings(
         adk_statusline: opencode_launch.adk_statusline,
         fullscreen_pr_rail: Some(fullscreen_rails.pr_rail),
         fullscreen_linear_rail: Some(fullscreen_rails.linear_rail),
+        fullscreen_tab_position: Some(fullscreen_rails.tab_position),
     }))
 }
 
@@ -674,7 +679,10 @@ async fn set_user_settings(
         .repo
         .set_claude_skip_permissions(email, body.claude_skip_permissions)
         .await?;
-    if body.fullscreen_pr_rail.is_some() || body.fullscreen_linear_rail.is_some() {
+    if body.fullscreen_pr_rail.is_some()
+        || body.fullscreen_linear_rail.is_some()
+        || body.fullscreen_tab_position.is_some()
+    {
         let existing = state.repo.get_fullscreen_rail_settings(email).await?;
         state
             .repo
@@ -683,6 +691,9 @@ async fn set_user_settings(
                 FullscreenRailSettings {
                     pr_rail: body.fullscreen_pr_rail.unwrap_or(existing.pr_rail),
                     linear_rail: body.fullscreen_linear_rail.unwrap_or(existing.linear_rail),
+                    tab_position: body
+                        .fullscreen_tab_position
+                        .unwrap_or(existing.tab_position),
                 },
             )
             .await?;
@@ -709,6 +720,7 @@ async fn set_user_settings(
         adk_statusline: opencode_launch.adk_statusline,
         fullscreen_pr_rail: Some(fullscreen_rails.pr_rail),
         fullscreen_linear_rail: Some(fullscreen_rails.linear_rail),
+        fullscreen_tab_position: Some(fullscreen_rails.tab_position),
     }))
 }
 

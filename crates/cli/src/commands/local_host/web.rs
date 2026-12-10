@@ -2046,7 +2046,8 @@ mod tests {
                 "default_agent": "codex",
                 "inline_code_colors": {"palette": [1, 7], "rgb": [1193046]},
                 "fullscreen_pr_rail": true,
-                "fullscreen_linear_rail": true
+                "fullscreen_linear_rail": true,
+                "fullscreen_tab_position": "top"
             })
         );
         let saved = super::super::settings::Settings::load(&f.state.dir).unwrap();
@@ -2054,8 +2055,12 @@ mod tests {
         assert_eq!(saved.ui.default_agent, conversations_core::AgentKind::Codex);
         assert!(saved.ui.fullscreen_pr_rail);
         assert!(saved.ui.fullscreen_linear_rail);
+        assert_eq!(
+            saved.ui.fullscreen_tab_position,
+            conversations_core::FullscreenTabPosition::Top
+        );
 
-        // Toggle fullscreen rails off and confirm a partial PUT preserves them.
+        // Toggle fullscreen rails off and move tabs left; confirm a partial PUT preserves them.
         let disable_resp = reqwest::Client::new()
             .put(format!("{}/api/local/preferences", f.base))
             .header("Cookie", &cookie)
@@ -2064,7 +2069,8 @@ mod tests {
                 "container_paths": ["/work"],
                 "default_agent": "codex",
                 "fullscreen_pr_rail": false,
-                "fullscreen_linear_rail": false
+                "fullscreen_linear_rail": false,
+                "fullscreen_tab_position": "left"
             }))
             .send()
             .await
@@ -2083,6 +2089,22 @@ mod tests {
             .unwrap();
         assert_eq!(omit_resp["fullscreen_pr_rail"], json!(false));
         assert_eq!(omit_resp["fullscreen_linear_rail"], json!(false));
+        assert_eq!(omit_resp["fullscreen_tab_position"], json!("left"));
+
+        // Invalid fullscreen_tab_position is rejected.
+        let invalid_resp = reqwest::Client::new()
+            .put(format!("{}/api/local/preferences", f.base))
+            .header("Cookie", &cookie)
+            .header("Origin", &f.base)
+            .json(&json!({
+                "container_paths": ["/work"],
+                "default_agent": "codex",
+                "fullscreen_tab_position": "bottom"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(invalid_resp.status().is_client_error());
     }
     #[tokio::test]
     async fn owner_communication_endpoint_requires_cookie_and_known_session() {

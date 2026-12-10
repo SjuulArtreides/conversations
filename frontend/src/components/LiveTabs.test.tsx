@@ -20,7 +20,15 @@ import {
   useLiveSessions,
 } from "@/lib/useLiveSessions";
 import type { LiveSession } from "@/lib/types";
-import { AllHostSessionTabs, LiveTabs } from "./LiveTabs";
+import {
+  AllHostSessionTabs,
+  LiveTabs,
+  PrivateSessionTabs,
+  VERTICAL_TABS_COLLAPSED_KEY,
+  VERTICAL_TABS_DEFAULT_WIDTH,
+  VERTICAL_TABS_MIN_WIDTH,
+  VERTICAL_TABS_WIDTH_KEY,
+} from "./LiveTabs";
 import { hostControl } from "@/lib/hostControl";
 
 import { useHostSessions } from "@/routes/PrivateSessions";
@@ -1383,5 +1391,313 @@ describe("all-hosts close", () => {
     await act(async () => end.reject(new Error("delivery refused")));
     expect(screen.getAllByText(/delivery refused/)).toHaveLength(1);
     expect(tab("Alpha")).toBeVisible();
+  });
+});
+
+describe("vertical session tabs", () => {
+  const rows = [
+    {
+      id: "one",
+      title: "First session",
+      agent: "claude",
+      cwd: "/work/a",
+      messages: 1,
+      running: true,
+      last_activity: null,
+    },
+    {
+      id: "two",
+      title: "Second session",
+      agent: "opencode",
+      cwd: "/work/b",
+      messages: 2,
+      running: true,
+      last_activity: null,
+    },
+    {
+      id: "three",
+      title: "Third session",
+      agent: "codex",
+      cwd: "/work/c",
+      messages: 3,
+      running: true,
+      last_activity: null,
+    },
+  ];
+
+  afterEach(() => {
+    localStorage.clear();
+    navigate.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it("renders a vertical tablist, switches sessions, and collapses/expands with persistence", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={rows}
+        hostId="host"
+        currentId="one"
+        orientation="vertical"
+        side="left"
+      />,
+      { route: "/private/one?fullscreen=1" },
+    );
+
+    const rail = screen.getByTestId("live-terminal-tabs-rail");
+    expect(rail).toHaveAttribute("data-side", "left");
+    const tablist = within(rail).getByRole("tablist", {
+      name: "Live sessions",
+    });
+    expect(tablist).toHaveAttribute("aria-orientation", "vertical");
+
+    // Clicking an inactive tab navigates while preserving fullscreen.
+    await user.click(screen.getByRole("tab", { name: /Second session/i }));
+    expect(navigate).toHaveBeenCalledWith("/private/two?fullscreen=1");
+
+    // Collapsing persists to localStorage, hides the resize separator and close
+    // buttons, and keeps compact numbered tabs clickable by name.
+    const collapseBtn = screen.getByRole("button", {
+      name: "Collapse session tabs",
+    });
+    expect(collapseBtn).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByRole("separator", { name: "Resize session tabs" }),
+    ).toBeInTheDocument();
+
+    await user.click(collapseBtn);
+    expect(localStorage.getItem(VERTICAL_TABS_COLLAPSED_KEY)).toBe("true");
+    expect(
+      screen.queryByRole("separator", { name: "Resize session tabs" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "End First session" }),
+    ).not.toBeInTheDocument();
+
+    const expandBtn = screen.getByRole("button", {
+      name: "Expand session tabs",
+    });
+    expect(expandBtn).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(screen.getByRole("tab", { name: "Third session" }));
+    expect(navigate).toHaveBeenLastCalledWith("/private/three?fullscreen=1");
+
+    // Expanding restores the full list and persists false.
+    await user.click(expandBtn);
+    expect(localStorage.getItem(VERTICAL_TABS_COLLAPSED_KEY)).toBe("false");
+    expect(
+      screen.getByRole("separator", { name: "Resize session tabs" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "End First session" }),
+    ).toBeInTheDocument();
+  });
+
+  it("resizes via pointer drag on left and right sides, keyboard, and double-click reset", () => {
+    const { unmount } = renderWithProviders(
+      <PrivateSessionTabs
+        sessions={rows}
+        hostId="host"
+        currentId="one"
+        orientation="vertical"
+        side="left"
+      />,
+    );
+
+    const aside = () => screen.getByRole("complementary", { name: "Session tabs" });
+    const separator = () =>
+      screen.getByRole("separator", { name: "Resize session tabs" });
+
+    expect(aside()).toHaveStyle({ width: `${VERTICAL_TABS_DEFAULT_WIDTH}px` });
+
+    // Dragging right widens a left-side sidebar; unrelated pointers are ignored.
+    fireEvent.pointerDown(separator(), {
+      button: 0,
+      clientX: 240,
+      pointerId: 1,
+    });
+    fireEvent.pointerMove(window, { clientX: 400, pointerId: 2 });
+    fireEvent.pointerUp(window, { pointerId: 2 });
+    expect(aside()).toHaveStyle({ width: `${VERTICAL_TABS_DEFAULT_WIDTH}px` });
+    fireEvent.pointerMove(window, { clientX: 300, pointerId: 1 });
+    fireEvent.pointerUp(window, { pointerId: 1 });
+    expect(aside()).toHaveStyle({ width: "300px" });
+    expect(localStorage.getItem(VERTICAL_TABS_WIDTH_KEY)).toBe("300");
+
+    // Keyboard Home clamps to min; ArrowRight widens; double-click resets to 240.
+    fireEvent.keyDown(separator(), { key: "Home" });
+    expect(aside()).toHaveStyle({ width: `${VERTICAL_TABS_MIN_WIDTH}px` });
+    fireEvent.keyDown(separator(), { key: "ArrowRight" });
+    expect(aside()).toHaveStyle({ width: `${VERTICAL_TABS_MIN_WIDTH + 16}px` });
+    fireEvent.doubleClick(separator());
+    expect(aside()).toHaveStyle({ width: `${VERTICAL_TABS_DEFAULT_WIDTH}px` });
+    expect(localStorage.getItem(VERTICAL_TABS_WIDTH_KEY)).toBe(
+      String(VERTICAL_TABS_DEFAULT_WIDTH),
+    );
+
+    // On the right side, dragging LEFT (negative deltaX) widens the sidebar.
+    unmount();
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={rows}
+        hostId="host"
+        currentId="one"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+    expect(screen.getByTestId("live-terminal-tabs-rail")).toHaveAttribute(
+      "data-side",
+      "right",
+    );
+    fireEvent.pointerDown(separator(), {
+      button: 0,
+      clientX: 800,
+      pointerId: 7,
+    });
+    fireEvent.pointerMove(window, { clientX: 740, pointerId: 7 });
+    fireEvent.pointerUp(window, { pointerId: 7 });
+    expect(aside()).toHaveStyle({ width: "300px" });
+    expect(localStorage.getItem(VERTICAL_TABS_WIDTH_KEY)).toBe("300");
+  });
+
+  it("handles persisted collapsed state, invalid stored widths, viewport clamping, and unmount during drag", () => {
+    const originalInnerWidth = window.innerWidth;
+    try {
+      // Invalid stored width falls back to default; persisted collapsed=true restores collapsed.
+      localStorage.setItem(VERTICAL_TABS_WIDTH_KEY, "not-a-number");
+      localStorage.setItem(VERTICAL_TABS_COLLAPSED_KEY, "true");
+      const { unmount } = renderWithProviders(
+        <PrivateSessionTabs
+          sessions={rows}
+          hostId="host"
+          currentId="one"
+          orientation="vertical"
+          side="left"
+        />,
+      );
+      expect(
+        screen.getByRole("button", { name: "Expand session tabs" }),
+      ).toHaveAttribute("aria-expanded", "false");
+      unmount();
+
+      // Out-of-range stored width clamps to viewport 40% cap, and shrinking the
+      // viewport re-clamps width and updates aria-valuemax.
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: 1200,
+      });
+      localStorage.setItem(VERTICAL_TABS_COLLAPSED_KEY, "false");
+      localStorage.setItem(VERTICAL_TABS_WIDTH_KEY, "9999");
+      const view = renderWithProviders(
+        <PrivateSessionTabs
+          sessions={rows}
+          hostId="host"
+          currentId="one"
+          orientation="vertical"
+          side="left"
+        />,
+      );
+      const aside = screen.getByRole("complementary", { name: "Session tabs" });
+      const separator = screen.getByRole("separator", {
+        name: "Resize session tabs",
+      });
+      expect(aside).toHaveStyle({ width: "420px" });
+      expect(separator).toHaveAttribute("aria-valuemax", "420");
+
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: 800,
+      });
+      act(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(aside).toHaveStyle({ width: "320px" });
+      expect(separator).toHaveAttribute("aria-valuemax", "320");
+
+      // Unmounting mid-drag removes window listeners cleanly without writing.
+      localStorage.removeItem(VERTICAL_TABS_WIDTH_KEY);
+      fireEvent.pointerDown(separator, {
+        button: 0,
+        clientX: 320,
+        pointerId: 9,
+      });
+      view.unmount();
+      fireEvent.pointerMove(window, { clientX: 200, pointerId: 9 });
+      fireEvent.pointerUp(window, { pointerId: 9 });
+      expect(localStorage.getItem(VERTICAL_TABS_WIDTH_KEY)).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
+  });
+
+  it("reorders vertical tabs with Alt+ArrowDown/Up and vertical drag-and-drop", async () => {
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={rows}
+        hostId="host"
+        currentId="one"
+        orientation="vertical"
+        side="left"
+      />,
+    );
+
+    const names = () =>
+      screen.getAllByRole("tab").map((el) => el.title.split("\n")[0]);
+
+    expect(names()).toEqual([
+      "First session",
+      "Second session",
+      "Third session",
+    ]);
+
+    // Alt+ArrowDown moves the first tab down one slot.
+    fireEvent.keyDown(screen.getByRole("tab", { name: /First session/i }), {
+      key: "ArrowDown",
+      altKey: true,
+    });
+    await waitFor(() =>
+      expect(names()).toEqual([
+        "Second session",
+        "First session",
+        "Third session",
+      ]),
+    );
+
+    // Dragging Third session above the vertical midpoint of Second session moves it to the top.
+    const thirdRow = screen
+      .getByRole("tab", { name: /Third session/i })
+      .closest("[draggable]") as HTMLElement;
+    const secondRow = screen
+      .getByRole("tab", { name: /Second session/i })
+      .closest("[draggable]") as HTMLElement;
+    vi.spyOn(secondRow, "getBoundingClientRect").mockReturnValue({
+      top: 100,
+      bottom: 140,
+      height: 40,
+      left: 0,
+      right: 200,
+      width: 200,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(thirdRow, { dataTransfer });
+    fireEvent.dragOver(secondRow, { clientX: 50, clientY: 110 });
+    fireEvent.drop(secondRow, { clientX: 50, clientY: 110 });
+    fireEvent.dragEnd(thirdRow);
+
+    await waitFor(() =>
+      expect(names()).toEqual([
+        "Third session",
+        "Second session",
+        "First session",
+      ]),
+    );
   });
 });

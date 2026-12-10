@@ -24,6 +24,7 @@ import type {
   Chat,
   ChatWithMessages,
   CurrentUser,
+  FullscreenTabPosition,
   LiveSession,
   LiveShare,
   LlmModel,
@@ -400,9 +401,10 @@ export const api = {
     container_paths: string[],
     default_agent: AgentKind = "claude",
     inline_code_colors?: InlineCodeColors | null,
-    fullscreen_rails?: {
+    fullscreen_layout?: {
       fullscreen_pr_rail?: boolean;
       fullscreen_linear_rail?: boolean;
+      fullscreen_tab_position?: FullscreenTabPosition;
     },
   ) =>
     request<UserSettings>("/api/user/settings", {
@@ -412,11 +414,17 @@ export const api = {
         container_paths,
         default_agent,
         ...(inline_code_colors !== undefined ? { inline_code_colors } : {}),
-        ...(fullscreen_rails?.fullscreen_pr_rail !== undefined
-          ? { fullscreen_pr_rail: fullscreen_rails.fullscreen_pr_rail }
+        ...(fullscreen_layout?.fullscreen_pr_rail !== undefined
+          ? { fullscreen_pr_rail: fullscreen_layout.fullscreen_pr_rail }
           : {}),
-        ...(fullscreen_rails?.fullscreen_linear_rail !== undefined
-          ? { fullscreen_linear_rail: fullscreen_rails.fullscreen_linear_rail }
+        ...(fullscreen_layout?.fullscreen_linear_rail !== undefined
+          ? { fullscreen_linear_rail: fullscreen_layout.fullscreen_linear_rail }
+          : {}),
+        ...(fullscreen_layout?.fullscreen_tab_position !== undefined
+          ? {
+              fullscreen_tab_position:
+                fullscreen_layout.fullscreen_tab_position,
+            }
           : {}),
       }),
     }),

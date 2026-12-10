@@ -4951,6 +4951,133 @@ async fn user_settings_fullscreen_rails_roundtrip_and_preserve_on_omit() {
     let body = body_json(resp).await;
     assert_eq!(body["fullscreen_pr_rail"], json!(false));
     assert_eq!(body["fullscreen_linear_rail"], json!(false));
+    assert_eq!(body["fullscreen_tab_position"], json!("top"));
+}
+
+/// Fullscreen tab position defaults to "top", persists "left" and "right",
+/// preserves when omitted on a subsequent PUT, and rejects invalid values.
+#[tokio::test]
+async fn user_settings_fullscreen_tab_position_roundtrip_and_validation() {
+    let (state, _tmp) = test_state().await;
+    let app = build_router(state);
+
+    let body = body_json(
+        app.clone()
+            .oneshot(get("/api/user/settings"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(body["fullscreen_tab_position"], json!("top"));
+
+    // Move tabs to the left.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": [],
+                        "default_agent": "claude",
+                        "fullscreen_tab_position": "left"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_tab_position"], json!("left"));
+    assert_eq!(body["fullscreen_pr_rail"], json!(true));
+    assert_eq!(body["fullscreen_linear_rail"], json!(true));
+
+    // Omitting fullscreen_tab_position preserves "left".
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": ["/work"],
+                        "default_agent": "codex"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_tab_position"], json!("left"));
+
+    // Move tabs to the right and verify GET returns "right".
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": ["/work"],
+                        "default_agent": "codex",
+                        "fullscreen_tab_position": "right"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/user/settings")
+                .header("x-demo-user", "alice@x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = body_json(resp).await;
+    assert_eq!(body["fullscreen_tab_position"], json!("right"));
+
+    // Invalid position is rejected as a client error.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/user/settings")
+                .header("content-type", "application/json")
+                .header("x-demo-user", "alice@x")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "container_paths": ["/work"],
+                        "default_agent": "codex",
+                        "fullscreen_tab_position": "bottom"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error());
 }
 
 /// PUT settings without an authenticated viewer (auth ON, no cookie) -> 401.

@@ -2931,7 +2931,7 @@ impl Repository for SqliteRepo {
         email: &str,
     ) -> Result<super::FullscreenRailSettings> {
         let row = sqlx::query(
-            "SELECT fullscreen_pr_rail, fullscreen_linear_rail \
+            "SELECT fullscreen_pr_rail, fullscreen_linear_rail, fullscreen_tab_position \
              FROM user_settings WHERE user_email = ?",
         )
         .bind(email)
@@ -2945,6 +2945,11 @@ impl Repository for SqliteRepo {
             linear_rail: row
                 .try_get::<bool, _>("fullscreen_linear_rail")
                 .unwrap_or(true),
+            tab_position: row
+                .try_get::<String, _>("fullscreen_tab_position")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default(),
         })
     }
 
@@ -2954,15 +2959,17 @@ impl Repository for SqliteRepo {
         settings: super::FullscreenRailSettings,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO user_settings (user_email, fullscreen_pr_rail, fullscreen_linear_rail) \
-             VALUES (?, ?, ?) \
+            "INSERT INTO user_settings (user_email, fullscreen_pr_rail, fullscreen_linear_rail, fullscreen_tab_position) \
+             VALUES (?, ?, ?, ?) \
              ON CONFLICT(user_email) DO UPDATE SET \
                  fullscreen_pr_rail = excluded.fullscreen_pr_rail, \
-                 fullscreen_linear_rail = excluded.fullscreen_linear_rail",
+                 fullscreen_linear_rail = excluded.fullscreen_linear_rail, \
+                 fullscreen_tab_position = excluded.fullscreen_tab_position",
         )
         .bind(email)
         .bind(settings.pr_rail)
         .bind(settings.linear_rail)
+        .bind(settings.tab_position.as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
