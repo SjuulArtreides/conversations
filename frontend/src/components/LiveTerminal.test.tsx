@@ -2850,6 +2850,241 @@ describe("LiveTerminal", () => {
     expect(mockPrivateLinearDocs).not.toHaveBeenCalled();
   });
 
+  it("places fullscreen tabs on the left or right vertical rail when configured, keeping top controls in the compact row", async () => {
+    const sessions = [
+      {
+        id: "sess-v1",
+        agent: "claude",
+        cwd: "/work/v1",
+        title: "Alpha tab",
+        messages: 1,
+        last_activity: null,
+        running: true,
+      },
+      {
+        id: "sess-v2",
+        agent: "opencode",
+        cwd: "/work/v2",
+        title: "Beta tab",
+        messages: 1,
+        last_activity: null,
+        running: true,
+      },
+    ];
+
+    mockGetUserSettings.mockResolvedValue({
+      container_paths: [],
+      default_agent: "claude",
+      fullscreen_pr_rail: false,
+      fullscreen_linear_rail: false,
+      fullscreen_tab_position: "left",
+    });
+
+    const { unmount } = render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={sessions}
+        id="sess-v1"
+        viewerIsAuthor
+      />,
+      { route: "/private/sess-v1?fullscreen=1" },
+    );
+
+    const leftRail = await screen.findByTestId("live-terminal-tabs-rail");
+    expect(leftRail).toHaveAttribute("data-side", "left");
+    const terminalScreen = screen.getByTestId("live-terminal-screen");
+    expect(
+      leftRail.compareDocumentPosition(terminalScreen) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const compactRow = screen.getByTestId("session-compact-row");
+    expect(
+      within(compactRow).queryByRole("tablist", { name: /live sessions/i }),
+    ).toBeNull();
+    expect(
+      within(compactRow).getByRole("button", { name: /search sessions/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(compactRow).getByRole("button", { name: /^new session$/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(leftRail).getByRole("tab", { name: /alpha tab/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(leftRail).getByRole("tab", { name: /beta tab/i }),
+    ).toBeInTheDocument();
+
+    unmount();
+
+    mockGetUserSettings.mockResolvedValue({
+      container_paths: [],
+      default_agent: "claude",
+      fullscreen_pr_rail: false,
+      fullscreen_linear_rail: false,
+      fullscreen_tab_position: "right",
+    });
+
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={sessions}
+        id="sess-v1"
+        viewerIsAuthor
+      />,
+      { route: "/private/sess-v1?fullscreen=1" },
+    );
+
+    const rightRail = await screen.findByTestId("live-terminal-tabs-rail");
+    expect(rightRail).toHaveAttribute("data-side", "right");
+    const rightScreen = screen.getByTestId("live-terminal-screen");
+    expect(
+      rightScreen.compareDocumentPosition(rightRail) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("keeps tabs in the top compact row when windowed or on a narrow viewport even when vertical tabs are configured", async () => {
+    const sessions = [
+      {
+        id: "sess-win",
+        agent: "claude",
+        cwd: "/work/win",
+        title: "Windowed tab",
+        messages: 1,
+        last_activity: null,
+        running: true,
+      },
+    ];
+    mockGetUserSettings.mockResolvedValue({
+      container_paths: [],
+      default_agent: "claude",
+      fullscreen_tab_position: "left",
+    });
+
+    // Windowed mode ignores fullscreen_tab_position.
+    const { unmount } = render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={sessions}
+        id="sess-win"
+        viewerIsAuthor
+      />,
+      { route: "/private/sess-win" },
+    );
+
+    await waitFor(() => expect(mockGetUserSettings).toHaveBeenCalled());
+    expect(screen.queryByTestId("live-terminal-tabs-rail")).toBeNull();
+    expect(
+      within(screen.getByTestId("session-compact-row")).getByRole("tablist", {
+        name: /live sessions/i,
+      }),
+    ).toBeInTheDocument();
+    unmount();
+
+    // Narrow viewport (< 768px) in fullscreen falls back to the compact row.
+    const originalMatchMedia = window.matchMedia;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query === "(max-width: 767px)",
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    try {
+      render(
+        <LiveTerminal
+          privateHostId="host"
+          privateSessions={sessions}
+          id="sess-win"
+          viewerIsAuthor
+        />,
+        { route: "/private/sess-win?fullscreen=1" },
+      );
+
+      await waitFor(() => expect(mockGetUserSettings).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId("live-terminal-tabs-rail")).toBeNull();
+      expect(
+        within(screen.getByTestId("session-compact-row")).getByRole("button", {
+          name: /show live sessions/i,
+        }),
+      ).toBeInTheDocument();
+    } finally {
+      if (originalMatchMedia) vi.stubGlobal("matchMedia", originalMatchMedia);
+      else vi.unstubAllGlobals();
+    }
+  });
+
+  it("lets focused vertical tab rail controls handle keyboard resize and collapse without sending keys to the terminal", async () => {
+    localStorage.clear();
+    const sessions = [
+      {
+        id: "sess-kbd",
+        agent: "claude",
+        cwd: "/work/kbd",
+        title: "Keyboard tab",
+        messages: 1,
+        last_activity: null,
+        running: true,
+      },
+    ];
+    mockGetUserSettings.mockResolvedValue({
+      container_paths: [],
+      default_agent: "claude",
+      fullscreen_pr_rail: false,
+      fullscreen_linear_rail: false,
+      fullscreen_tab_position: "left",
+    });
+
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={sessions}
+        id="sess-kbd"
+        viewerIsAuthor
+      />,
+      { route: "/private/sess-kbd?fullscreen=1" },
+    );
+
+    const rail = await screen.findByTestId("live-terminal-tabs-rail");
+    armCapture();
+    mockSendInput.mockClear();
+
+    // Focusing the resize separator and pressing ArrowRight resizes the rail
+    // instead of forwarding an escape sequence to the PTY.
+    const separator = within(rail).getByRole("separator", {
+      name: "Resize session tabs",
+    });
+    const aside = within(rail).getByRole("complementary", {
+      name: "Session tabs",
+    });
+    separator.focus();
+    fireEvent.keyDown(separator, { key: "ArrowRight" });
+    expect(aside).toHaveStyle({ width: "256px" });
+    expect(mockSendInput).not.toHaveBeenCalled();
+
+    // Focusing the collapse button and pressing Enter does not leak CR to PTY.
+    const collapseBtn = within(rail).getByRole("button", {
+      name: "Collapse session tabs",
+    });
+    collapseBtn.focus();
+    fireEvent.keyDown(collapseBtn, { key: "Enter" });
+    expect(mockSendInput).not.toHaveBeenCalled();
+
+    // Mouse-clicking the collapse button blurs it so typing still reaches the PTY.
+    fireEvent.click(collapseBtn, { detail: 1 });
+    expect(
+      within(rail).getByRole("button", { name: "Expand session tabs" }),
+    ).toBeInTheDocument();
+    act(() =>
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "a" })),
+    );
+    expect(mockSendInput).toHaveBeenCalledWith("YQ==");
+    localStorage.clear();
+  });
+
   it("in the PR rail, hides resolved CodeRabbit rollups and dots open findings by severity", async () => {
     const railPrs = [
       {

@@ -74,6 +74,7 @@ import { useTerminalFileDrop } from "@/lib/useTerminalFileDrop";
 import { prCommentPreviewsKey } from "@/lib/prCommentCache";
 import type {
   AgentKind,
+  FullscreenTabPosition,
   LaunchTarget,
   LiveSession,
   PrComment,
@@ -249,7 +250,12 @@ function activeElementConsumesText(
   if (!el || el === document.body) return false;
   if (termTextarea && el === termTextarea) return true;
   if (!(el instanceof HTMLElement)) return false;
-  if (el.closest("[data-terminal-paste]")) return true;
+  if (
+    el.closest(
+      '[data-terminal-paste], [role="separator"], [data-testid="live-terminal-tabs-rail"]',
+    )
+  )
+    return true;
   if (el.isContentEditable) return true;
   return ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
 }
@@ -2149,6 +2155,15 @@ export function LiveTerminal({
     return () => query.removeEventListener("change", update);
   }, []);
   const compactToolbar = isTouch || narrowViewport;
+  const fullscreenTabPosition: FullscreenTabPosition =
+    fullscreen &&
+    !narrowViewport &&
+    !userSettingsError &&
+    (userSettings?.fullscreen_tab_position === "left" ||
+      userSettings?.fullscreen_tab_position === "right")
+      ? userSettings.fullscreen_tab_position
+      : "top";
+  const verticalTabs = fullscreenTabPosition !== "top";
 
   const hint =
     conn === "connecting"
@@ -2226,15 +2241,17 @@ export function LiveTerminal({
         <div className="flex min-w-0 max-w-full grow basis-max items-center gap-2 md:basis-0">
           {/* Tabs identify the active session (name + live-activity dot +
               private marker for private tabs), carry the working-directory
-              tooltip, and are the primary switcher. They replace the big
-              session header on every surface — windowed and fullscreen alike. */}
-          <AllHostSessionTabs
-            key={privateHostId}
-            sessions={privateSessions}
-            hostId={privateHostId}
-            currentId={id}
-            singleRow
-          />
+              tooltip, and are the primary switcher. In fullscreen with vertical
+              tabs enabled on desktop, they move into the side rail below. */}
+          {!verticalTabs && (
+            <AllHostSessionTabs
+              key={privateHostId}
+              sessions={privateSessions}
+              hostId={privateHostId}
+              currentId={id}
+              singleRow
+            />
+          )}
           {readingHistory && (
             <Button
               type="button"
@@ -2388,6 +2405,16 @@ export function LiveTerminal({
             : "flex gap-1 sm:gap-3"
         }
       >
+        {fullscreenTabPosition === "left" && (
+          <AllHostSessionTabs
+            key={privateHostId}
+            sessions={privateSessions}
+            hostId={privateHostId}
+            currentId={id}
+            orientation="vertical"
+            side="left"
+          />
+        )}
         <div
           ref={boxRef}
           data-testid="live-terminal-screen"
@@ -2506,6 +2533,16 @@ export function LiveTerminal({
           )}
           <CommunicationRail sessionId={id} hostId={privateHostId} />
         </div>
+        {fullscreenTabPosition === "right" && (
+          <AllHostSessionTabs
+            key={privateHostId}
+            sessions={privateSessions}
+            hostId={privateHostId}
+            currentId={id}
+            orientation="vertical"
+            side="right"
+          />
+        )}
       </div>
 
       {/* Touch-only on-screen control keys (ESC / Tab / arrows / Enter / ^C) a

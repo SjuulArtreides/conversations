@@ -39,8 +39,8 @@ pub use discovery::{
     discover_sessions_for_agent,
 };
 pub use model::{
-    AgentKind, AgentLauncher, ContentBlock, Message, MessageKind, RepoLink, Role, Session,
-    SessionFileRef, SessionSummary, Usage,
+    AgentKind, AgentLauncher, ContentBlock, FullscreenTabPosition, Message, MessageKind, RepoLink,
+    Role, Session, SessionFileRef, SessionSummary, Usage,
 };
 pub use parser::{
     blocks_from_raw_message, codex_user_message_title, parse_block, parse_line,

@@ -50,6 +50,7 @@ import type {
   AgentLauncher,
   CodexApprovalPolicy,
   CodexSandboxMode,
+  FullscreenTabPosition,
   InlineCodeColors,
   UserSettings,
 } from "@/lib/types";
@@ -295,6 +296,8 @@ export function Settings() {
   const [codeColor, setCodeColor] = React.useState<string>(DEFAULT_CODE_HEX);
   const [fullscreenPrRail, setFullscreenPrRail] = React.useState(true);
   const [fullscreenLinearRail, setFullscreenLinearRail] = React.useState(true);
+  const [fullscreenTabPosition, setFullscreenTabPosition] =
+    React.useState<FullscreenTabPosition>("top");
   const fullscreenColumnsRef = React.useRef<HTMLInputElement>(null);
   React.useEffect(() => {
     if (fullscreenColumnsRef.current) {
@@ -354,6 +357,7 @@ export function Settings() {
       setCodeColor(savedRgb != null ? numberToHex(savedRgb) : DEFAULT_CODE_HEX);
       setFullscreenPrRail(data.fullscreen_pr_rail ?? true);
       setFullscreenLinearRail(data.fullscreen_linear_rail ?? true);
+      setFullscreenTabPosition(data.fullscreen_tab_position ?? "top");
     }
   }, [data]);
 
@@ -391,6 +395,7 @@ export function Settings() {
       codeColor: string;
       fullscreenPrRail: boolean;
       fullscreenLinearRail: boolean;
+      fullscreenTabPosition: FullscreenTabPosition;
       launchSnapshot: {
         id?: string;
         key: readonly unknown[];
@@ -413,11 +418,13 @@ export function Settings() {
               inline_code_colors: colors,
               fullscreen_pr_rail: next.fullscreenPrRail,
               fullscreen_linear_rail: next.fullscreenLinearRail,
+              fullscreen_tab_position: next.fullscreenTabPosition,
             }),
           })
         : api.setUserSettings(next.paths, next.defaultAgent, colors, {
             fullscreen_pr_rail: next.fullscreenPrRail,
             fullscreen_linear_rail: next.fullscreenLinearRail,
+            fullscreen_tab_position: next.fullscreenTabPosition,
           });
       return preferences.then(async (saved) => {
         const snapshot = next.launchSnapshot;
@@ -454,6 +461,7 @@ export function Settings() {
       setCodeColor(savedRgb != null ? numberToHex(savedRgb) : DEFAULT_CODE_HEX);
       setFullscreenPrRail(saved.fullscreen_pr_rail ?? true);
       setFullscreenLinearRail(saved.fullscreen_linear_rail ?? true);
+      setFullscreenTabPosition(saved.fullscreen_tab_position ?? "top");
       toast("Settings saved");
     },
     onError: (err: Error) =>
@@ -533,6 +541,7 @@ export function Settings() {
       codeColor.toLowerCase() !== savedCodeColor.toLowerCase() ||
       fullscreenPrRail !== (data.fullscreen_pr_rail ?? true) ||
       fullscreenLinearRail !== (data.fullscreen_linear_rail ?? true) ||
+      fullscreenTabPosition !== (data.fullscreen_tab_position ?? "top") ||
       (!!hostLaunch &&
         (defaultLauncher !== hostLaunch.default_launcher ||
           codexSandboxMode !==
@@ -564,6 +573,7 @@ export function Settings() {
           codeColor,
           fullscreenPrRail,
           fullscreenLinearRail,
+          fullscreenTabPosition,
           launchSnapshot: {
             id: launchHostId,
             key: launchQueryKey,
@@ -1263,6 +1273,38 @@ export function Settings() {
               </label>
             </div>
           </div>
+        </Row>
+        <Row
+          label="Fullscreen tabs"
+          hint="Place session tabs along the top, or in a collapsible, resizable vertical column on the left or right in fullscreen on desktop screens."
+        >
+          <RadioGroup
+            aria-label="Fullscreen tab position"
+            value={fullscreenTabPosition}
+            onValueChange={(value) =>
+              setFullscreenTabPosition(value as FullscreenTabPosition)
+            }
+            className="grid gap-2 sm:grid-cols-3"
+          >
+            <LaunchChoice
+              value="top"
+              name="Top"
+              title="Top"
+              detail="Horizontal tab strip above the terminal."
+            />
+            <LaunchChoice
+              value="left"
+              name="Left"
+              title="Left"
+              detail="Vertical tab column on the left side."
+            />
+            <LaunchChoice
+              value="right"
+              name="Right"
+              title="Right"
+              detail="Vertical tab column on the right side."
+            />
+          </RadioGroup>
         </Row>
         <Row
           label="Inline code colour"

@@ -303,11 +303,13 @@ pub struct OpenCodeLaunchSettings {
     pub adk_statusline: bool,
 }
 
-/// Per-user visibility for the fullscreen pull-request and Linear side rails.
+/// Per-user visibility for the fullscreen pull-request and Linear side rails,
+/// plus the fullscreen session tab bar position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenRailSettings {
     pub pr_rail: bool,
     pub linear_rail: bool,
+    pub tab_position: conversations_core::FullscreenTabPosition,
 }
 
 impl Default for FullscreenRailSettings {
@@ -315,6 +317,7 @@ impl Default for FullscreenRailSettings {
         Self {
             pr_rail: true,
             linear_rail: true,
+            tab_position: conversations_core::FullscreenTabPosition::Top,
         }
     }
 }

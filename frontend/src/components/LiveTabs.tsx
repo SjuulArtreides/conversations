@@ -204,6 +204,50 @@ function tabTitle(
   return lines.join("\n");
 }
 
+export const VERTICAL_TABS_COLLAPSED_KEY =
+  "conversations.verticalTabsCollapsed";
+export const VERTICAL_TABS_WIDTH_KEY = "conversations.verticalTabsWidth";
+export const VERTICAL_TABS_DEFAULT_WIDTH = 240;
+export const VERTICAL_TABS_MIN_WIDTH = 160;
+export const VERTICAL_TABS_MAX_WIDTH = 420;
+const VERTICAL_TABS_KEYBOARD_STEP = 16;
+
+function verticalTabsMaxWidth(): number {
+  if (typeof window === "undefined" || window.innerWidth <= 0) {
+    return VERTICAL_TABS_MAX_WIDTH;
+  }
+  return Math.max(
+    VERTICAL_TABS_MIN_WIDTH,
+    Math.min(VERTICAL_TABS_MAX_WIDTH, Math.floor(window.innerWidth * 0.4)),
+  );
+}
+
+function clampVerticalTabsWidth(width: number): number {
+  const max = verticalTabsMaxWidth();
+  return Math.min(max, Math.max(VERTICAL_TABS_MIN_WIDTH, Math.round(width)));
+}
+
+function readStoredVerticalTabsWidth(): number {
+  try {
+    const raw = localStorage.getItem(VERTICAL_TABS_WIDTH_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clampVerticalTabsWidth(parsed);
+    }
+  } catch {
+    // Fall back to default when storage is unavailable.
+  }
+  return clampVerticalTabsWidth(VERTICAL_TABS_DEFAULT_WIDTH);
+}
+
+function readStoredVerticalTabsCollapsed(): boolean {
+  try {
+    return localStorage.getItem(VERTICAL_TABS_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 /** Shared presentation and interactions; adapters supply routes and real actions. */
 function SessionTabs({
   items,
@@ -211,13 +255,18 @@ function SessionTabs({
   onSelect,
   onReorder,
   singleRow = false,
+  orientation = "horizontal",
+  side = "left",
 }: {
   singleRow?: boolean;
+  orientation?: "horizontal" | "vertical";
+  side?: "left" | "right";
   items: () => SessionTabItem[];
   currentId: string;
   onSelect: (id: string) => void;
   onReorder: (id: string, beforeId: string | null) => Promise<void>;
 }) {
+  const isVertical = orientation === "vertical";
   const savedSessions = items();
   const draggedId = React.useRef<string | null>(null);
   const lastDragPoint = React.useRef<string | null>(null);
@@ -247,8 +296,56 @@ function SessionTabs({
     reorder.mutate({ id: sessions[index].id, beforeId: target });
   }
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [collapsed, setCollapsed] = React.useState<boolean>(
+    readStoredVerticalTabsCollapsed,
+  );
+  const [maxWidth, setMaxWidth] = React.useState<number>(verticalTabsMaxWidth);
+  const [width, setWidth] = React.useState<number>(readStoredVerticalTabsWidth);
+  const [resizing, setResizing] = React.useState(false);
+  const widthRef = React.useRef(width);
+  widthRef.current = width;
+  const dragCleanupRef = React.useRef<(() => void) | null>(null);
   const tablistId = React.useId();
   const tabRefs = React.useRef<(HTMLButtonElement | null)[]>([]);
+
+  const persistWidth = React.useCallback((next: number) => {
+    const clamped = clampVerticalTabsWidth(next);
+    widthRef.current = clamped;
+    setWidth(clamped);
+    try {
+      localStorage.setItem(VERTICAL_TABS_WIDTH_KEY, String(clamped));
+    } catch {
+      // Ignore storage quota or private-browsing restrictions.
+    }
+  }, []);
+
+  const toggleCollapsed = React.useCallback(() => {
+    setCollapsed((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem(VERTICAL_TABS_COLLAPSED_KEY, String(next));
+      } catch {
+        // Ignore storage quota or private-browsing restrictions.
+      }
+      return next;
+    });
+  }, []);
+
+  React.useEffect(() => {
+    if (!isVertical) return;
+    const onWindowResize = () => {
+      setMaxWidth(verticalTabsMaxWidth());
+      const clamped = clampVerticalTabsWidth(widthRef.current);
+      if (clamped !== widthRef.current) {
+        widthRef.current = clamped;
+        setWidth(clamped);
+      }
+    };
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, [isVertical]);
+
+  React.useEffect(() => () => dragCleanupRef.current?.(), []);
 
   const currentIndex = Math.max(
     0,
@@ -256,15 +353,25 @@ function SessionTabs({
   );
 
   React.useLayoutEffect(() => {
-    if (!singleRow) return;
+    if (!singleRow && !isVertical) return;
     const tab = tabRefs.current[currentIndex]?.parentElement;
     const strip = tab?.parentElement;
-    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return;
+    if (!strip || !tab) return;
+    if (isVertical) {
+      if (strip.scrollHeight <= strip.clientHeight) return;
+      const visible = strip.getBoundingClientRect();
+      const bounds = tab.getBoundingClientRect();
+      if (bounds.top < visible.top) strip.scrollTop += bounds.top - visible.top;
+      else if (bounds.bottom > visible.bottom)
+        strip.scrollTop += bounds.bottom - visible.bottom;
+      return;
+    }
+    if (strip.scrollWidth <= strip.clientWidth) return;
     const visible = strip.getBoundingClientRect();
     const bounds = tab.getBoundingClientRect();
     if (bounds.left < visible.left) strip.scrollLeft += bounds.left - visible.left;
     else if (bounds.right > visible.right) strip.scrollLeft += bounds.right - visible.right;
-  }, [currentId, currentIndex, singleRow]);
+  }, [currentId, currentIndex, singleRow, isVertical, collapsed]);
 
   // A single tab still identifies the current session.
   if (sessions.length === 0) return null;
@@ -275,9 +382,15 @@ function SessionTabs({
   }
 
   function onKeyDown(e: React.KeyboardEvent, index: number) {
-    if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    if (
+      e.altKey &&
+      (isVertical
+        ? e.key === "ArrowUp" || e.key === "ArrowDown"
+        : e.key === "ArrowLeft" || e.key === "ArrowRight")
+    ) {
       e.preventDefault();
-      const direction = e.key === "ArrowLeft" ? -1 : 1;
+      const direction =
+        e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
       if (index + direction >= 0 && index + direction < sessions.length)
         move(index, direction);
       return;
@@ -302,6 +415,427 @@ function SessionTabs({
         focusTab(sessions.length - 1);
         break;
     }
+  }
+
+  function isAfterMidpoint(
+    event: React.DragEvent<HTMLDivElement>,
+    bounds: DOMRect,
+  ): boolean {
+    return isVertical
+      ? event.clientY >= bounds.top + bounds.height / 2
+      : event.clientX >= bounds.left + bounds.width / 2;
+  }
+
+  function onResizePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragCleanupRef.current?.();
+    const activePointerId = event.pointerId;
+    const startX = event.clientX;
+    const startWidth = widthRef.current;
+    setResizing(true);
+    event.currentTarget.setPointerCapture?.(activePointerId);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== activePointerId) return;
+      const delta =
+        side === "left"
+          ? moveEvent.clientX - startX
+          : startX - moveEvent.clientX;
+      const next = clampVerticalTabsWidth(startWidth + delta);
+      widthRef.current = next;
+      setWidth(next);
+    };
+
+    const finish = (endEvent: PointerEvent) => {
+      if (endEvent.pointerId !== activePointerId) return;
+      cleanup();
+      persistWidth(widthRef.current);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      setResizing(false);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
+
+  function onResizeKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const widenDelta = side === "left" ? VERTICAL_TABS_KEYBOARD_STEP : -VERTICAL_TABS_KEYBOARD_STEP;
+    switch (event.key) {
+      case "ArrowRight":
+        event.preventDefault();
+        persistWidth(widthRef.current + widenDelta);
+        break;
+      case "ArrowLeft":
+        event.preventDefault();
+        persistWidth(widthRef.current - widenDelta);
+        break;
+      case "Home":
+        event.preventDefault();
+        persistWidth(VERTICAL_TABS_MIN_WIDTH);
+        break;
+      case "End":
+        event.preventDefault();
+        persistWidth(verticalTabsMaxWidth());
+        break;
+      case "Enter":
+      case " ":
+        event.preventDefault();
+        persistWidth(VERTICAL_TABS_DEFAULT_WIDTH);
+        break;
+    }
+  }
+
+  if (isVertical) {
+    const collapsePointsLeft =
+      (side === "left" && !collapsed) || (side === "right" && collapsed);
+    return (
+      <div
+        data-testid="live-terminal-tabs-rail"
+        data-side={side}
+        className="relative flex min-h-0 shrink-0"
+      >
+        <aside
+          aria-label="Session tabs"
+          style={collapsed ? undefined : { width: `${width}px` }}
+          className={cn(
+            "flex min-h-0 flex-col rounded-lg border border-border bg-card/60",
+            collapsed ? "w-11 items-center px-1.5 py-2" : "p-2",
+          )}
+        >
+          <div
+            className={cn(
+              "flex shrink-0 items-center gap-1.5",
+              collapsed ? "justify-center" : "mb-2 justify-between px-1",
+            )}
+          >
+            {!collapsed && (
+              <span className="min-w-0 truncate text-xs font-semibold text-muted-foreground">
+                Sessions
+                <span className="ml-1.5 font-normal text-muted-foreground/70">
+                  {sessions.length}
+                </span>
+              </span>
+            )}
+            <button
+              type="button"
+              aria-controls={tablistId}
+              aria-expanded={!collapsed}
+              aria-label={
+                collapsed ? "Expand session tabs" : "Collapse session tabs"
+              }
+              title={
+                collapsed ? "Expand session tabs" : "Collapse session tabs"
+              }
+              onClick={(event) => {
+                toggleCollapsed();
+                // Mouse click shouldn't trap keyboard focus away from the terminal.
+                if (event.detail > 0) event.currentTarget.blur();
+              }}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <svg
+                aria-hidden
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-3.5 w-3.5"
+              >
+                {collapsePointsLeft ? (
+                  <path d="M10 3.5 5.5 8 10 12.5" />
+                ) : (
+                  <path d="M6 3.5 10.5 8 6 12.5" />
+                )}
+              </svg>
+            </button>
+          </div>
+          <div
+            id={tablistId}
+            role="tablist"
+            aria-label="Live sessions"
+            aria-orientation="vertical"
+            onDragOver={(event) => {
+              if (draggedId.current) event.preventDefault();
+            }}
+            onDrop={(event) => {
+              const id = draggedId.current;
+              if (!id || !preview || reorder.isPending) return;
+              event.preventDefault();
+              draggedId.current = null;
+              const index = sessions.findIndex((session) => session.id === id);
+              reorder.mutate({
+                id,
+                beforeId: sessions[index + 1]?.id ?? null,
+              });
+            }}
+            className={cn(
+              "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden",
+              collapsed && "mt-2 w-full items-center",
+            )}
+          >
+            {sessions.map((s, i) => {
+              const active = s.id === currentId;
+              const { attention, share } = s.context ?? {
+                attention: [],
+                share: null,
+              };
+              return (
+                <div
+                  key={s.id}
+                  className={cn(
+                    "relative flex items-center rounded-md transition-colors cursor-grab active:cursor-grabbing",
+                    collapsed ? "justify-center" : "w-full",
+                    attention.length > 0 &&
+                      "bg-red-500/20 text-red-700 dark:text-red-100 ring-1 ring-inset ring-red-500/60",
+                    active &&
+                      attention.length === 0 &&
+                      "bg-emerald-500/20 text-foreground shadow-xs ring-1 ring-inset ring-emerald-500/50",
+                    !active && attention.length === 0 && "hover:bg-muted/50",
+                  )}
+                  draggable={!reorder.isPending}
+                  onDragStart={(event) => {
+                    draggedId.current = s.id;
+                    lastDragPoint.current = null;
+                    setPreview(null);
+                    event.dataTransfer.setData("text/plain", s.id);
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragEnd={() => {
+                    if (draggedId.current) setPreview(null);
+                    draggedId.current = null;
+                  }}
+                  onDragOver={(event) => {
+                    const id = draggedId.current;
+                    if (!id || reorder.isPending) return;
+                    event.preventDefault();
+                    const point = `${event.clientX},${event.clientY}`;
+                    if (lastDragPoint.current === point) return;
+                    lastDragPoint.current = point;
+                    if (id === s.id) return;
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    const after = isAfterMidpoint(event, bounds);
+                    const ids = sessions
+                      .map((session) => session.id)
+                      .filter((value) => value !== id);
+                    ids.splice(ids.indexOf(s.id) + (after ? 1 : 0), 0, id);
+                    setPreview(ids);
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const id = draggedId.current;
+                    draggedId.current = null;
+                    if (!id || reorder.isPending) return;
+                    if (preview) {
+                      const index = sessions.findIndex(
+                        (session) => session.id === id,
+                      );
+                      reorder.mutate({
+                        id,
+                        beforeId: sessions[index + 1]?.id ?? null,
+                      });
+                      return;
+                    }
+                    if (id === s.id) return;
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    const after = isAfterMidpoint(event, bounds);
+                    const beforeId = after
+                      ? (sessions[i + 1]?.id ?? null)
+                      : s.id;
+                    if (beforeId !== id) reorder.mutate({ id, beforeId });
+                  }}
+                >
+                  {collapsed ? (
+                    <button
+                      ref={(el) => {
+                        tabRefs.current[i] = el;
+                      }}
+                      role="tab"
+                      type="button"
+                      aria-selected={active}
+                      aria-label={
+                        attention.length > 0
+                          ? `${s.label} — needs attention`
+                          : s.label
+                      }
+                      aria-description="Drag to reorder, or press Alt+Up or Alt+Down"
+                      tabIndex={
+                        active || (currentIndex < 0 && i === 0) ? 0 : -1
+                      }
+                      title={s.title ?? s.label}
+                      onContextMenu={s.onContext}
+                      onClick={() => {
+                        if (!active) onSelect(s.id);
+                      }}
+                      onKeyDown={(e) => onKeyDown(e, i)}
+                      className={cn(
+                        "relative flex h-8 w-8 items-center justify-center rounded-md font-mono text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+                        active
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span aria-hidden>{i < 9 ? i + 1 : "•"}</span>
+                      <span className="pointer-events-none absolute right-0.5 top-0.5">
+                        <AgentReadinessIndicator
+                          readiness={s.readiness}
+                          connected={s.cli_attached !== false}
+                        />
+                      </span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        ref={(el) => {
+                          tabRefs.current[i] = el;
+                        }}
+                        role="tab"
+                        type="button"
+                        aria-selected={active}
+                        aria-description="Drag to reorder, or press Alt+Up or Alt+Down"
+                        tabIndex={
+                          active || (currentIndex < 0 && i === 0) ? 0 : -1
+                        }
+                        title={s.title ?? s.label}
+                        onContextMenu={s.onContext}
+                        onClick={() => {
+                          if (!active) onSelect(s.id);
+                        }}
+                        onKeyDown={(e) => onKeyDown(e, i)}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1.5 pl-2.5 pr-1 text-left text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+                          active
+                            ? "text-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <AgentReadinessIndicator
+                          readiness={s.readiness}
+                          connected={s.cli_attached !== false}
+                        />
+                        {i < 9 && (
+                          <kbd
+                            aria-hidden
+                            title={`Ctrl-A ${i + 1}`}
+                            className="shrink-0 rounded border border-border/60 bg-background/60 px-1 font-mono text-[10px] leading-tight text-muted-foreground"
+                          >
+                            {i + 1}
+                          </kbd>
+                        )}
+                        {s.isPrivate && (
+                          <LockIcon
+                            label="Private session"
+                            title="Private session — stays on your host"
+                            className="text-muted-foreground"
+                          />
+                        )}
+                        {s.agent === "codex" && (
+                          <span
+                            aria-label="Codex session"
+                            title="Codex session"
+                            className="shrink-0 font-mono text-[11px] leading-none text-violet-500 dark:text-violet-300"
+                          >
+                            ✦
+                          </span>
+                        )}
+                        {s.agent === "opencode" && (
+                          <span
+                            aria-label="OpenCode session"
+                            title="OpenCode session"
+                            className="shrink-0 font-mono text-[11px] leading-none text-sky-600 dark:text-sky-300"
+                          >
+                            ◇
+                          </span>
+                        )}
+                        <span className="min-w-0 flex-1 truncate">
+                          {s.label}
+                        </span>
+                        {s.hostLabel && (
+                          <span
+                            title={s.hostLabel}
+                            aria-label={`Host: ${s.hostLabel}`}
+                            className="max-w-16 shrink-0 truncate rounded bg-muted px-1 text-[10px] text-muted-foreground"
+                          >
+                            {s.hostLabel}
+                          </span>
+                        )}
+                      </button>
+                      {share && (
+                        <ContextIcon
+                          message={`${notificationSender(share)}: ${share.message}`}
+                        />
+                      )}
+                      <AttentionIndicator requests={attention} />
+                      {s.close && (
+                        <button
+                          type="button"
+                          aria-label={s.close.label}
+                          title={s.close.title}
+                          disabled={s.close.pending}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            s.close?.run();
+                          }}
+                          className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        >
+                          <span aria-hidden className="text-sm leading-none">
+                            ×
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {reorder.error && (
+            <p role="alert" className="mt-2 text-xs text-destructive">
+              {reorder.error.message}
+            </p>
+          )}
+        </aside>
+        {!collapsed && (
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label="Resize session tabs"
+            aria-valuemin={VERTICAL_TABS_MIN_WIDTH}
+            aria-valuemax={maxWidth}
+            aria-valuenow={width}
+            title="Drag to resize, or double-click to reset width"
+            onPointerDown={onResizePointerDown}
+            onDoubleClick={() => persistWidth(VERTICAL_TABS_DEFAULT_WIDTH)}
+            onKeyDown={onResizeKeyDown}
+            className={cn(
+              "group/resize absolute inset-y-2 z-10 flex w-3 cursor-col-resize select-none touch-none items-center justify-center focus-visible:outline-hidden",
+              side === "left" ? "-right-3" : "-left-3",
+            )}
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "h-full w-1 rounded-full transition-colors",
+                resizing
+                  ? "bg-primary/70"
+                  : "bg-transparent group-hover/resize:bg-primary/50 group-focus-visible/resize:bg-primary/70",
+              )}
+            />
+          </div>
+        )}
+      </div>
+    );
   }
 
   return (
@@ -529,6 +1063,8 @@ function SessionTabs({
 /** Read each paired host independently without prompting for access. */
 export function AllHostSessionTabs(props: {
   singleRow?: boolean;
+  orientation?: "horizontal" | "vertical";
+  side?: "left" | "right";
   sessions: SessionEntry[];
   hostId: string;
   currentId: string;
@@ -576,8 +1112,12 @@ export function PrivateSessionTabs({
   otherHosts = [],
   hostLabel,
   singleRow,
+  orientation = "horizontal",
+  side = "left",
 }: {
   singleRow?: boolean;
+  orientation?: "horizontal" | "vertical";
+  side?: "left" | "right";
   otherHosts?: { hostId: string; label: string; sessions: SessionEntry[] }[];
   hostLabel?: string;
   sessions: SessionEntry[];
@@ -688,6 +1228,8 @@ export function PrivateSessionTabs({
       <SessionTabs
         currentId={currentKey}
         singleRow={singleRow}
+        orientation={orientation}
+        side={side}
         items={() =>
           running.map((session) => {
             const label = privateSessionTitle(session);

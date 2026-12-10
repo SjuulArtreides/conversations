@@ -84,13 +84,15 @@ beforeEach(() => {
     default_agent: "claude",
   });
   vi.mocked(api.setUserSettings).mockImplementation(
-    (paths, default_agent, inline_code_colors, fullscreen_rails) =>
+    (paths, default_agent, inline_code_colors, fullscreen_layout) =>
       Promise.resolve({
         container_paths: paths,
         default_agent,
         inline_code_colors,
-        fullscreen_pr_rail: fullscreen_rails?.fullscreen_pr_rail ?? true,
-        fullscreen_linear_rail: fullscreen_rails?.fullscreen_linear_rail ?? true,
+        fullscreen_pr_rail: fullscreen_layout?.fullscreen_pr_rail ?? true,
+        fullscreen_linear_rail: fullscreen_layout?.fullscreen_linear_rail ?? true,
+        fullscreen_tab_position:
+          fullscreen_layout?.fullscreen_tab_position ?? "top",
       }),
   );
   vi.mocked(hostControl.getHostSettings).mockResolvedValue({ ...HOST_DEFAULT });
@@ -103,6 +105,7 @@ const DEFAULT_COLORS = { palette: [], rgb: [0xb1b9f9] };
 const DEFAULT_FULLSCREEN_RAILS = {
   fullscreen_pr_rail: true,
   fullscreen_linear_rail: true,
+  fullscreen_tab_position: "top" as const,
 };
 
 // What a host with nothing overridden answers to a signed settings read. The
@@ -587,7 +590,11 @@ describe("Settings — container repositories", () => {
         ["/Users/dev/mono"],
         "claude",
         DEFAULT_COLORS,
-        { fullscreen_pr_rail: false, fullscreen_linear_rail: true },
+        {
+          fullscreen_pr_rail: false,
+          fullscreen_linear_rail: true,
+          fullscreen_tab_position: "top",
+        },
       ),
     );
     await waitFor(() =>
@@ -609,6 +616,63 @@ describe("Settings — container repositories", () => {
     expect(linear.checked).toBe(true);
     expect(master.checked).toBe(true);
     expect(master.indeterminate).toBe(false);
+  });
+
+  it("changes fullscreen tab position between top, left, and right and saves it", async () => {
+    const user = userEvent.setup();
+    await renderSettings("Appearance");
+    await screen.findByText("/Users/dev/mono");
+
+    const top = screen.getByRole("radio", { name: "Top" });
+    const left = screen.getByRole("radio", { name: "Left" });
+    const right = screen.getByRole("radio", { name: "Right" });
+
+    expect(top).toBeChecked();
+    expect(left).not.toBeChecked();
+    expect(right).not.toBeChecked();
+
+    await user.click(left);
+    expect(left).toBeChecked();
+    expect(screen.getByRole("button", { name: "Save" })).toHaveAttribute(
+      "title",
+      "Unsaved changes",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.setUserSettings).toHaveBeenCalledWith(
+        ["/Users/dev/mono"],
+        "claude",
+        DEFAULT_COLORS,
+        {
+          fullscreen_pr_rail: true,
+          fullscreen_linear_rail: true,
+          fullscreen_tab_position: "left",
+        },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save" })).toHaveAttribute(
+        "title",
+        "Settings saved",
+      ),
+    );
+
+    await user.click(right);
+    expect(right).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.setUserSettings).toHaveBeenLastCalledWith(
+        ["/Users/dev/mono"],
+        "claude",
+        DEFAULT_COLORS,
+        {
+          fullscreen_pr_rail: true,
+          fullscreen_linear_rail: true,
+          fullscreen_tab_position: "right",
+        },
+      ),
+    );
   });
 });
 
@@ -876,6 +940,7 @@ describe("Settings on the local host", () => {
       inline_code_colors: DEFAULT_COLORS,
       fullscreen_pr_rail: true,
       fullscreen_linear_rail: true,
+      fullscreen_tab_position: "top",
     });
     expect(api.authConfig).not.toHaveBeenCalled();
     expect(api.getUserSettings).not.toHaveBeenCalled();

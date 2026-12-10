@@ -116,6 +116,47 @@ impl FromStr for AgentLauncher {
     }
 }
 
+/// Placement of the session tab bar in fullscreen mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenTabPosition {
+    #[default]
+    Top,
+    Left,
+    Right,
+}
+
+impl FullscreenTabPosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FullscreenTabPosition::Top => "top",
+            FullscreenTabPosition::Left => "left",
+            FullscreenTabPosition::Right => "right",
+        }
+    }
+}
+
+impl fmt::Display for FullscreenTabPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FullscreenTabPosition {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "top" => Ok(FullscreenTabPosition::Top),
+            "left" => Ok(FullscreenTabPosition::Left),
+            "right" => Ok(FullscreenTabPosition::Right),
+            other => Err(format!(
+                "unsupported fullscreen tab position {other:?}; expected top, left, or right"
+            )),
+        }
+    }
+}
+
 /// The role of a chat turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

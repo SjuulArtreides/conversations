@@ -413,6 +413,8 @@ pub struct LocalPreferences {
     pub fullscreen_pr_rail: bool,
     #[serde(default = "default_fullscreen_rail")]
     pub fullscreen_linear_rail: bool,
+    #[serde(default)]
+    pub fullscreen_tab_position: conversations_core::FullscreenTabPosition,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,6 +431,8 @@ pub struct LocalPreferencesInput {
     pub fullscreen_pr_rail: Option<bool>,
     #[serde(default)]
     pub fullscreen_linear_rail: Option<bool>,
+    #[serde(default)]
+    pub fullscreen_tab_position: Option<conversations_core::FullscreenTabPosition>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +457,7 @@ impl Default for LocalPreferences {
             inline_code_colors: None,
             fullscreen_pr_rail: true,
             fullscreen_linear_rail: true,
+            fullscreen_tab_position: conversations_core::FullscreenTabPosition::Top,
         }
     }
 }
@@ -476,6 +481,9 @@ pub fn replace_preferences(dir: &Path, input: LocalPreferencesInput) -> Result<L
         fullscreen_linear_rail: input
             .fullscreen_linear_rail
             .unwrap_or(settings.ui.fullscreen_linear_rail),
+        fullscreen_tab_position: input
+            .fullscreen_tab_position
+            .unwrap_or(settings.ui.fullscreen_tab_position),
     };
     settings.ui = next.clone();
     settings.save()?;
