@@ -16,7 +16,7 @@ export function renderWithProviders(
       },
     }),
   }: {
-    route?: string | { pathname: string; state: unknown };
+    route?: string | { pathname: string; search?: string; state: unknown };
     queryClient?: QueryClient;
   } = {},
 ) {
