@@ -24,11 +24,13 @@ import {
   AllHostSessionTabs,
   LiveTabs,
   PrivateSessionTabs,
+  TAB_GROUPS_COLLAPSED_KEY,
   VERTICAL_TABS_COLLAPSED_KEY,
   VERTICAL_TABS_DEFAULT_WIDTH,
   VERTICAL_TABS_MIN_WIDTH,
   VERTICAL_TABS_WIDTH_KEY,
 } from "./LiveTabs";
+import { privateProjects } from "@/lib/privateProjects";
 import { hostControl } from "@/lib/hostControl";
 
 import { useHostSessions } from "@/routes/PrivateSessions";
@@ -1699,5 +1701,458 @@ describe("vertical session tabs", () => {
         "First session",
       ]),
     );
+  });
+});
+
+describe("PrivateSessionTabs project tab groups", () => {
+  const sampleProjects = [
+    {
+      id: "proj-beta",
+      name: "Beta Rollout",
+      description: null,
+      color: "emerald" as const,
+      owner_email: null,
+      session_count: 2,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+    {
+      id: "proj-alpha",
+      name: "Alpha UI",
+      description: null,
+      color: "blue" as const,
+      owner_email: null,
+      session_count: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+  ];
+
+  const groupedSessions = [
+    {
+      id: "s-ungrouped",
+      agent: "claude",
+      cwd: "/work/misc",
+      title: "Ad-hoc notes",
+      messages: 2,
+      last_activity: "2026-12-10T10:00:00Z",
+      running: true,
+      project_id: null,
+    },
+    {
+      id: "s-beta-1",
+      agent: "opencode",
+      cwd: "/work/platform",
+      title: "RisingWave check",
+      messages: 5,
+      last_activity: "2026-12-10T11:00:00Z",
+      running: true,
+      project_id: "proj-beta",
+    },
+    {
+      id: "s-alpha-1",
+      agent: "codex",
+      cwd: "/work/ui",
+      title: "Tab groups layout",
+      messages: 3,
+      last_activity: "2026-12-10T12:00:00Z",
+      running: true,
+      project_id: "proj-alpha",
+    },
+    {
+      id: "s-beta-2",
+      agent: "claude",
+      cwd: "/work/deploy",
+      title: "ArgoCD rollout",
+      messages: 4,
+      last_activity: "2026-12-10T11:30:00Z",
+      running: true,
+      project_id: "proj-beta",
+    },
+  ];
+
+  afterEach(() => {
+    localStorage.removeItem(TAB_GROUPS_COLLAPSED_KEY);
+    localStorage.removeItem(VERTICAL_TABS_COLLAPSED_KEY);
+    vi.restoreAllMocks();
+  });
+
+  it("renders project groups first (sorted) with Ungrouped below, links to project overview, and persists group collapse in vertical rail", async () => {
+    const listSpy = vi
+      .spyOn(privateProjects, "list")
+      .mockResolvedValue(sampleProjects);
+
+    const view = renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    expect(await screen.findByTestId("tab-group-proj-alpha")).toBeVisible();
+    expect(screen.getByTestId("tab-group-proj-beta")).toBeVisible();
+    expect(screen.getByTestId("tab-group-ungrouped")).toBeVisible();
+
+    // Project groups come first (Alpha UI, Beta Rollout), Ungrouped last.
+    const names = () =>
+      screen.getAllByRole("tab").map((el) => el.title.split("\n")[0]);
+    expect(names()).toEqual([
+      "Tab groups layout",
+      "RisingWave check",
+      "ArgoCD rollout",
+      "Ad-hoc notes",
+    ]);
+
+    // Direct project overview links point to `/projects/private/:hostId/:projectId`.
+    expect(
+      screen.getByRole("link", { name: "Open project Alpha UI" }),
+    ).toHaveAttribute("href", "/projects/private/host-a/proj-alpha");
+    expect(
+      screen.getByRole("link", { name: "Open project Beta Rollout" }),
+    ).toHaveAttribute("href", "/projects/private/host-a/proj-beta");
+
+    // Collapsing Alpha UI hides its tab, shows an active indicator dot, and persists.
+    await userEvent.click(
+      screen.getByRole("button", { name: "Collapse Alpha UI group" }),
+    );
+    expect(screen.queryByRole("tab", { name: /Tab groups layout/i })).toBeNull();
+    expect(
+      within(screen.getByTestId("tab-group-proj-alpha")).getByLabelText(
+        "Contains active session",
+      ),
+    ).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(TAB_GROUPS_COLLAPSED_KEY)!)).toEqual([
+      "host-a:proj-alpha",
+    ]);
+
+    // Remount preserves collapsed state.
+    view.unmount();
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+    await screen.findByTestId("tab-group-proj-alpha");
+    expect(screen.queryByRole("tab", { name: /Tab groups layout/i })).toBeNull();
+    expect(listSpy).toHaveBeenCalledWith("host-a");
+  });
+
+  it("shows left-edge color accent bars and project tooltips in the collapsed 44px vertical strip", async () => {
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    localStorage.setItem(VERTICAL_TABS_COLLAPSED_KEY, "true");
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="vertical"
+        side="left"
+      />,
+    );
+
+    expect(
+      await screen.findByTestId("collapsed-tab-accent-s-alpha-1"),
+    ).toHaveClass("bg-blue-400");
+    expect(screen.getByTestId("collapsed-tab-accent-s-beta-1")).toHaveClass(
+      "bg-emerald-400",
+    );
+    expect(screen.queryByTestId("collapsed-tab-accent-s-ungrouped")).toBeNull();
+    expect(
+      screen.getByRole("tab", { name: "Tab groups layout" }),
+    ).toHaveAttribute("title", expect.stringContaining("Project: Alpha UI"));
+  });
+
+  it("assigns a dragged tab to another project group or Ungrouped via drag-and-drop", async () => {
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    const assignSpy = vi
+      .spyOn(privateProjects, "assign")
+      .mockResolvedValue({ project_id: "proj-alpha" });
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    await screen.findByTestId("tab-group-proj-alpha");
+
+    const ungroupedRow = screen
+      .getByRole("tab", { name: /Ad-hoc notes/i })
+      .closest("[draggable]") as HTMLElement;
+    const alphaHeader = within(
+      screen.getByTestId("tab-group-proj-alpha"),
+    ).getByRole("button", { name: "Collapse Alpha UI group" })
+      .parentElement as HTMLElement;
+
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(ungroupedRow, { dataTransfer });
+    fireEvent.dragOver(alphaHeader);
+    fireEvent.drop(alphaHeader);
+    fireEvent.dragEnd(ungroupedRow);
+
+    await waitFor(() =>
+      expect(assignSpy).toHaveBeenCalledWith(
+        "host-a",
+        "s-ungrouped",
+        "proj-alpha",
+      ),
+    );
+
+    // Dragging a grouped tab onto the Ungrouped header unassigns it.
+    assignSpy.mockClear();
+    const betaRow = screen
+      .getByRole("tab", { name: /RisingWave check/i })
+      .closest("[draggable]") as HTMLElement;
+    const ungroupedHeader = within(
+      screen.getByTestId("tab-group-ungrouped"),
+    ).getByRole("button", { name: "Collapse Ungrouped group" })
+      .parentElement as HTMLElement;
+
+    fireEvent.dragStart(betaRow, { dataTransfer });
+    fireEvent.dragOver(ungroupedHeader);
+    fireEvent.drop(ungroupedHeader);
+    fireEvent.dragEnd(betaRow);
+
+    await waitFor(() =>
+      expect(assignSpy).toHaveBeenCalledWith("host-a", "s-beta-1", null),
+    );
+  });
+
+  it("blocks cross-host drag assignment between projects on different hosts", async () => {
+    vi.spyOn(privateProjects, "list").mockImplementation(async (hostId) =>
+      hostId === "host-a" ? [sampleProjects[0]] : [sampleProjects[1]],
+    );
+    const assignSpy = vi
+      .spyOn(privateProjects, "assign")
+      .mockResolvedValue({ project_id: "proj-alpha" });
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[1]]}
+        hostId="host-a"
+        hostLabel="MacBook"
+        currentId="s-beta-1"
+        otherHosts={[
+          {
+            hostId: "host-b",
+            label: "Coder",
+            sessions: [groupedSessions[2]],
+          },
+        ]}
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    await screen.findByTestId("tab-group-proj-alpha");
+    await screen.findByTestId("tab-group-proj-beta");
+
+    const hostATab = screen
+      .getByRole("tab", { name: /RisingWave check/i })
+      .closest("[draggable]") as HTMLElement;
+    const hostBHeader = within(
+      screen.getByTestId("tab-group-proj-alpha"),
+    ).getByRole("button", { name: "Collapse Alpha UI group" })
+      .parentElement as HTMLElement;
+
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(hostATab, { dataTransfer });
+    fireEvent.dragOver(hostBHeader);
+    fireEvent.drop(hostBHeader);
+    fireEvent.dragEnd(hostATab);
+
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders compact Chrome-style collapsible project pills in horizontal mode", async () => {
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    const assignSpy = vi
+      .spyOn(privateProjects, "assign")
+      .mockResolvedValue({ project_id: "proj-beta" });
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="horizontal"
+        singleRow
+      />,
+    );
+
+    const alphaPill = await screen.findByTestId("tab-group-pill-proj-alpha");
+    const betaPill = screen.getByTestId("tab-group-pill-proj-beta");
+    expect(alphaPill).toBeVisible();
+    expect(betaPill).toBeVisible();
+
+    // Project overview link is accessible right on the pill.
+    expect(
+      within(alphaPill).getByRole("link", { name: "Open project Alpha UI" }),
+    ).toHaveAttribute("href", "/projects/private/host-a/proj-alpha");
+
+    // Clicking the pill collapses its horizontal tabs and shows the count.
+    await userEvent.click(
+      within(betaPill).getByRole("button", {
+        name: "Collapse Beta Rollout group",
+      }),
+    );
+    expect(screen.queryByRole("tab", { name: /RisingWave check/i })).toBeNull();
+    expect(betaPill).toHaveTextContent("2");
+
+    // Dropping an ungrouped tab onto the horizontal pill assigns it to that project.
+    const ungroupedTab = screen
+      .getByRole("tab", { name: /Ad-hoc notes/i })
+      .closest("[draggable]") as HTMLElement;
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(ungroupedTab, { dataTransfer });
+    fireEvent.dragOver(betaPill);
+    fireEvent.drop(betaPill);
+    fireEvent.dragEnd(ungroupedTab);
+
+    await waitFor(() =>
+      expect(assignSpy).toHaveBeenCalledWith(
+        "host-a",
+        "s-ungrouped",
+        "proj-beta",
+      ),
+    );
+  });
+
+  it("keeps tablist keyboard-reachable when the active tab is in a collapsed group and navigates horizontal ungrouped tabs even if __ungrouped__ was collapsed vertically", async () => {
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    localStorage.setItem(
+      TAB_GROUPS_COLLAPSED_KEY,
+      JSON.stringify(["host-a:proj-alpha", "__ungrouped__"]),
+    );
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="horizontal"
+        singleRow
+      />,
+    );
+
+    await screen.findByTestId("tab-group-pill-proj-alpha");
+    const firstVisibleTab = screen.getByRole("tab", {
+      name: /RisingWave check/i,
+    });
+    // Active tab (s-alpha-1) is hidden in collapsed Alpha UI, so first visible tab gets tabIndex 0.
+    expect(firstVisibleTab).toHaveAttribute("tabindex", "0");
+
+    // ArrowRight moves through Beta Rollout tabs AND reaches visible Ungrouped tab ("Ad-hoc notes").
+    firstVisibleTab.focus();
+    fireEvent.keyDown(firstVisibleTab, { key: "ArrowRight" });
+    const secondVisible = screen.getByRole("tab", { name: /ArgoCD rollout/i });
+    expect(document.activeElement).toBe(secondVisible);
+    fireEvent.keyDown(secondVisible, { key: "ArrowRight" });
+    const ungroupedVisible = screen.getByRole("tab", {
+      name: /Ad-hoc notes/i,
+    });
+    expect(document.activeElement).toBe(ungroupedVisible);
+  });
+
+  it("does not commit an accidental reorder when a drag with preview is dropped on a blocked cross-host header", async () => {
+    vi.spyOn(privateProjects, "list").mockImplementation(async (hostId) =>
+      hostId === "host-a" ? [sampleProjects[0]] : [sampleProjects[1]],
+    );
+    const assignSpy = vi
+      .spyOn(privateProjects, "assign")
+      .mockResolvedValue({ project_id: "proj-alpha" });
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[1], groupedSessions[3]]}
+        hostId="host-a"
+        hostLabel="MacBook"
+        currentId="s-beta-1"
+        otherHosts={[
+          {
+            hostId: "host-b",
+            label: "Coder",
+            sessions: [groupedSessions[2]],
+          },
+        ]}
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    await screen.findByTestId("tab-group-proj-alpha");
+    await screen.findByTestId("tab-group-proj-beta");
+
+    const beta1 = screen
+      .getByRole("tab", { name: /RisingWave check/i })
+      .closest("[draggable]") as HTMLElement;
+    const beta2 = screen
+      .getByRole("tab", { name: /ArgoCD rollout/i })
+      .closest("[draggable]") as HTMLElement;
+    const hostBHeader = within(
+      screen.getByTestId("tab-group-proj-alpha"),
+    ).getByRole("button", { name: "Collapse Alpha UI group" })
+      .parentElement as HTMLElement;
+
+    vi.spyOn(beta2, "getBoundingClientRect").mockReturnValue({
+      top: 100,
+      bottom: 140,
+      height: 40,
+      left: 0,
+      right: 200,
+      width: 200,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    // Start dragging beta1 over beta2 (creates reorder preview), then drop on blocked host-b header.
+    fireEvent.dragStart(beta1, { dataTransfer });
+    fireEvent.dragOver(beta2, { clientX: 50, clientY: 135 });
+    fireEvent.dragOver(hostBHeader);
+    fireEvent.drop(hostBHeader);
+    fireEvent.dragEnd(beta1);
+
+    expect(assignSpy).not.toHaveBeenCalled();
+    const tabTitles = screen
+      .getAllByRole("tab")
+      .map((el) => el.title.split("\n")[0]);
+    expect(tabTitles).toEqual([
+      "Tab groups layout",
+      "RisingWave check",
+      "ArgoCD rollout",
+    ]);
+  });
+
+  it("does not call privateProjects.list when no running session belongs to a project", () => {
+    const listSpy = vi
+      .spyOn(privateProjects, "list")
+      .mockResolvedValue(sampleProjects);
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[0]]}
+        hostId="host-a"
+        currentId="s-ungrouped"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    expect(screen.queryByTestId("tab-group-ungrouped")).toBeNull();
+    expect(listSpy).not.toHaveBeenCalled();
   });
 });
