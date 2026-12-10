@@ -10,7 +10,8 @@ import type { SessionEntry } from "@/lib/privateChannel";
 import type { Summary } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Link, useSearchParams } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { privateProjects } from "@/lib/privateProjects";
 import { HostControlError, unlockAgain } from "@/lib/hostControl";
 import { api } from "@/lib/api";
 import { useDebounce } from "@/lib/useDebounce";
@@ -216,6 +217,30 @@ function SessionCollection({ local }: { local: boolean }) {
   );
   for (const entry of privateQuery.data ?? [])
     projects.set(entry.cwd, (projects.get(entry.cwd) ?? 0) + 1);
+  const hostsWithAssignedProjects = Array.from(
+    new Set(
+      (privateQuery.data ?? [])
+        .filter((entry) => entry.project_id)
+        .map((entry) => entry.hostId),
+    ),
+  );
+  const privateProjectQueries = useQueries({
+    queries: hostsWithAssignedProjects.map((hostId) => ({
+      queryKey: ["private", hostId, "projects"] as const,
+      queryFn: () => privateProjects.list(hostId),
+      staleTime: 60_000,
+      retry: false,
+    })),
+  });
+  const privateProjectsByHost = new Map<
+    string,
+    import("@/lib/types").Project
+  >();
+  hostsWithAssignedProjects.forEach((hostId, idx) => {
+    for (const p of privateProjectQueries[idx]?.data ?? []) {
+      privateProjectsByHost.set(`${hostId}:${p.id}`, p);
+    }
+  });
   const hasResults = ranked.length > 0;
   React.useEffect(() => setLimit(48), [debouncedSearch, project, sort, scope]);
 
@@ -302,6 +327,13 @@ function SessionCollection({ local }: { local: boolean }) {
                   session={item.session}
                   hostId={local ? undefined : item.session.hostId}
                   hostLabel={item.session.hostLabel}
+                  project={
+                    item.session.project_id
+                      ? privateProjectsByHost.get(
+                          `${item.session.hostId}:${item.session.project_id}`,
+                        )
+                      : null
+                  }
                 />
                 {sharedIds.has(item.session.id) && (
                   <Link

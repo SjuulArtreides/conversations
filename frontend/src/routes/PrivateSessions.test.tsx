@@ -1828,6 +1828,9 @@ it("filters private sessions by Conversations project including No project", asy
     renderWithProviders(<PrivateSessionList />);
     await screen.findByText("In Alpha");
     expect(screen.getByText("Standalone")).toBeVisible();
+    expect(
+      await screen.findByTitle("Project: Alpha Workstream"),
+    ).toHaveTextContent("Alpha Workstream");
 
     const trigger = await screen.findByRole("button", {
       name: "Filter by project",

@@ -574,6 +574,7 @@ function SessionRow({
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <AgentBadge agent={agent} />
+          {agent === "claude" && <Badge variant="outline">Claude</Badge>}
           <span
             className="max-w-full truncate font-mono text-foreground/80"
             title={session.cwd}
@@ -581,7 +582,10 @@ function SessionRow({
             {shortProject(session.cwd)}
           </span>
           <span>·</span>
-          <span>{session.messages.toLocaleString()} messages</span>
+          <span>
+            {session.messages.toLocaleString()}{" "}
+            {session.messages === 1 ? "message" : "messages"}
+          </span>
           {activity && (
             <>
               <span>·</span>

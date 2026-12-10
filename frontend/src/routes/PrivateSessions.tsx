@@ -301,6 +301,7 @@ export function PrivateSessionList({
     );
   });
   const projectCounts = new Map<string, number>();
+  const projectsById = new Map(hostProjects.map((p) => [p.id, p]));
   let unassignedCount = 0;
   for (const session of data) {
     if (session.project_id) {
@@ -387,7 +388,13 @@ export function PrivateSessionList({
       )}
       <div className="grid items-start gap-3 sm:grid-cols-2">
         {visible.map((session) => (
-          <PrivateSessionCard key={session.id} session={session} />
+          <PrivateSessionCard
+            key={session.id}
+            session={session}
+            project={
+              session.project_id ? projectsById.get(session.project_id) : null
+            }
+          />
         ))}
       </div>
       {recent.length > recentLimit && (
@@ -412,7 +419,15 @@ export function PrivateSessionList({
               empty
                 .slice(0, emptyLimit)
                 .map((session) => (
-                  <PrivateSessionCard key={session.id} session={session} />
+                  <PrivateSessionCard
+                    key={session.id}
+                    session={session}
+                    project={
+                      session.project_id
+                        ? projectsById.get(session.project_id)
+                        : null
+                    }
+                  />
                 ))}
             {emptyOpen && empty.length > emptyLimit && (
               <Button
