@@ -12,6 +12,7 @@ const RESUME_INVALIDATES = new Set<string>([
   "host-delegation",
   "host-status",
   "private",
+  "shared-host-sessions",
 ]);
 
 /** Read every trusted host independently of the new-session destination. */

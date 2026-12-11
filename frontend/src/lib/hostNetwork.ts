@@ -1,5 +1,6 @@
 import * as React from "react";
 import { pairedHost } from "./hostPairing";
+import { sharedHost } from "./sharedHosts";
 
 /**
  * How this browser reaches one paired host: standard `RTCIceServer` entries
@@ -212,9 +213,9 @@ export function hostRtcConfig(hostId: string): HostRtcConfig {
   };
 }
 
-/** Validate and save `input` for a paired host. */
+/** Validate and save `input` for a paired or shared host. */
 export function saveHostNetwork(hostId: string, input: unknown): HostNetwork {
-  if (!pairedHost(hostId))
+  if (!pairedHost(hostId) && !sharedHost(hostId))
     throw new HostNetworkError("That host is not paired with this browser.");
   const network = validateHostNetwork(input);
   const all = readAll();

@@ -17,7 +17,9 @@ import { HostSetup } from "@/components/HostSetup";
 import { ConnectDevice } from "@/components/ConnectDevice";
 import { HostNetworkSettings } from "@/components/HostNetworkSettings";
 import { isPinned, usePairedHosts } from "@/lib/hostPairing";
-import { hostControl } from "@/lib/hostControl";
+import { removeSharedHost, useSharedHosts } from "@/lib/sharedHosts";
+import { closePrivateChannels, hostControl, unlockAgain } from "@/lib/hostControl";
+import { forgetDelegation } from "@/lib/hostAuth";
 import type { HostLaunchSettings } from "@/lib/hostStatements";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -247,6 +249,7 @@ export function Settings() {
     : SETTINGS_QUERY_KEY;
   // How this browser reaches the active paired host (its own settings).
   const pairing = usePairedHosts();
+  const savedSharedHosts = useSharedHosts();
   const activeHostId = pairing.hosts.some((h) => h.id === pairing.active)
     ? pairing.active
     : null;
@@ -659,6 +662,79 @@ export function Settings() {
                   />
                 </div>
               </Card>
+            )}
+            {savedSharedHosts.filter(
+              (host) => !pairing.hosts.some((p) => p.id === host.id),
+            ).length > 0 && (
+              <section
+                className="space-y-3 rounded-xl border border-border bg-card p-5"
+                data-testid="settings-shared-hosts"
+              >
+                <div>
+                  <h2 className="text-base font-semibold">Shared hosts</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Colleagues’ hosts saved from share links so you can open
+                    private sessions they share with you. They never replace
+                    your own hosts.
+                  </p>
+                </div>
+                <ul className="space-y-2">
+                  {savedSharedHosts
+                    .filter(
+                      (host) => !pairing.hosts.some((p) => p.id === host.id),
+                    )
+                    .map((host) => (
+                      <li
+                        key={host.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium">{host.label}</p>
+                          <p className="truncate font-mono text-xs text-muted-foreground">
+                            {host.id.slice(0, 12)}…
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {host.authMode === "passkey" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                void unlockAgain(host.id).then(
+                                  () => {
+                                    toast(`Unlocked ${host.label}.`);
+                                    void queryClient.invalidateQueries({
+                                      queryKey: [
+                                        "shared-host-sessions",
+                                        host.id,
+                                      ],
+                                    });
+                                  },
+                                  (err: Error) => toast(err.message, "error"),
+                                )
+                              }
+                            >
+                              Unlock
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              removeSharedHost(host.id);
+                              closePrivateChannels();
+                              void forgetDelegation(host.id);
+                            }}
+                          >
+                            Forget
+                          </Button>
+                        </div>
+                      </li>
+                    ))}
+                </ul>
+              </section>
             )}
             <details
               className="rounded-xl border border-border bg-card p-5"
