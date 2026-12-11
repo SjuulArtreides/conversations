@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "@/test/utils";
 import { HostLink, parseHostLink } from "./HostLink";
 import { activeHost, pairHost, unpairHost } from "@/lib/hostPairing";
-import { toBase64Url } from "@/lib/hostAuth";
+import { fromBase64Url, toBase64Url } from "@/lib/hostAuth";
 import { useLocalHost } from "@/lib/localHost";
 import fixture from "@/lib/fixtures/host_statements.json";
 
@@ -21,8 +21,34 @@ const control = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/hostControl", () => control);
 
-import { inviteMessage } from "@/components/SessionShareDialog";
 import { creationOptions } from "@/lib/passkey";
+
+/** Legacy `/host-link` invite link builder used to verify HostLink keeps
+ * handling in-flight passkey invitation links safely after Share moved to
+ * browser-key trust. */
+function inviteMessage(title: string, link: string, inviter?: string): string {
+  const url = new URL(link);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const options = JSON.parse(
+    new TextDecoder().decode(fromBase64Url(fragment.get("options") ?? "")),
+  );
+  const rp = options?.publicKey?.rp?.id;
+  if (typeof rp !== "string" || !rp) {
+    throw new Error(
+      "The host returned an invitation without a passkey relying party.",
+    );
+  }
+  if (url.hostname !== rp && !url.hostname.endsWith(`.${rp}`)) {
+    throw new Error(
+      `The host uses passkey RP ID ${rp} for an invitation on ${url.hostname}. Update the host and make sure it is connected to this server, then create a fresh invitation.`,
+    );
+  }
+  fragment.set("kind", "invite");
+  fragment.set("session", title);
+  if (inviter) fragment.set("inviter", inviter);
+  url.hash = fragment.toString();
+  return `I'd like to let you type into my Conversations session "${title}". Open this link and create a passkey when it asks. I'll then confirm with you that the key is really yours before I trust it.\n\n${url.href}`;
+}
 
 const HOST = fixture.host.id;
 const DESC = fixture.host.descriptor;

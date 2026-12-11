@@ -1,11 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { act, screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "@/test/utils";
 import { SessionShareDialog } from "./SessionShareDialog";
 import { LOCAL_HOST_ID, localRequest } from "@/lib/localHost";
 import { hostControl } from "@/lib/hostControl";
 import { makeTestHost } from "@/lib/testHost";
-import { pairCode } from "@/lib/pairCode";
+import { shareCode } from "@/lib/pairCode";
+import { buildSharedLink } from "@/routes/SharedSession";
 
 vi.mock("@/lib/localHost", () => ({
   LOCAL_HOST_ID: "local",
@@ -16,28 +18,55 @@ vi.mock("@/lib/hostControl", async (original) => ({
   ...(await original<typeof import("@/lib/hostControl")>()),
   hostControl: {
     publicationStatus: vi.fn(),
-    passkeyPending: vi.fn(),
     listAccess: vi.fn(),
+    trustPublishedBrowser: vi.fn(),
+    addGrant: vi.fn(),
+    removeGrant: vi.fn(),
   },
 }));
 vi.mock("@/lib/api", () => ({
-  api: { searchUsers: vi.fn().mockResolvedValue([]) },
+  api: {
+    searchUsers: vi.fn().mockResolvedValue([]),
+    userKeyDirectory: vi.fn().mockResolvedValue([]),
+  },
 }));
+
+const SESSION = "11111111-2222-4333-8444-555555555555";
+const COLLEAGUE_KEY = {
+  kid: "K".repeat(43),
+  alg: "es256" as const,
+  public_key: "B".repeat(88),
+  label: "Chrome on macOS",
+  created_at: "2026-12-10T10:00:00Z",
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
 });
 
-it("derives a local owner's pair code from the authenticated host descriptor", async () => {
+it("derives the 6-word safety code from local /api/status, trusts locally as agent, and builds the hosted share link", async () => {
   const owner = await makeTestHost();
-  const colleague = await makeTestHost();
-  let resolveStatus!: (status: { descriptor: string }) => void;
-  vi.mocked(localRequest).mockReturnValue(
-    new Promise((resolve) => {
-      resolveStatus = resolve;
-    }),
-  );
+  let resolveStatus!: (status: { descriptor: string; server: string }) => void;
+  vi.mocked(localRequest).mockImplementation((path: string) => {
+    if (path === "/api/status") {
+      return new Promise((resolve) => {
+        resolveStatus = resolve;
+      });
+    }
+    if (path.startsWith("/api/users?")) {
+      return Promise.resolve({
+        users: [
+          {
+            email: "sjuul@arrakis.tech",
+            display_name: "Sjuul",
+            keys: [COLLEAGUE_KEY],
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected local endpoint: ${path}`);
+  });
   vi.mocked(hostControl.publicationStatus).mockResolvedValue({
     state: "private",
     rev: 0,
@@ -47,37 +76,76 @@ it("derives a local owner's pair code from the authenticated host descriptor", a
     error: null,
   });
   vi.mocked(hostControl.listAccess).mockResolvedValue([]);
-  vi.mocked(hostControl.passkeyPending).mockResolvedValue([
-    {
-      cred_id: "C".repeat(43),
-      label: "Colleague",
-      kind: "agent",
-      grants: [],
-      vouch_host_id: colleague.id,
-      vouch_host_key: colleague.key,
-    },
-  ]);
+  vi.mocked(hostControl.trustPublishedBrowser).mockResolvedValue({
+    kid: COLLEAGUE_KEY.kid,
+  });
+
+  const user = userEvent.setup();
   renderWithProviders(
     <SessionShareDialog
       hostId={LOCAL_HOST_ID}
-      sessionId="session"
+      sessionId={SESSION}
       title="Work"
       open
       onOpenChange={() => {}}
     />,
   );
-  expect(await screen.findByText("Loading pair code…")).toBeInTheDocument();
-  expect(screen.queryByText(/No pair code:/)).not.toBeInTheDocument();
+
+  await user.type(
+    screen.getByLabelText("Add teammate"),
+    "sjuul@arrakis.tech",
+  );
+  await user.click(await screen.findByText("sjuul@arrakis.tech"));
+
+  expect(await screen.findByText("Loading safety code…")).toBeInTheDocument();
   expect(
-    screen.getByRole("checkbox", { name: "Confirm this key: Colleague" }),
+    screen.getByRole("checkbox", {
+      name: "Confirm safety code for sjuul@arrakis.tech",
+    }),
   ).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Trust this key" })).toBeDisabled();
-  await act(async () => resolveStatus({ descriptor: owner.descriptor }));
-  const expected = await pairCode(owner.key, colleague.key);
+  expect(screen.getByRole("button", { name: "Trust & allow" })).toBeDisabled();
+
+  await act(async () =>
+    resolveStatus({
+      descriptor: owner.descriptor,
+      server: "https://conversations.arrakis.dev",
+    }),
+  );
+
+  const expected = await shareCode(owner.key, COLLEAGUE_KEY.public_key);
   expect(
-    await screen.findByTestId(`pair-code-${"C".repeat(43)}`),
+    await screen.findByTestId(`share-code-${COLLEAGUE_KEY.kid}`),
   ).toHaveTextContent(expected);
   expect(localRequest).toHaveBeenCalledWith("/api/status");
-  expect(screen.queryByText(/No pair code:/)).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Trust this key" })).toBeDisabled();
+
+  await user.click(
+    screen.getByRole("checkbox", {
+      name: "Confirm safety code for sjuul@arrakis.tech",
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+
+  await waitFor(() =>
+    expect(hostControl.trustPublishedBrowser).toHaveBeenCalledWith(
+      LOCAL_HOST_ID,
+      {
+        kid: COLLEAGUE_KEY.kid,
+        public_key: COLLEAGUE_KEY.public_key,
+        label: "sjuul@arrakis.tech",
+        kind: "agent",
+        compared: true,
+        grants: [`history.read:${SESSION}`, "ceiling:session.write"],
+      },
+    ),
+  );
+
+  await user.click(screen.getByRole("button", { name: "Copy share link" }));
+  expect(await navigator.clipboard.readText()).toBe(
+    buildSharedLink(
+      "https://conversations.arrakis.dev",
+      SESSION,
+      owner.descriptor,
+      { title: "Work" },
+    ),
+  );
 });

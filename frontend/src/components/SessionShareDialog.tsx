@@ -2,18 +2,24 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Visibility } from "@/lib/types";
 import {
+  api,
+  type KeyDirectoryUser,
+  type PublishedBrowserKey,
+} from "@/lib/api";
+import {
   hostControl,
   HostControlError,
-  type PasskeyOffer,
   type PublicationState,
   type PublicationStatus,
 } from "@/lib/hostControl";
-import { fromBase64Url } from "@/lib/hostAuth";
+import type { AccessCredential } from "@/lib/privateChannel";
 import { useAuth } from "@/lib/useAuth";
 import { usePairedHosts } from "@/lib/hostPairing";
-import { pairCode } from "@/lib/pairCode";
+import { useDebounce } from "@/lib/useDebounce";
+import { shareCode } from "@/lib/pairCode";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
-import { parseDescriptor } from "@/lib/hostStatements";
+import { DESCRIPTOR_PREFIX, parseDescriptor } from "@/lib/hostStatements";
+import { buildSharedLink } from "@/routes/SharedSession";
 import { HostSharing } from "./HostSharing";
 import {
   Dialog,
@@ -23,10 +29,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import { Link } from "react-router-dom";
 import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 import { Button } from "./ui/button";
+import { Input } from "./ui/input";
 import { EmailAutocomplete } from "./EmailAutocomplete";
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const STATE_LABEL: Record<PublicationState, string> = {
   private: "Private",
@@ -36,40 +44,87 @@ const STATE_LABEL: Record<PublicationState, string> = {
   error: "Error",
 };
 
-/** What the sharer copies for a colleague: the invite link with enough
- * context to act on it without asking back. */
-export function inviteMessage(
-  title: string,
-  link: string,
-  inviter?: string,
-): string {
-  const url = new URL(link);
-  const fragment = new URLSearchParams(url.hash.slice(1));
-  const options = JSON.parse(
-    new TextDecoder().decode(fromBase64Url(fragment.get("options") ?? "")),
-  );
-  const rp = options?.publicKey?.rp?.id;
-  if (typeof rp !== "string" || !rp)
-    throw new Error(
-      "The host returned an invitation without a passkey relying party.",
-    );
-  if (url.hostname !== rp && !url.hostname.endsWith(`.${rp}`))
-    throw new Error(
-      `The host uses passkey RP ID ${rp} for an invitation on ${url.hostname}. Update the host and make sure it is connected to this server, then create a fresh invitation.`,
-    );
-  // Display claims only. Keep the host-issued WebAuthn options intact.
-  fragment.set("kind", "invite");
-  fragment.set("session", title);
-  if (inviter) fragment.set("inviter", inviter);
-  url.hash = fragment.toString();
-  return `I'd like to let you type into my Conversations session "${title}". Open this link and create a passkey when it asks. I'll then confirm with you that the key is really yours before I trust it.\n\n${url.href}`;
-}
+type AccessLevel = "read" | "write";
 
 function hostProblem(err: unknown): string {
   if (err instanceof HostControlError && err.code === "offline") {
     return "The host is offline. The published copy stays as it is until the host is back.";
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Extract the normalized email from an agent credential label (`alice@x.com` or `alice@x.com: Chrome`). */
+function credentialEmail(label: string): string {
+  const trimmed = label.trim().toLowerCase();
+  const colon = trimmed.indexOf(":");
+  if (colon > 0) {
+    const prefix = trimmed.slice(0, colon).trim();
+    if (EMAIL_RE.test(prefix)) return prefix;
+  }
+  return trimmed;
+}
+
+function normalizeOrigin(serverUrl?: string | null): string {
+  const raw = serverUrl?.trim();
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall back to the current origin when the host did not report a valid URL.
+    }
+  }
+  return window.location.origin;
+}
+
+async function fetchKeyDirectory(
+  hostId: string,
+  isLocal: boolean,
+  q: string,
+): Promise<KeyDirectoryUser[]> {
+  if (isLocal && hostId === LOCAL_HOST_ID) {
+    const res = await localRequest<{ users: KeyDirectoryUser[] }>(
+      `/api/users?q=${encodeURIComponent(q)}`,
+    );
+    return res.users;
+  }
+  return api.userKeyDirectory(q);
+}
+
+function newestEs256Keys(keys: PublishedBrowserKey[]): PublishedBrowserKey[] {
+  return keys
+    .filter((k) => k.alg === "es256")
+    .slice()
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
+function hasSessionCap(
+  cred: AccessCredential,
+  sessionId: string,
+  cap: "history.read" | "session.write",
+): boolean {
+  return cred.grants.some(
+    (g) => g.cap === cap && (g.session === sessionId || g.session === "*"),
+  );
+}
+
+function buildTrustLabel(
+  email: string,
+  browserLabel: string,
+  existingAgentLabels: Set<string>,
+): string {
+  const cleanEmail = email.trim().toLowerCase();
+  if (
+    cleanEmail.length >= 1 &&
+    cleanEmail.length <= 64 &&
+    !existingAgentLabels.has(cleanEmail)
+  ) {
+    return cleanEmail;
+  }
+  const combined = `${cleanEmail}: ${browserLabel.trim() || "Browser"}`;
+  return combined.slice(0, 64);
 }
 
 interface SessionShareDialogProps {
@@ -79,22 +134,22 @@ interface SessionShareDialogProps {
   title: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Expand the optional offline server copy controls immediately (used when
+   * opened from an already-published `/sessions/:id` page). */
+  defaultOfflineExpanded?: boolean;
 }
 
 /**
- * One Share dialog for a session on a paired host.
+ * Unified Share dialog for a session on a paired (or local) host.
  *
- * Read = the host publishes a read-only copy for the chosen people: they read
- * it on the server with their login, even while the host is offline, and it
- * never lets them type. Typing stays blocked until a key is trusted — the
- * sharer is told so at share time.
+ * Primary path: private host-to-browser sharing using each colleague's
+ * published ES256 browser public key (`Kind::Agent`, scoped to named sessions).
+ * First time sharing with a colleague compares one 6-word safety code and
+ * approves with 1 click (local) or 1 Touch ID tap (remote); subsequent shares
+ * with that colleague are 1 click via `grant.add` with zero codes or Touch ID.
  *
- * Write = keys the host already approved, granted per session through the
- * private channel. Both changes are signed operations to that host; the
- * server relays and stores only the published read-only copy.
- *
- * The form starts from the host's signed status, never from a default: until
- * the host has said who reads the session, nothing can be saved over it.
+ * Secondary path: optional "Offline server copy (read-only)" that publishes
+ * a read-only copy to the central server for offline reading.
  */
 export function SessionShareDialog({
   hostId,
@@ -102,50 +157,88 @@ export function SessionShareDialog({
   title,
   open,
   onOpenChange,
+  defaultOfflineExpanded = false,
 }: SessionShareDialogProps) {
   const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const local = useLocalHost();
+  const pairedKey = usePairedHosts().hosts.find((h) => h.id === hostId)?.key;
+
+  // Private host-to-browser sharing state.
+  const [searchQuery, setSearchQuery] = React.useState("");
+  const [searchOpen, setSearchOpen] = React.useState(false);
+  const debouncedSearch = useDebounce(searchQuery, 200);
+  const [draftPeople, setDraftPeople] = React.useState<string[]>([]);
+  const [directoryByEmail, setDirectoryByEmail] = React.useState<
+    Record<string, KeyDirectoryUser | null>
+  >({});
+  const [loadingEmail, setLoadingEmail] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [selectedKeyByEmail, setSelectedKeyByEmail] = React.useState<
+    Record<string, string>
+  >({});
+  const [draftLevelByEmail, setDraftLevelByEmail] = React.useState<
+    Record<string, AccessLevel>
+  >({});
+  const [confirmedByKid, setConfirmedByKid] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [codesByKid, setCodesByKid] = React.useState<Record<string, string>>(
+    {},
+  );
+  const [trustingEmail, setTrustingEmail] = React.useState<string | null>(null);
+  const [updatingKid, setUpdatingKid] = React.useState<string | null>(null);
+  const [trustAnotherFor, setTrustAnotherFor] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [linkCopied, setLinkCopied] = React.useState(false);
+
+  // Optional offline server copy (publication) state.
+  const [offlineExpanded, setOfflineExpanded] = React.useState(
+    defaultOfflineExpanded,
+  );
   const [visibility, setVisibility] = React.useState<Visibility>("restricted");
-  const [emails, setEmails] = React.useState<string[]>([]);
-  const [writePending, setWritePending] = React.useState<string[]>([]);
+  const [offlineEmails, setOfflineEmails] = React.useState<string[]>([]);
   const [status, setStatus] = React.useState<PublicationStatus | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  // Shared feedback inside the dialog (visible while modal is open).
   const [problem, setProblem] = React.useState<string | null>(null);
   const [notice, setNote] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(false);
-  // Key-trust ceremony state (EX-03/EX-04): an invite link to hand out, and
-  // the pending offers this host is holding.
-  const [invite, setInvite] = React.useState<{
-    email: string;
-    message: string;
-  } | null>(null);
-  const [inviting, setInviting] = React.useState<string | null>(null);
-  const [copied, setCopied] = React.useState(false);
-  const [granting, setGranting] = React.useState<string | null>(null);
-  const [offers, setOffers] = React.useState<PasskeyOffer[] | null>(null);
-  const [approving, setApproving] = React.useState<string | null>(null);
-  /** Per-offer confirmations: the pair code was compared (or another
-   * verification was made) before "Trust this key" unlocks (EX-04/U-7). */
-  const [confirmed, setConfirmed] = React.useState<Record<string, boolean>>({});
-  /** Pairwise codes for the current offers, by credential id (EX-04). */
-  const [codes, setCodes] = React.useState<Record<string, string>>({});
-  const queryClient = useQueryClient();
-  const reading = React.useRef(0);
-  const readingOffers = React.useRef(0);
-  // This browser's pinned key for the host whose offers these are: one side
-  // of every pairwise code.
-  const pairedKey = usePairedHosts().hosts.find((h) => h.id === hostId)?.key;
-  const local = useLocalHost();
-  const localKey = useQuery({
-    queryKey: ["local-host-pair-code-key"],
+  const readingStatus = React.useRef(0);
+
+  // On LOCAL_HOST_ID, read the host descriptor and hosted server URL from `/api/status`.
+  const localStatus = useQuery({
+    queryKey: ["local-host-share-status"],
     queryFn: async () => {
-      const status = await localRequest<{ descriptor: string }>("/api/status");
-      return (await parseDescriptor(status.descriptor)).key;
+      const res = await localRequest<{ descriptor: string; server?: string }>(
+        "/api/status",
+      );
+      const parsed = await parseDescriptor(res.descriptor);
+      return {
+        descriptor: res.descriptor,
+        key: parsed.key,
+        server: res.server ?? null,
+      };
     },
     enabled:
       open && hostId === LOCAL_HOST_ID && local.local && local.authenticated,
+    retry: false,
   });
-  const myHostKey = hostId === LOCAL_HOST_ID ? localKey.data : pairedKey;
-  // The keys this host already trusts: an invite labels its key with the
-  // invitee's email, so a person's row can say whether they can type yet.
+
+  const myHostKey = hostId === LOCAL_HOST_ID ? localStatus.data?.key : pairedKey;
+  const myHostDescriptor =
+    hostId === LOCAL_HOST_ID
+      ? (localStatus.data?.descriptor ?? null)
+      : pairedKey
+        ? DESCRIPTOR_PREFIX + pairedKey
+        : null;
+  const shareOrigin =
+    hostId === LOCAL_HOST_ID
+      ? normalizeOrigin(localStatus.data?.server)
+      : window.location.origin;
+
   const access = useQuery({
     queryKey: ["host-access", hostId],
     queryFn: () => hostControl.listAccess(hostId),
@@ -154,84 +247,401 @@ export function SessionShareDialog({
     staleTime: 30_000,
   });
 
+  const searchResults = useQuery({
+    queryKey: ["share-key-directory", hostId, local.local, debouncedSearch],
+    queryFn: () =>
+      fetchKeyDirectory(hostId, local.local, debouncedSearch.trim()),
+    enabled: open && debouncedSearch.trim().length > 0,
+    retry: false,
+  });
+
   const readStatus = React.useCallback(async () => {
-    const read = (reading.current += 1);
+    const read = (readingStatus.current += 1);
     try {
       const next = await hostControl.publicationStatus(hostId, sessionId);
-      if (read !== reading.current) return;
+      if (read !== readingStatus.current) return;
       setStatus(next);
+      if (next.state !== "private") {
+        setOfflineExpanded(true);
+      }
       setVisibility(next.audience?.visibility ?? "restricted");
-      setEmails(
+      setOfflineEmails(
         next.audience?.visibility === "restricted" ? next.audience.emails : [],
       );
-      setWritePending(
-        next.audience?.visibility === "restricted"
-          ? (next.audience.write_pending ?? [])
-          : [],
-      );
     } catch (err) {
-      if (read === reading.current) setProblem(hostProblem(err));
+      if (read === readingStatus.current) setProblem(hostProblem(err));
     }
   }, [hostId, sessionId]);
 
-  const readOffers = React.useCallback(async () => {
-    const read = (readingOffers.current += 1);
-    try {
-      const next = await hostControl.passkeyPending(hostId);
-      if (read !== readingOffers.current) return;
-      setOffers(next);
-    } catch {
-      // Not authorized for the ceremony (an older owner passkey lacks the
-      // cap): the section stays silent; the host's refusal is shown only
-      // when the owner acts.
-      if (read === readingOffers.current) setOffers(null);
-    }
-  }, [hostId]);
-
-  // Derive the pairwise code for every vouched offer (EX-04): this host's
-  // pinned key and the vouching host's key, both public. The colleague's own
-  // UI derives the same words from the same two keys.
+  // Reset per-open state whenever the dialog opens.
   React.useEffect(() => {
-    if (!myHostKey || !offers) {
-      setCodes({});
+    if (!open) return;
+    setSearchQuery("");
+    setSearchOpen(false);
+    setDraftPeople([]);
+    setDirectoryByEmail({});
+    setLoadingEmail({});
+    setSelectedKeyByEmail({});
+    setDraftLevelByEmail({});
+    setConfirmedByKid({});
+    setCodesByKid({});
+    setTrustingEmail(null);
+    setUpdatingKid(null);
+    setTrustAnotherFor({});
+    setLinkCopied(false);
+    setOfflineExpanded(defaultOfflineExpanded);
+    setStatus(null);
+    setVisibility("restricted");
+    setOfflineEmails([]);
+    setProblem(null);
+    setNote(null);
+    void readStatus();
+    return () => {
+      readingStatus.current += 1;
+    };
+  }, [open, readStatus, defaultOfflineExpanded]);
+
+  React.useEffect(() => {
+    if (!linkCopied) return;
+    const timer = setTimeout(() => setLinkCopied(false), 2500);
+    return () => clearTimeout(timer);
+  }, [linkCopied]);
+
+  const activeAgentCreds = React.useMemo(
+    () =>
+      (access.data ?? []).filter((c) => c.kind === "agent" && !c.revoked),
+    [access.data],
+  );
+
+  const existingAgentLabels = React.useMemo(
+    () => new Set(activeAgentCreds.map((c) => c.label.trim().toLowerCase())),
+    [activeAgentCreds],
+  );
+
+  // Emails that already hold a read or write grant on THIS session.
+  const grantedEmails = React.useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const cred of activeAgentCreds) {
+      if (
+        hasSessionCap(cred, sessionId, "history.read") ||
+        hasSessionCap(cred, sessionId, "session.write")
+      ) {
+        const email = credentialEmail(cred.label);
+        if (email && !seen.has(email)) {
+          seen.add(email);
+          list.push(email);
+        }
+      }
+    }
+    return list;
+  }, [activeAgentCreds, sessionId]);
+
+  const peopleList = React.useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const email of draftPeople) {
+      if (!seen.has(email)) {
+        seen.add(email);
+        ordered.push(email);
+      }
+    }
+    for (const email of grantedEmails) {
+      if (!seen.has(email)) {
+        seen.add(email);
+        ordered.push(email);
+      }
+    }
+    return ordered;
+  }, [draftPeople, grantedEmails]);
+
+  const lookupPersonKeys = React.useCallback(
+    async (email: string) => {
+      const normalized = email.trim().toLowerCase();
+      setLoadingEmail((prev) => ({ ...prev, [normalized]: true }));
+      try {
+        const users = await fetchKeyDirectory(hostId, local.local, normalized);
+        const exact =
+          users.find((u) => u.email.trim().toLowerCase() === normalized) ??
+          null;
+        setDirectoryByEmail((prev) => ({ ...prev, [normalized]: exact }));
+      } catch (err) {
+        setProblem(hostProblem(err));
+      } finally {
+        setLoadingEmail((prev) => ({ ...prev, [normalized]: false }));
+      }
+    },
+    [hostId, local.local],
+  );
+
+  const addPerson = (email: string, directoryEntry?: KeyDirectoryUser) => {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return;
+    setProblem(null);
+    setNote(null);
+    setSearchQuery("");
+    setSearchOpen(false);
+    setDraftPeople((prev) =>
+      prev.includes(normalized) ? prev : [normalized, ...prev],
+    );
+    if (directoryEntry) {
+      setDirectoryByEmail((prev) => ({
+        ...prev,
+        [normalized]: directoryEntry,
+      }));
+    } else if (!(normalized in directoryByEmail)) {
+      void lookupPersonKeys(normalized);
+    }
+  };
+
+  const dismissDraft = (email: string) => {
+    setDraftPeople((prev) => prev.filter((e) => e !== email));
+    setTrustAnotherFor((prev) => {
+      const next = { ...prev };
+      delete next[email];
+      return next;
+    });
+  };
+
+  const matchedAgentCreds = React.useCallback(
+    (email: string): AccessCredential[] => {
+      const normalized = email.trim().toLowerCase();
+      const dirKids = new Set(
+        (directoryByEmail[normalized]?.keys ?? []).map((k) => k.kid),
+      );
+      const result: AccessCredential[] = [];
+      const seen = new Set<string>();
+      for (const cred of activeAgentCreds) {
+        if (
+          credentialEmail(cred.label) === normalized ||
+          dirKids.has(cred.kid)
+        ) {
+          if (!seen.has(cred.kid)) {
+            seen.add(cred.kid);
+            result.push(cred);
+          }
+        }
+      }
+      return result;
+    },
+    [activeAgentCreds, directoryByEmail],
+  );
+
+  // Derive 6-word safety codes for any visible untrusted published ES256 keys.
+  const keysNeedingCodes = React.useMemo(() => {
+    const keys: PublishedBrowserKey[] = [];
+    const seen = new Set<string>();
+    for (const email of peopleList) {
+      const entry = directoryByEmail[email];
+      if (!entry) continue;
+      for (const key of newestEs256Keys(entry.keys)) {
+        if (!seen.has(key.kid)) {
+          seen.add(key.kid);
+          keys.push(key);
+        }
+      }
+    }
+    return keys;
+  }, [peopleList, directoryByEmail]);
+
+  React.useEffect(() => {
+    if (!myHostKey || keysNeedingCodes.length === 0) {
+      setCodesByKid({});
       return;
     }
     let stopped = false;
     void (async () => {
       const next: Record<string, string> = {};
-      for (const offer of offers) {
-        if (offer.vouch_host_key) {
-          next[offer.cred_id] = await pairCode(myHostKey, offer.vouch_host_key);
-        }
+      for (const key of keysNeedingCodes) {
+        next[key.kid] = await shareCode(myHostKey, key.public_key);
       }
-      if (!stopped) setCodes(next);
+      if (!stopped) setCodesByKid(next);
     })();
     return () => {
       stopped = true;
     };
-  }, [myHostKey, offers]);
+  }, [myHostKey, keysNeedingCodes]);
 
-  React.useEffect(() => {
-    if (!open) return;
-    setStatus(null);
-    setVisibility("restricted");
-    setEmails([]);
-    setWritePending([]);
+  const grantExistingKey = async (
+    email: string,
+    kid: string,
+    level: AccessLevel,
+  ) => {
+    if (updatingKid || trustingEmail) return;
+    setUpdatingKid(kid);
     setProblem(null);
     setNote(null);
-    setInvite(null);
-    setCopied(false);
-    setOffers(null);
-    setConfirmed({});
-    void readStatus();
-    void readOffers();
-    return () => {
-      reading.current += 1;
-      readingOffers.current += 1;
-    };
-  }, [open, readStatus, readOffers]);
+    const caps =
+      level === "write" ? ["history.read", "session.write"] : ["history.read"];
+    try {
+      await hostControl.addGrant(sessionId, kid, caps, hostId);
+      await queryClient.invalidateQueries({
+        queryKey: ["host-access", hostId],
+      });
+      setDraftPeople((prev) => prev.filter((e) => e !== email));
+      setNote(
+        level === "write"
+          ? `${email} can now read and type into this session.`
+          : `${email} can now read this session privately.`,
+      );
+    } catch (err) {
+      setProblem(hostProblem(err));
+    } finally {
+      setUpdatingKid(null);
+    }
+  };
 
-  const run = async (
+  const changeSessionLevel = async (
+    email: string,
+    cred: AccessCredential,
+    target: AccessLevel,
+  ) => {
+    if (updatingKid || trustingEmail) return;
+    const currentlyWrite = hasSessionCap(cred, sessionId, "session.write");
+    const currentlyRead = hasSessionCap(cred, sessionId, "history.read");
+    if (target === "write" && currentlyWrite && currentlyRead) return;
+    if (target === "read" && !currentlyWrite && currentlyRead) return;
+    setUpdatingKid(cred.kid);
+    setProblem(null);
+    setNote(null);
+    try {
+      if (target === "write") {
+        await hostControl.addGrant(
+          sessionId,
+          cred.kid,
+          ["history.read", "session.write"],
+          hostId,
+        );
+        setNote(`${email} can now type into this session.`);
+      } else {
+        if (!currentlyRead) {
+          await hostControl.addGrant(
+            sessionId,
+            cred.kid,
+            ["history.read"],
+            hostId,
+          );
+        }
+        if (currentlyWrite) {
+          await hostControl.removeGrant(
+            sessionId,
+            cred.kid,
+            ["session.write"],
+            hostId,
+          );
+        }
+        setNote(`${email} is now private read-only on this session.`);
+      }
+      await queryClient.invalidateQueries({
+        queryKey: ["host-access", hostId],
+      });
+    } catch (err) {
+      setProblem(hostProblem(err));
+    } finally {
+      setUpdatingKid(null);
+    }
+  };
+
+  const removeSessionAccess = async (email: string, cred: AccessCredential) => {
+    if (updatingKid || trustingEmail) return;
+    const caps: string[] = [];
+    if (
+      cred.grants.some(
+        (g) => g.cap === "history.read" && g.session === sessionId,
+      )
+    ) {
+      caps.push("history.read");
+    }
+    if (
+      cred.grants.some(
+        (g) => g.cap === "session.write" && g.session === sessionId,
+      )
+    ) {
+      caps.push("session.write");
+    }
+    if (caps.length === 0) return;
+    setUpdatingKid(cred.kid);
+    setProblem(null);
+    setNote(null);
+    try {
+      await hostControl.removeGrant(sessionId, cred.kid, caps, hostId);
+      await queryClient.invalidateQueries({
+        queryKey: ["host-access", hostId],
+      });
+      setNote(`Removed ${email}’s private access to this session.`);
+    } catch (err) {
+      setProblem(hostProblem(err));
+    } finally {
+      setUpdatingKid(null);
+    }
+  };
+
+  const trustAndAllow = async (
+    email: string,
+    key: PublishedBrowserKey,
+    level: AccessLevel,
+  ) => {
+    if (trustingEmail || updatingKid) return;
+    setTrustingEmail(email);
+    setProblem(null);
+    setNote(null);
+    const grants =
+      level === "write"
+        ? [`history.read:${sessionId}`, `session.write:${sessionId}`]
+        : [`history.read:${sessionId}`, "ceiling:session.write"];
+    const label = buildTrustLabel(email, key.label, existingAgentLabels);
+    try {
+      await hostControl.trustPublishedBrowser(hostId, {
+        kid: key.kid,
+        public_key: key.public_key,
+        label,
+        kind: "agent",
+        compared: true,
+        grants,
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["host-access", hostId],
+      });
+      setDraftPeople((prev) => prev.filter((e) => e !== email));
+      setConfirmedByKid((prev) => {
+        const next = { ...prev };
+        delete next[key.kid];
+        return next;
+      });
+      setTrustAnotherFor((prev) => {
+        const next = { ...prev };
+        delete next[email];
+        return next;
+      });
+      setNote(
+        level === "write"
+          ? `Trusted ${email} and allowed typing on this session.`
+          : `Trusted ${email} for private read access on this session.`,
+      );
+    } catch (err) {
+      setProblem(hostProblem(err));
+    } finally {
+      setTrustingEmail(null);
+    }
+  };
+
+  const copyShareLink = async () => {
+    if (!myHostDescriptor) return;
+    const link = buildSharedLink(shareOrigin, sessionId, myHostDescriptor, {
+      from: user?.email,
+      title,
+    });
+    setProblem(null);
+    try {
+      await navigator.clipboard.writeText(link);
+      setLinkCopied(true);
+      setNote("Share link copied.");
+    } catch {
+      setProblem("Could not copy the share link.");
+    }
+  };
+
+  const runPublication = async (
     change: () => Promise<PublicationState>,
     note?: string,
   ) => {
@@ -241,11 +651,8 @@ export function SessionShareDialog({
       await change();
       queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      // Show what the host now holds, not what was asked for.
       setStatus(null);
       await readStatus();
-      // A toast would land in the aria-hidden app background while this modal
-      // is open: the notice belongs in the dialog, where the user is looking.
       setNote(note ?? null);
     } catch (err) {
       setProblem(hostProblem(err));
@@ -254,13 +661,10 @@ export function SessionShareDialog({
     }
   };
 
-  const state = status?.state ?? null;
-  const unpublished = state === "private";
-
   const copyReadOnlyLink = async () => {
     const url = new URL(
       `/sessions/${encodeURIComponent(sessionId)}`,
-      window.location.origin,
+      shareOrigin,
     );
     setProblem(null);
     setNote(null);
@@ -271,134 +675,20 @@ export function SessionShareDialog({
       setProblem("Could not copy the read-only link.");
     }
   };
-  // Only a colleague's (agent) key can be trusted from here; the host refuses
-  // owner keys over a channel. Your own devices are approved on the host.
-  const agentOffers = (offers ?? []).filter((o) => o.kind === "agent");
-  const ownerOffers = (offers ?? []).filter((o) => o.kind !== "agent");
 
-  /** Create the enrollment invite for one pending writer (EX-03): an agent
-   * key scoped to exactly this session — it may type here and read this
-   * history, nothing else — once the owner trusts it (EX-04). */
-  const sendInvite = async (email: string) => {
-    if (inviting) return;
-    setInviting(email);
-    setInvite(null);
-    setProblem(null);
-    setCopied(false);
-    // Inviting someone to type is the intent to let them write: they stay
-    // read-only until their key is trusted (EX-02).
-    setWritePending((prev) => (prev.includes(email) ? prev : [...prev, email]));
-    try {
-      const link = await hostControl.passkeyInvite(hostId, email, [
-        `session.write:${sessionId}`,
-        `history.read:${sessionId}`,
-      ]);
-      setInvite({ email, message: inviteMessage(title, link, user?.email) });
-    } catch (err) {
-      setProblem(hostProblem(err));
-    } finally {
-      setInviting(null);
-    }
-  };
+  const state = status?.state ?? null;
+  const unpublished = state === "private";
+  const showOfflineControls =
+    offlineExpanded || (state !== null && state !== "private");
 
-  const copyInvite = async () => {
-    if (!invite) return;
-    try {
-      await navigator.clipboard.writeText(invite.message);
-      setCopied(true);
-    } catch {
-      setProblem(
-        "Could not copy to the clipboard. Select the text and copy it.",
-      );
-    }
-  };
-
-  React.useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2500);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
-  /** Their key is already trusted here for another session: grant this one. */
-  const allowTyping = async (email: string, kid: string) => {
-    if (granting) return;
-    setGranting(email);
-    setProblem(null);
-    try {
-      await hostControl.addGrant(
-        sessionId,
-        kid,
-        ["history.read", "session.write"],
-        hostId,
-      );
-      await queryClient.invalidateQueries({
-        queryKey: ["host-access", hostId],
-      });
-      setNote(`${email} can now type into this session.`);
-    } catch (err) {
-      setProblem(hostProblem(err));
-    } finally {
-      setGranting(null);
-    }
-  };
-
-  /** Where one person stands on typing, from the keys this host holds. */
-  const typingState = (email: string) => {
-    // Only colleague (agent) keys: an owner device is never a person here.
-    const keys = (access.data ?? []).filter(
-      (c) =>
-        c.kind === "agent" &&
-        !c.revoked &&
-        c.label.trim().toLowerCase() === email,
-    );
-    const typingKeys = keys.filter((c) =>
-        c.grants.some(
-          (g) =>
-            g.cap === "session.write" &&
-            (g.session === sessionId || g.session === "*"),
-        ),
-    );
-    if (typingKeys.length) return { kind: "can-type" as const, keys: typingKeys };
-    // A label is a name, not an identity: grant from here only when it names
-    // exactly one key, and show which.
-    if (keys.length === 1)
-      return { kind: "trusted" as const, kid: keys[0].kid };
-    if (keys.length > 1) return { kind: "ambiguous" as const };
-    if (agentOffers.some((o) => o.label.trim().toLowerCase() === email))
-      return { kind: "offered" as const };
-    return { kind: "untrusted" as const };
-  };
-
-  /** Pick up keys that arrived since the dialog opened: new offers to
-   * confirm, and keys trusted elsewhere in the meantime. */
-  const refreshKeys = async () => {
-    await Promise.all([
-      readOffers(),
-      queryClient.invalidateQueries({ queryKey: ["host-access", hostId] }),
-    ]);
-  };
-
-  /** Approve one offered key: the HOST records the trust locally (PRI-001);
-   * this browser only carried the owner's decision to it. */
-  const approveOffer = async (credId: string) => {
-    if (approving) return;
-    setApproving(credId);
-    setProblem(null);
-    try {
-      await hostControl.passkeyApprove(hostId, credId);
-      setNote(
-        "Key trusted: it can now read and type into the sessions it was invited to.",
-      );
-      await Promise.all([
-        readOffers(),
-        queryClient.invalidateQueries({ queryKey: ["host-access", hostId] }),
-      ]);
-    } catch (err) {
-      setProblem(hostProblem(err));
-    } finally {
-      setApproving(null);
-    }
-  };
+  const typedEmail = searchQuery.trim().toLowerCase();
+  const suggestions = (searchResults.data ?? []).filter(
+    (u) => !peopleList.includes(u.email.trim().toLowerCase()),
+  );
+  const canAddTyped =
+    EMAIL_RE.test(typedEmail) &&
+    !peopleList.includes(typedEmail) &&
+    !suggestions.some((u) => u.email.trim().toLowerCase() === typedEmail);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -409,284 +699,683 @@ export function SessionShareDialog({
         <DialogHeader>
           <DialogTitle>Share session</DialogTitle>
           <DialogDescription id="share-desc">
-            Choose who can read “{title}” and who can type into it. Reading
-            shares a read-only copy on the server — readable while your host is
-            offline — and never lets anyone type. Typing needs a key your host
-            approved.
+            Share “{title}” privately from your host. Nothing is sent to the
+            server unless you also turn on the optional offline read-only copy
+            below.
           </DialogDescription>
         </DialogHeader>
 
-        {status?.error && (
-          <p className="text-sm text-destructive">{status.error}</p>
-        )}
-        <RadioGroup
-          value={visibility}
-          onValueChange={(v) => setVisibility(v as Visibility)}
-          aria-label="Visibility"
-          disabled={!status}
-        >
-          <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
-            <RadioGroupItem
-              value="organization"
-              id="share-org"
-              aria-label="Entire organization"
+        {/* Primary section: Private host-to-browser sharing */}
+        <section className="space-y-3" aria-label="Private sharing">
+          <div className="relative">
+            <Input
+              type="search"
+              value={searchQuery}
+              placeholder="Add teammate by email or name…"
+              aria-label="Add teammate"
+              autoComplete="off"
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSearchOpen(true);
+              }}
+              onFocus={() => setSearchOpen(true)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (suggestions.length > 0) {
+                    addPerson(suggestions[0].email, suggestions[0]);
+                  } else if (canAddTyped) {
+                    addPerson(typedEmail);
+                  }
+                } else if (e.key === "Escape") {
+                  setSearchOpen(false);
+                }
+              }}
             />
-            <span className="text-sm font-medium">🌐 Entire organization</span>
-          </label>
-          <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
-            <RadioGroupItem
-              value="restricted"
-              id="share-restricted"
-              aria-label="Specific people"
-            />
-            <span className="text-sm font-medium">🔒 Specific people</span>
-          </label>
-        </RadioGroup>
-        {status && visibility === "restricted" && (
-          <EmailAutocomplete
-            selected={emails}
-            onAdd={(e) => setEmails((prev) => [...prev, e])}
-            onRemove={(e) => {
-              setEmails((prev) => prev.filter((x) => x !== e));
-              setWritePending((prev) => prev.filter((x) => x !== e));
-            }}
-          />
-        )}
-        {status && visibility === "restricted" && emails.length > 0 && (
-          <ul className="space-y-2" aria-label="People">
-            {emails.map((email) => {
-              const typing = typingState(email);
-              return (
-                <li
-                  key={email}
-                  className="flex flex-wrap items-center gap-2 rounded-md border border-border p-2"
-                  data-testid={`person-${email}`}
-                >
-                  <span className="min-w-0 flex-1 break-all text-sm">
-                    {email}
-                  </span>
-                  {typing.kind === "can-type" ? (
-                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300">
-                      {typing.keys.map((key) => (
-                        <span key={key.kid} className="block break-all">
-                          This key only · {key.kid}
-                        </span>
-                      ))}
-                    </span>
-                  ) : typing.kind === "offered" ? (
-                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-700 dark:text-amber-300">
-                      Key offered · confirm it below
-                    </span>
-                  ) : (
-                    <>
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-700 dark:text-amber-300">
-                        {typing.kind === "trusted"
-                          ? `Read-only here · key ${typing.kid.slice(0, 8)}…`
-                          : typing.kind === "ambiguous"
-                            ? "Several keys carry this name · grant one under Advanced"
-                            : "Read-only · key not trusted"}
-                      </span>
-                      {typing.kind === "ambiguous" ? null : typing.kind ===
-                        "trusted" ? (
-                        <Button
-                          size="sm"
-                          disabled={granting !== null}
-                          onClick={() => void allowTyping(email, typing.kid)}
-                          title={`Grant typing to key ${typing.kid}`}
-                        >
-                          {granting === email ? "Allowing…" : "Allow typing"}
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          disabled={inviting !== null}
-                          onClick={() => void sendInvite(email)}
-                          aria-label={`Invite ${email} to type`}
-                        >
-                          {inviting === email
-                            ? "Creating invite…"
-                            : "Invite to type"}
-                        </Button>
-                      )}
-                    </>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {status &&
-          visibility === "restricted" &&
-          !invite &&
-          emails.some((e) => typingState(e).kind !== "can-type") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="self-start"
-              onClick={() => void refreshKeys()}
-            >
-              Check for new keys
-            </Button>
-          )}
-
-        {invite && (
-          <div
-            className="space-y-2 rounded-md border border-primary/40 bg-primary/5 p-3"
-            aria-label="Key invite"
-          >
-            <p className="text-sm font-medium">
-              Send this invite to {invite.email}
-            </p>
-            <p className="text-xs text-muted-foreground">
-              Over any channel you would talk to them on. When they create their
-              passkey, their key shows up here for you to confirm.
-            </p>
-            <textarea
-              readOnly
-              rows={4}
-              value={invite.message}
-              aria-label="Invite message"
-              className="w-full rounded-md border border-input bg-background p-2 text-xs"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" onClick={() => void copyInvite()}>
-                {copied ? "Copied ✓" : "Copy invite"}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void refreshKeys()}
+            {searchOpen && (suggestions.length > 0 || canAddTyped) && (
+              <ul
+                role="listbox"
+                aria-label="Matching teammates"
+                className="absolute z-10 mt-1 max-h-56 w-full overflow-y-auto rounded-lg border border-border bg-card p-1 shadow-xl animate-fade-in"
               >
-                Check for their key
-              </Button>
-              {copied && (
-                <span className="text-xs text-muted-foreground">
-                  Invite message and link copied to your clipboard.
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
-        {agentOffers.length > 0 && (
-          <div
-            className="rounded-md border border-border p-3"
-            aria-label="Key offers waiting for trust"
-          >
-            <p className="text-sm font-medium">
-              Keys waiting for your approval
-            </p>
-            <ul className="mt-2 space-y-2">
-              {agentOffers.map((offer) => {
-                const code = codes[offer.cred_id];
-                const canTrust =
-                  offer.trusted_host ||
-                  ((!offer.vouch_host_key || !!code) &&
-                    !!confirmed[offer.cred_id]);
-                return (
-                  <li
-                    key={offer.cred_id}
-                    className="flex flex-col gap-1 rounded-md border border-border p-2"
-                    data-testid={`offer-${offer.cred_id}`}
-                  >
-                    <div className="flex flex-wrap items-center gap-2 text-sm">
-                      <span className="font-medium break-all">
-                        {offer.label}
-                      </span>
-                      <code className="break-all rounded bg-muted px-1.5 py-0.5 text-xs">
-                        {offer.cred_id.slice(0, 16)}…
-                      </code>
-                      <span className="text-xs text-muted-foreground">
-                        {offer.kind} key ·{" "}
-                        {offer.grants.join(", ") || "no grants"}
-                      </span>
-                    </div>
-                    {code ? (
-                      <p
-                        data-testid={`pair-code-${offer.cred_id}`}
-                        className="text-sm"
+                {suggestions.map((person) => {
+                  const keyCount = newestEs256Keys(person.keys).length;
+                  return (
+                    <li key={person.email}>
+                      <button
+                        type="button"
+                        onClick={() => addPerson(person.email, person)}
+                        className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent"
                       >
-                        Pair code:{" "}
-                        <span className="rounded bg-muted px-1.5 py-0.5 font-medium">
-                          {code}
-                        </span>{" "}
-                        <span className="text-xs text-muted-foreground">
-                          — read it to them and compare, once, over any channel
-                          you would talk to them on.
+                        <span className="min-w-0">
+                          <span className="block truncate">{person.email}</span>
+                          {person.display_name && (
+                            <span className="block truncate text-xs text-muted-foreground">
+                              {person.display_name}
+                            </span>
+                          )}
                         </span>
-                      </p>
-                    ) : offer.vouch_host_key ? (
-                      <p className="text-xs text-muted-foreground">
-                        {localKey.isError
-                          ? "Pair code unavailable. Reconnect to your host and refresh the offers."
-                          : "Loading pair code…"}
-                      </p>
-                    ) : (
-                      <p className="text-xs text-amber-600 dark:text-amber-400">
-                        No pair code: their host did not vouch for this offer.
-                        Verify the key another way before trusting it.
-                      </p>
-                    )}
-                    {!offer.trusted_host && (
-                      <label className="flex items-center gap-2 text-xs">
-                        <input
-                          type="checkbox"
-                          checked={!!confirmed[offer.cred_id]}
-                          disabled={!!offer.vouch_host_key && !code}
-                          onChange={(event) =>
-                            setConfirmed((prev) => ({
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {keyCount === 0
+                            ? "No browser key yet"
+                            : keyCount === 1
+                              ? "Browser ready"
+                              : `${keyCount} browsers ready`}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+                {canAddTyped && (
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => addPerson(typedEmail)}
+                      className="flex w-full items-center gap-1 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-accent"
+                    >
+                      Add <span className="font-medium">{typedEmail}</span>
+                    </button>
+                  </li>
+                )}
+              </ul>
+            )}
+          </div>
+
+          {peopleList.length > 0 ? (
+            <ul className="space-y-2" aria-label="People with private access">
+              {peopleList.map((email) => {
+                const matched = matchedAgentCreds(email);
+                const granted = matched.filter(
+                  (c) =>
+                    hasSessionCap(c, sessionId, "history.read") ||
+                    hasSessionCap(c, sessionId, "session.write"),
+                );
+                const trustedNotGranted = matched.filter(
+                  (c) =>
+                    !hasSessionCap(c, sessionId, "history.read") &&
+                    !hasSessionCap(c, sessionId, "session.write"),
+                );
+                const dirEntry = directoryByEmail[email];
+                const publishedKeys = newestEs256Keys(dirEntry?.keys ?? []);
+                const enrolledKids = new Set(matched.map((c) => c.kid));
+                const untrustedPublished = publishedKeys.filter(
+                  (k) => !enrolledKids.has(k.kid),
+                );
+                const level: AccessLevel = draftLevelByEmail[email] ?? "read";
+                const showTrustAnother = !!trustAnotherFor[email];
+
+                // State A: Already granted on this session.
+                if (granted.length > 0 && !showTrustAnother) {
+                  return (
+                    <li
+                      key={email}
+                      data-testid={`person-${email}`}
+                      className="space-y-2 rounded-md border border-border p-2.5"
+                    >
+                      {granted.map((cred) => {
+                        const canWrite = hasSessionCap(
+                          cred,
+                          sessionId,
+                          "session.write",
+                        );
+                        const rowBusy = updatingKid === cred.kid;
+                        return (
+                          <div
+                            key={cred.kid}
+                            className="flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="break-all text-sm font-medium">
+                                {email}
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                {cred.label.trim().toLowerCase() !== email
+                                  ? `${cred.label} · key ${cred.kid.slice(0, 8)}…`
+                                  : `Direct from your host · key ${cred.kid.slice(0, 8)}…`}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <div
+                                role="group"
+                                aria-label={`Access level for ${email}`}
+                                className="inline-flex rounded-md border border-border p-0.5 text-xs"
+                              >
+                                <button
+                                  type="button"
+                                  disabled={rowBusy || updatingKid !== null}
+                                  aria-pressed={!canWrite}
+                                  onClick={() =>
+                                    void changeSessionLevel(email, cred, "read")
+                                  }
+                                  className={`rounded px-2 py-1 transition-colors ${
+                                    !canWrite
+                                      ? "bg-accent font-medium text-foreground"
+                                      : "text-muted-foreground hover:text-foreground"
+                                  }`}
+                                >
+                                  Private read
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy || updatingKid !== null}
+                                  aria-pressed={canWrite}
+                                  onClick={() =>
+                                    void changeSessionLevel(
+                                      email,
+                                      cred,
+                                      "write",
+                                    )
+                                  }
+                                  className={`rounded px-2 py-1 transition-colors ${
+                                    canWrite
+                                      ? "bg-accent font-medium text-foreground"
+                                      : "text-muted-foreground hover:text-foreground"
+                                  }`}
+                                >
+                                  Can type
+                                </button>
+                              </div>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={rowBusy || updatingKid !== null}
+                                aria-label={`Remove ${email}`}
+                                onClick={() =>
+                                  void removeSessionAccess(email, cred)
+                                }
+                              >
+                                Remove
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {untrustedPublished.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTrustAnotherFor((prev) => ({
                               ...prev,
-                              [offer.cred_id]: event.target.checked,
+                              [email]: true,
                             }))
                           }
-                          aria-label={`Confirm this key: ${offer.label}`}
-                        />
-                        {offer.vouch_host_key
-                          ? "We compared the pair code and it matched."
-                          : "I verified this key is really theirs another way."}
-                      </label>
-                    )}
-                    {offer.trusted_host && (
-                      <p className="text-xs text-muted-foreground">
-                        Their host already has a trusted key here: this offer
-                        inherits that verification.
-                      </p>
-                    )}
-                    <div>
-                      <Button
-                        size="sm"
-                        disabled={approving !== null || !canTrust}
-                        title={
-                          canTrust
-                            ? undefined
-                            : "Confirm the pair code (or another verification) first"
-                        }
-                        onClick={() => void approveOffer(offer.cred_id)}
+                          className="text-xs text-muted-foreground underline hover:text-foreground"
+                        >
+                          Trust another browser for {email}
+                        </button>
+                      )}
+                    </li>
+                  );
+                }
+
+                // State B: Already trusted on this host from a previous session — 1-click grant.
+                if (trustedNotGranted.length > 0 && !showTrustAnother) {
+                  const chosenKid =
+                    selectedKeyByEmail[email] &&
+                    trustedNotGranted.some(
+                      (c) => c.kid === selectedKeyByEmail[email],
+                    )
+                      ? selectedKeyByEmail[email]
+                      : trustedNotGranted[0].kid;
+                  const rowBusy = updatingKid === chosenKid;
+                  return (
+                    <li
+                      key={email}
+                      data-testid={`person-${email}`}
+                      className="space-y-2 rounded-md border border-border p-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-all text-sm font-medium">
+                            {email}
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            Trusted on your host · 1 click, no safety code
+                            needed
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => dismissDraft(email)}
+                          aria-label={`Dismiss ${email}`}
+                          className="text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      {trustedNotGranted.length > 1 && (
+                        <select
+                          aria-label={`Choose browser for ${email}`}
+                          value={chosenKid}
+                          onChange={(e) =>
+                            setSelectedKeyByEmail((prev) => ({
+                              ...prev,
+                              [email]: e.target.value,
+                            }))
+                          }
+                          className="block h-8 w-full rounded-md border border-input bg-card px-2 text-xs"
+                        >
+                          {trustedNotGranted.map((c) => (
+                            <option key={c.kid} value={c.kid}>
+                              {c.label} ({c.kid.slice(0, 8)}…)
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div
+                          role="group"
+                          aria-label={`Initial access for ${email}`}
+                          className="inline-flex rounded-md border border-border p-0.5 text-xs"
+                        >
+                          <button
+                            type="button"
+                            aria-pressed={level === "read"}
+                            onClick={() =>
+                              setDraftLevelByEmail((prev) => ({
+                                ...prev,
+                                [email]: "read",
+                              }))
+                            }
+                            className={`rounded px-2 py-1 transition-colors ${
+                              level === "read"
+                                ? "bg-accent font-medium text-foreground"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            Private read
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={level === "write"}
+                            onClick={() =>
+                              setDraftLevelByEmail((prev) => ({
+                                ...prev,
+                                [email]: "write",
+                              }))
+                            }
+                            className={`rounded px-2 py-1 transition-colors ${
+                              level === "write"
+                                ? "bg-accent font-medium text-foreground"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            Can type
+                          </button>
+                        </div>
+                        <Button
+                          size="sm"
+                          disabled={rowBusy || updatingKid !== null}
+                          onClick={() =>
+                            void grantExistingKey(email, chosenKid, level)
+                          }
+                        >
+                          {rowBusy ? "Allowing…" : "Allow"}
+                        </Button>
+                      </div>
+                      {untrustedPublished.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTrustAnotherFor((prev) => ({
+                              ...prev,
+                              [email]: true,
+                            }))
+                          }
+                          className="text-xs text-muted-foreground underline hover:text-foreground"
+                        >
+                          Or trust a different browser for {email}
+                        </button>
+                      )}
+                    </li>
+                  );
+                }
+
+                // State C: First-time trust (or trusting another browser) via 6-word safety code.
+                const candidateKeys = showTrustAnother
+                  ? untrustedPublished
+                  : publishedKeys;
+                const selectedKey =
+                  candidateKeys.find(
+                    (k) => k.kid === selectedKeyByEmail[email],
+                  ) ?? candidateKeys[0];
+                const isLookingUp = !!loadingEmail[email];
+                const code = selectedKey ? codesByKid[selectedKey.kid] : null;
+                const confirmed = selectedKey
+                  ? !!confirmedByKid[selectedKey.kid]
+                  : false;
+
+                return (
+                  <li
+                    key={email}
+                    data-testid={`person-${email}`}
+                    className="space-y-2.5 rounded-md border border-primary/40 bg-primary/5 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="break-all text-sm font-medium">
+                        {email}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => dismissDraft(email)}
+                        aria-label={`Dismiss ${email}`}
+                        className="text-xs text-muted-foreground hover:text-foreground"
                       >
-                        {approving === offer.cred_id
-                          ? "Trusting…"
-                          : "Trust this key"}
-                      </Button>
+                        Cancel
+                      </button>
                     </div>
+
+                    {isLookingUp ? (
+                      <p className="text-xs text-muted-foreground">
+                        Looking up browser key…
+                      </p>
+                    ) : selectedKey ? (
+                      <>
+                        {candidateKeys.length > 1 && (
+                          <select
+                            aria-label={`Choose browser for ${email}`}
+                            value={selectedKey.kid}
+                            onChange={(e) =>
+                              setSelectedKeyByEmail((prev) => ({
+                                ...prev,
+                                [email]: e.target.value,
+                              }))
+                            }
+                            className="block h-8 w-full rounded-md border border-input bg-card px-2 text-xs"
+                          >
+                            {candidateKeys.map((k) => (
+                              <option key={k.kid} value={k.kid}>
+                                {k.label} ({k.kid.slice(0, 8)}…)
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-muted-foreground">
+                            Browser: {selectedKey.label}
+                          </span>
+                          <div
+                            role="group"
+                            aria-label={`Initial access for ${email}`}
+                            className="inline-flex rounded-md border border-border bg-card p-0.5"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={level === "read"}
+                              onClick={() =>
+                                setDraftLevelByEmail((prev) => ({
+                                  ...prev,
+                                  [email]: "read",
+                                }))
+                              }
+                              className={`rounded px-2 py-1 transition-colors ${
+                                level === "read"
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground hover:text-foreground"
+                              }`}
+                            >
+                              Private read
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={level === "write"}
+                              onClick={() =>
+                                setDraftLevelByEmail((prev) => ({
+                                  ...prev,
+                                  [email]: "write",
+                                }))
+                              }
+                              className={`rounded px-2 py-1 transition-colors ${
+                                level === "write"
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground hover:text-foreground"
+                              }`}
+                            >
+                              Can type
+                            </button>
+                          </div>
+                        </div>
+
+                        {code ? (
+                          <div className="space-y-1.5 rounded-md border border-border bg-card p-2.5">
+                            <p className="text-xs font-medium text-muted-foreground">
+                              First-time safety code
+                            </p>
+                            <code
+                              data-testid={`share-code-${selectedKey.kid}`}
+                              className="block rounded bg-muted px-2.5 py-1.5 text-sm font-semibold tracking-wide"
+                            >
+                              {code}
+                            </code>
+                            <p className="text-xs text-muted-foreground">
+                              Compare these 6 words with {email} once (they see
+                              the same code when they open the share link).
+                              Future shares with them take 1 click.
+                            </p>
+                          </div>
+                        ) : localStatus.isError ? (
+                          <p className="text-xs text-destructive">
+                            Safety code unavailable. Reconnect to your host and
+                            try again.
+                          </p>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            Loading safety code…
+                          </p>
+                        )}
+
+                        <label className="flex items-center gap-2 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={confirmed}
+                            disabled={!code}
+                            onChange={(e) =>
+                              setConfirmedByKid((prev) => ({
+                                ...prev,
+                                [selectedKey.kid]: e.target.checked,
+                              }))
+                            }
+                            aria-label={`Confirm safety code for ${email}`}
+                          />
+                          We compared this safety code and it matched.
+                        </label>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            disabled={
+                              !code || !confirmed || trustingEmail !== null
+                            }
+                            onClick={() =>
+                              void trustAndAllow(email, selectedKey, level)
+                            }
+                          >
+                            {trustingEmail === email
+                              ? "Trusting…"
+                              : "Trust & allow"}
+                          </Button>
+                          {hostId !== LOCAL_HOST_ID && (
+                            <span className="text-xs text-muted-foreground">
+                              Your host will ask for your passkey once to trust
+                              this browser.
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="space-y-2 text-xs text-muted-foreground">
+                        <p>
+                          {email} has not enabled private sharing on their
+                          browser yet. Send them the share link below — they’ll
+                          be asked once to publish their browser key — then
+                          click Refresh.
+                        </p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void lookupPersonKeys(email)}
+                        >
+                          Refresh
+                        </Button>
+                      </div>
+                    )}
                   </li>
                 );
               })}
             </ul>
-          </div>
-        )}
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              No one else has private access to this session yet. Search for a
+              teammate above to share directly from your host.
+            </p>
+          )}
 
-        {ownerOffers.length > 0 && (
-          <p className="text-xs text-muted-foreground">
-            {ownerOffers.length === 1
-              ? `Your device “${ownerOffers[0].label}” is waiting for approval.`
-              : `${ownerOffers.length} of your devices are waiting for approval.`}{" "}
-            Approve your own devices in{" "}
-            <Link to="/settings" className="underline">
-              Settings → Access
-            </Link>{" "}
-            on the computer that runs your host.
-          </p>
-        )}
+          {myHostDescriptor && (
+            <div className="space-y-1.5 pt-1">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void copyShareLink()}
+              >
+                {linkCopied ? "Link copied" : "Copy share link"}
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Opens privately on your host while online, or falls back to the
+                offline copy if enabled.
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Secondary section: Optional offline server copy (read-only) */}
+        <section
+          className="space-y-3 rounded-lg border border-border p-3"
+          aria-label="Offline server copy"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={showOfflineControls}
+                disabled={state !== null && state !== "private"}
+                onChange={(e) => setOfflineExpanded(e.target.checked)}
+                aria-label="Offline server copy (read-only)"
+              />
+              <span>
+                <span className="block text-sm font-medium">
+                  Offline server copy (read-only)
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  Optional. Uploads a read-only copy to the server so chosen
+                  people can read it while your host is offline, and never lets
+                  anyone type.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          {showOfflineControls && (
+            <div className="space-y-3 border-t border-border pt-3">
+              {status?.error && (
+                <p className="text-sm text-destructive">{status.error}</p>
+              )}
+
+              <RadioGroup
+                value={visibility}
+                onValueChange={(v) => setVisibility(v as Visibility)}
+                aria-label="Offline copy visibility"
+                disabled={!status}
+              >
+                <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-2.5">
+                  <RadioGroupItem
+                    value="organization"
+                    id="share-org"
+                    aria-label="Entire organization"
+                  />
+                  <span className="text-sm font-medium">
+                    Entire organization
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-2.5">
+                  <RadioGroupItem
+                    value="restricted"
+                    id="share-restricted"
+                    aria-label="Specific people"
+                  />
+                  <span className="text-sm font-medium">Specific people</span>
+                </label>
+              </RadioGroup>
+
+              {status && visibility === "restricted" && (
+                <EmailAutocomplete
+                  selected={offlineEmails}
+                  onAdd={(e) => setOfflineEmails((prev) => [...prev, e])}
+                  onRemove={(e) =>
+                    setOfflineEmails((prev) => prev.filter((x) => x !== e))
+                  }
+                />
+              )}
+
+              <div className="space-y-2">
+                {state && state !== "private" && (
+                  <p className="text-xs text-muted-foreground">
+                    <span data-publication-state>{STATE_LABEL[state]}</span>
+                    {status &&
+                      ` · ${status.published} published, ${status.pending} waiting`}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {(state === "shared" || state === "syncing") &&
+                    !local.local && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="mr-auto"
+                        onClick={() => void copyReadOnlyLink()}
+                      >
+                        Copy read-only link
+                      </Button>
+                    )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || !status || unpublished}
+                    onClick={() =>
+                      void runPublication(() =>
+                        hostControl.unsharePublication(hostId, sessionId),
+                      )
+                    }
+                  >
+                    Stop sharing
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={busy || !status}
+                    onClick={() =>
+                      void runPublication(
+                        () =>
+                          hostControl.sharePublication(
+                            hostId,
+                            sessionId,
+                            visibility === "organization"
+                              ? { visibility: "organization" }
+                              : {
+                                  visibility: "restricted",
+                                  emails: offlineEmails,
+                                },
+                          ),
+                        "Offline read-only copy updated. Server copies never let anyone type.",
+                      )
+                    }
+                  >
+                    {busy ? "Sending…" : unpublished ? "Publish" : "Save"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
 
         {problem && (
           <p role="alert" className="text-sm text-destructive">
@@ -699,61 +1388,9 @@ export function SessionShareDialog({
           </p>
         )}
 
-        {(state === "shared" || state === "syncing") && !local.local && (
-          <Button
-            variant="outline"
-            className="self-start"
-            onClick={() => void copyReadOnlyLink()}
-          >
-            Copy read-only link
-          </Button>
-        )}
-
-        <DialogFooter className="items-center">
-          {state && state !== "private" && (
-            <span className="mr-auto text-xs text-muted-foreground">
-              <span data-publication-state>{STATE_LABEL[state]}</span>
-              {status &&
-                ` · ${status.published} published, ${status.pending} waiting`}
-            </span>
-          )}
+        <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Close
-          </Button>
-          <Button
-            variant="outline"
-            disabled={busy || !status || unpublished}
-            onClick={() =>
-              run(() => hostControl.unsharePublication(hostId, sessionId))
-            }
-          >
-            Stop sharing
-          </Button>
-          <Button
-            disabled={busy || !status}
-            onClick={() =>
-              run(
-                () =>
-                  hostControl.sharePublication(
-                    hostId,
-                    sessionId,
-                    visibility === "organization"
-                      ? { visibility: "organization" }
-                      : {
-                          visibility: "restricted",
-                          emails,
-                          ...(writePending.length
-                            ? { write_pending: writePending }
-                            : {}),
-                        },
-                  ),
-                writePending.length
-                  ? "Shared: they can read now. The people you invited to type stay read-only until you trust their key."
-                  : "Shared read-only: they can read it now, but can't type into it until you trust their key.",
-              )
-            }
-          >
-            {busy ? "Sending…" : unpublished ? "Share read-only" : "Save"}
           </Button>
         </DialogFooter>
 
