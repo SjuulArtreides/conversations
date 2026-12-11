@@ -1168,16 +1168,12 @@ function SessionTabs({
       attention: [],
       share: null,
     };
-    const accentBorder = s.projectGroup
-      ? projectColorSpec(s.projectGroup.color).accentBorder
-      : null;
     return (
       <div
         key={s.id}
         className={cn(
-          "relative inline-flex max-w-[20rem] items-center rounded-md border-b-2 transition-colors cursor-grab active:cursor-grabbing",
+          "relative inline-flex max-w-[20rem] items-center rounded-md transition-colors cursor-grab active:cursor-grabbing",
           singleRow && "md:shrink-0",
-          accentBorder ?? "border-transparent",
           dropGroupKey === groupKeyOf(s) && "ring-1 ring-inset ring-ring",
           attention.length > 0 &&
             "bg-red-500/20 text-red-700 dark:text-red-100 ring-1 ring-inset ring-red-500/60",
@@ -1394,8 +1390,12 @@ function SessionTabs({
                         aria-label={`${isGroupCollapsed ? "Expand" : "Collapse"} ${group.name} group`}
                         title={`${group.name} (${bucket.items.length} active) — click to ${isGroupCollapsed ? "expand" : "collapse"}`}
                         onClick={() => toggleGroupCollapsed(key)}
-                        className="inline-flex h-7 max-w-32 items-center gap-1.5 pl-2 pr-1.5 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                        className="inline-flex h-7 max-w-40 items-center gap-1.5 pl-1.5 pr-1.5 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
                       >
+                        <Chevron
+                          open={!isGroupCollapsed}
+                          className="h-3 w-3 shrink-0 opacity-75"
+                        />
                         <ProjectDot color={group.color} className="size-1.5" />
                         <span className="truncate">{group.name}</span>
                         {group.hostLabel && (
@@ -1439,8 +1439,19 @@ function SessionTabs({
                         </svg>
                       </Link>
                     </div>
-                    {!isGroupCollapsed &&
-                      bucket.items.map(renderHorizontalTab)}
+                    {!isGroupCollapsed && (
+                      <div
+                        data-testid={`tab-group-items-${group.projectId}`}
+                        className={cn(
+                          "inline-flex items-center gap-1 border-t-2 pt-0.5",
+                          !singleRow && "flex-wrap",
+                          singleRow && "md:shrink-0",
+                          spec.accentBorder,
+                        )}
+                      >
+                        {bucket.items.map(renderHorizontalTab)}
+                      </div>
+                    )}
                   </React.Fragment>
                 );
               })}

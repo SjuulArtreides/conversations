@@ -5,7 +5,7 @@ export interface ProjectColorSpec {
   dot: string;
   pill: string;
   swatch: string;
-  /** Subtle colored border for grouped tabs (left rail / bottom horizontal bar). */
+  /** Subtle colored border for grouped tabs (left rail / top horizontal bar). */
   accentBorder: string;
   /** Compact Chrome-style pill for horizontal tab group headers. */
   groupPill: string;
