@@ -2002,12 +2002,21 @@ describe("PrivateSessionTabs project tab groups", () => {
       within(alphaPill).getByRole("link", { name: "Open project Alpha UI" }),
     ).toHaveAttribute("href", "/projects/private/host-a/proj-alpha");
 
+    // Expanded horizontal groups render a continuous top bar over their tabs instead of per-tab bottom borders.
+    const betaGroupItems = screen.getByTestId("tab-group-items-proj-beta");
+    expect(betaGroupItems).toHaveClass("border-t-2", "border-emerald-400/60");
+    const betaTabWrapper = within(betaGroupItems)
+      .getByRole("tab", { name: /RisingWave check/i })
+      .closest("[draggable]") as HTMLElement;
+    expect(betaTabWrapper).not.toHaveClass("border-b-2");
+
     // Clicking the pill collapses its horizontal tabs and shows the count.
     await userEvent.click(
       within(betaPill).getByRole("button", {
         name: "Collapse Beta Rollout group",
       }),
     );
+    expect(screen.queryByTestId("tab-group-items-proj-beta")).toBeNull();
     expect(screen.queryByRole("tab", { name: /RisingWave check/i })).toBeNull();
     expect(betaPill).toHaveTextContent("2");
 
