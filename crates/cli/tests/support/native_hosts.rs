@@ -553,6 +553,22 @@ impl NativeHost {
         self.sessions.push(session.to_owned());
     }
 
+    /// A wrapped shell session with a native agent command running inside it.
+    pub async fn start_zsh_session(&mut self, session: &str) {
+        let started = ask_host(
+            &self.runtime.join("host.sock"),
+            json!({"type": "start", "launch": {"id": session, "agent": "zsh", "cwd": self.work, "command": ["claude", "--session-id", session]}}),
+        );
+        assert_eq!(started["type"], "started", "{started}");
+        let transcript = self.stubs.join(format!("claude.stdin.{session}"));
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !transcript.exists() {
+            assert!(Instant::now() < deadline, "agent {session} never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.sessions.push(session.to_owned());
+    }
+
     /// After a host restart, make sure `session` has a running terminal: the
     /// host either starts it now or reports the one it already runs (resumed,
     /// or an agent child that outlived the old host). Which of these happened
@@ -599,6 +615,30 @@ impl NativeHost {
             .create(true)
             .append(true)
             .open(self.root.join(format!("mcp.{session}.log")))
+            .unwrap();
+        Mcp::start(command, log).await
+    }
+
+    /// A real Codex MCP inherited by an agent launched directly in this wrapped shell.
+    pub async fn mcp_codex(&self, session: &str) -> Mcp {
+        let mut command = self.command();
+        command
+            .args([
+                "--server",
+                &self.central,
+                "mcp",
+                "serve",
+                "--session",
+                session,
+                "--delivery",
+                "codex",
+            ])
+            .env("CONVERSATIONS_HOST_DIR", &self.runtime)
+            .env("CONVERSATIONS_WRAPPED", session);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(format!("mcp.codex.{session}.log")))
             .unwrap();
         Mcp::start(command, log).await
     }
@@ -717,9 +757,34 @@ impl Mcp {
 
     /// Call one tool: `Ok(structured result)` or `Err(tool error text)`.
     pub async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
-        let result = self
-            .rpc("tools/call", json!({"name": name, "arguments": arguments}))
-            .await?;
+        self.tool_with_meta(name, arguments, None).await
+    }
+
+    pub async fn codex_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        native: &str,
+    ) -> Result<Value, String> {
+        self.tool_with_meta(
+            name,
+            arguments,
+            Some(json!({"x-codex-turn-metadata": {"thread_id": native}})),
+        )
+        .await
+    }
+
+    async fn tool_with_meta(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        meta: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut params = json!({"name": name, "arguments": arguments});
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        let result = self.rpc("tools/call", params).await?;
         if result["isError"] == true {
             return Err(result["content"][0]["text"]
                 .as_str()

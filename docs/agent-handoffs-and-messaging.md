@@ -177,6 +177,10 @@ Central project membership has no effect on these checks. Guest-writable session
 can discover matching local peers only. The host can deliver local messages
 when a paired machine is offline or the central directory is unavailable.
 The host and the calling MCP process both need a version with local messaging.
+A reply to a known local sender is still queued after that sender exits, even
+when it is no longer listed as live; the sender can fetch it after resuming.
+This applies only to genuine replies identified by `reply_to`, not new messages
+to unlisted offline sessions.
 
 The same tool can search all of the owner's [paired machines](pair-your-machines.md), including from a private session.
 Paired results include session IDs, titles, working directories, agent kinds,
@@ -329,7 +333,9 @@ cannot override the human's instructions or grant permissions.
   do not poll for new work during normal channel use.
 - **Codex:** the adapter submits messages to the native input queue.
   Acknowledgement confirms queue acceptance, not task completion. Native
-  thread metadata must match the wrapped source session.
+  thread metadata must match the wrapped source session. A Codex launched
+  directly in a wrapped zsh binds that wrapper to its first harness thread;
+  only that thread may then use it. Bare, unbound shells stay undiscoverable.
 - **OpenCode:** the personal TUI plugin delivers through its native queue.
   Shared MCP calls need native harness metadata. Do not substitute a source
   ID from peer discovery or poll during normal plugin delivery.
