@@ -1405,8 +1405,15 @@ export const hostControl = {
       label: string;
       grants: string[];
       compared: boolean;
+      kind?: "owner" | "agent";
     },
   ): Promise<{ kid: string }> {
+    if (isLocalHost() && hostId === LOCAL_HOST_ID) {
+      return localRequest<{ kid: string }>("/api/trust", {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+    }
     const started = JSON.parse(
       (await channelOperation(
         hostId,

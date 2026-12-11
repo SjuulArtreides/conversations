@@ -1253,6 +1253,8 @@ pub struct BrowserTrust {
     pub label: String,
     pub grants: Vec<String>,
     pub compared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]
