@@ -4421,6 +4421,26 @@ impl Store {
             .unwrap_or_else(|| "absent".to_owned()))
     }
 
+    /// Look up an existing same-machine handoff record without reserving one.
+    pub fn handoff_get(&self, source: &str, idem: &str) -> Result<Option<HandoffRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT child, agent, brief_sha256, state, error FROM agent_handoffs WHERE source_session = ?1 AND idem = ?2",
+                params![source, idem],
+                |r| {
+                    Ok(HandoffRow {
+                        child: r.get(0)?,
+                        agent: r.get(1)?,
+                        brief_sha256: r.get(2)?,
+                        state: r.get(3)?,
+                        error: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Reserve (or find) a same-machine handoff. `Ok(Err(row))` = this source and
     /// key were used before: the recorded child and state.
     pub fn handoff_reserve(

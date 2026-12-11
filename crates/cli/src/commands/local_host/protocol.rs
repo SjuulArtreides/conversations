@@ -469,6 +469,10 @@ pub enum ClientMessage {
         model: Option<String>,
         #[serde(default)]
         variant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inherit_project: bool,
     },
     EndHandoff {
         source: String,
@@ -668,6 +672,8 @@ pub enum ServerMessage {
         session_id: String,
         state: String,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
     },
     Status {
         backend: Backend,
@@ -676,6 +682,10 @@ pub enum ServerMessage {
         /// started. Hosts that predate `start-agent` omit it.
         #[serde(default)]
         in_place_sessions: bool,
+        /// This host honours `inherit_project` / `project_id` on
+        /// [`ClientMessage::Handoff`]. Older hosts omit it.
+        #[serde(default)]
+        handoff_projects: bool,
     },
     /// Answer to `ClientMessage::WebBootstrap`: the full one-time owner link,
     /// or `None` when this host is not serving the web UI (disabled, no shared

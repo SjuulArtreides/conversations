@@ -242,8 +242,11 @@ def main():
                         unconfigured = Mcp(cli, origin, session, mcp_log, native=natives[name], env=host.environment)
                         try:
                             catalog = unconfigured.request("tools/list", {})["result"]["tools"]
-                            assert len(catalog) == 6
-                            assert {tool["name"] for tool in catalog if tool.get("annotations", {}).get("readOnlyHint")} == {"sessions_list", "messages_status"}
+                            assert len(catalog) == 9
+                            assert {tool["name"] for tool in catalog if tool.get("annotations", {}).get("readOnlyHint")} == {
+                                "sessions_list", "messages_status",
+                                "project_sessions", "project_session_read", "project_session_search",
+                            }
                             assert unconfigured.tool("sessions_list")["sessions"] == []
                         finally:
                             unconfigured.close()
@@ -255,7 +258,10 @@ def main():
                 clients.append(bob)
                 listed = alice.request("tools/list", {})
                 assert {tool["name"] for tool in listed["result"]["tools"]} == {
-                    "sessions_list", "messages_send", "messages_receive", "messages_status", "sessions_handoff", "sessions_end"}
+                    "sessions_list", "messages_send", "messages_receive", "messages_status",
+                    "sessions_handoff", "sessions_end",
+                    "project_sessions", "project_session_read", "project_session_search",
+                }
                 peers = alice.tool("sessions_list")["sessions"]
                 # Auth-off central rows lack a person identity for discovery.
                 # Bob is visible through the local host; Eve only exists in central storage.

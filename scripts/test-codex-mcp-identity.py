@@ -105,6 +105,9 @@ def main():
                     ("messages_receive", {"acknowledge": []}),
                     ("messages_status", {"message_id": "pending"}),
                     ("sessions_end", {"session_id": other}),
+                    ("project_sessions", {}),
+                    ("project_session_read", {"session_id": other}),
+                    ("project_session_search", {"query": "hello"}),
                     ("sessions_handoff", {"brief": "review", "idempotency_key": "handoff", "agent": "claude", "model": "sonnet"})]
                 before = test.state()
                 for name, arguments in tools:
@@ -121,6 +124,9 @@ def main():
                     result = call(name, arguments, {"thread_id": native})
                     if name == "sessions_end":
                         assert result.get("isError"), "an unrelated session is not a handoff child"
+                        continue
+                    if name in ("project_session_read", "project_session_search"):
+                        assert result.get("isError"), "an unassigned session cannot read or search project transcripts"
                         continue
                     assert not result.get("isError"), result
                     if name == "sessions_handoff":
@@ -145,7 +151,7 @@ def main():
                     "_meta": {"x-codex-turn-metadata": {"thread_id": native}}})["result"]
                 assert wrong.get("isError"), wrong
                 fixed.tool("sessions_list")
-                print("PASS: all six tools reject foreign/missing/malformed Codex identity; local matching calls, model handoff, child-only end, stale binding and Claude identity checked")
+                print("PASS: all nine tools reject foreign/missing/malformed Codex identity; local matching calls, model handoff, child-only end, stale binding and Claude identity checked")
             finally:
                 for client in clients:
                     client.close()
