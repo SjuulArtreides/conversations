@@ -1631,7 +1631,12 @@ fn a_growing_transcript_is_followed_locally_while_central_is_down_and_leaves_onl
             Some("after share step7")
         );
         assert_eq!(central.texts(EVE, S).await, None);
-        assert_eq!(state(dir, S), State::Shared);
+        // The server can expose the transcript before the host records its ack.
+        eventually(
+            "the host to record the publication acknowledgment",
+            async || (state(dir, S) == State::Shared).then_some(()),
+        )
+        .await;
         assert_eq!(uploads(&central), Vec::<String>::new());
 
         // Stopping the publisher and the follower leaves the agent and history.
