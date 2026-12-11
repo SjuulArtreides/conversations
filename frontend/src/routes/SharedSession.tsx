@@ -224,9 +224,12 @@ export function SharedSession() {
         <p className="text-sm text-muted-foreground">
           Ask the sender to copy a fresh share link from their session.
         </p>
-        <Button asChild variant="outline" size="sm">
-          <Link to="/?scope=shared">Back to shared sessions</Link>
-        </Button>
+        <Link
+          to="/?scope=shared"
+          className="inline-block rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
+        >
+          Back to shared sessions
+        </Link>
       </div>
     );
   }
@@ -248,9 +251,12 @@ export function SharedSession() {
           Ask the sender to send the full share link so this browser can connect
           to their host directly.
         </p>
-        <Button asChild variant="outline" size="sm">
-          <Link to="/?scope=shared">Back to shared sessions</Link>
-        </Button>
+        <Link
+          to="/?scope=shared"
+          className="inline-block rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
+        >
+          Back to shared sessions
+        </Link>
       </div>
     );
   }
@@ -305,11 +311,12 @@ export function SharedSession() {
             This page will connect automatically once their host is back online.
           </p>
           {fallbackCopy.isSuccess && fallbackCopy.data && (
-            <Button asChild size="sm">
-              <Link to={`/sessions/${encodeURIComponent(id)}`}>
-                Read offline copy
-              </Link>
-            </Button>
+            <Link
+              to={`/sessions/${encodeURIComponent(id)}`}
+              className="inline-block rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+            >
+              Read offline copy
+            </Link>
           )}
         </div>
       )}
