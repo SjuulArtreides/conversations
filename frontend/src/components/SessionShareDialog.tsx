@@ -64,19 +64,35 @@ function credentialEmail(label: string): string {
   return trimmed;
 }
 
-function normalizeOrigin(serverUrl?: string | null): string {
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower === "::1" ||
+    lower === "[::1]" ||
+    lower === "127.0.0.1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)
+  );
+}
+
+/** Validate a hosted server URL reported by `/api/status` on the local host page.
+ * Returns `null` when missing, malformed, or loopback so we never hand out an
+ * unshareable `127.0.0.1` link. */
+function hostedShareOrigin(serverUrl?: string | null): string | null {
   const raw = serverUrl?.trim();
-  if (raw) {
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return parsed.origin;
-      }
-    } catch {
-      // Fall back to the current origin when the host did not report a valid URL.
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !isLoopbackHostname(parsed.hostname)
+    ) {
+      return parsed.origin;
     }
+  } catch {
+    // Ignore malformed server URLs.
   }
-  return window.location.origin;
+  return null;
 }
 
 async function fetchKeyDirectory(
@@ -100,14 +116,28 @@ function newestEs256Keys(keys: PublishedBrowserKey[]): PublishedBrowserKey[] {
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
+/** Colleague (`Kind::Agent`) grants are always scoped to an explicit session ID. */
 function hasSessionCap(
   cred: AccessCredential,
   sessionId: string,
   cap: "history.read" | "session.write",
 ): boolean {
-  return cred.grants.some(
-    (g) => g.cap === cap && (g.session === sessionId || g.session === "*"),
-  );
+  return cred.grants.some((g) => g.cap === cap && g.session === sessionId);
+}
+
+/** Strip control characters and clamp to `maxBytes` UTF-8 bytes without splitting a code point. */
+function sanitizeLabel(text: string, maxBytes: number): string {
+  const cleaned = text.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let result = "";
+  for (const ch of cleaned) {
+    const len = encoder.encode(ch).length;
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    result += ch;
+  }
+  return result.trim();
 }
 
 function buildTrustLabel(
@@ -115,16 +145,12 @@ function buildTrustLabel(
   browserLabel: string,
   existingAgentLabels: Set<string>,
 ): string {
-  const cleanEmail = email.trim().toLowerCase();
-  if (
-    cleanEmail.length >= 1 &&
-    cleanEmail.length <= 64 &&
-    !existingAgentLabels.has(cleanEmail)
-  ) {
+  const cleanEmail = sanitizeLabel(email.toLowerCase(), 64);
+  if (cleanEmail.length >= 1 && !existingAgentLabels.has(cleanEmail)) {
     return cleanEmail;
   }
-  const combined = `${cleanEmail}: ${browserLabel.trim() || "Browser"}`;
-  return combined.slice(0, 64);
+  const cleanBrowser = sanitizeLabel(browserLabel, 64) || "Browser";
+  return sanitizeLabel(`${cleanEmail}: ${cleanBrowser}`, 64) || "Colleague";
 }
 
 interface SessionShareDialogProps {
@@ -167,6 +193,7 @@ export function SessionShareDialog({
   // Private host-to-browser sharing state.
   const [searchQuery, setSearchQuery] = React.useState("");
   const [searchOpen, setSearchOpen] = React.useState(false);
+  const searchContainerRef = React.useRef<HTMLDivElement | null>(null);
   const debouncedSearch = useDebounce(searchQuery, 200);
   const [draftPeople, setDraftPeople] = React.useState<string[]>([]);
   const [directoryByEmail, setDirectoryByEmail] = React.useState<
@@ -174,6 +201,9 @@ export function SessionShareDialog({
   >({});
   const [loadingEmail, setLoadingEmail] = React.useState<
     Record<string, boolean>
+  >({});
+  const [lookupErrorByEmail, setLookupErrorByEmail] = React.useState<
+    Record<string, string | null>
   >({});
   const [selectedKeyByEmail, setSelectedKeyByEmail] = React.useState<
     Record<string, string>
@@ -206,7 +236,12 @@ export function SessionShareDialog({
   // Shared feedback inside the dialog (visible while modal is open).
   const [problem, setProblem] = React.useState<string | null>(null);
   const [notice, setNote] = React.useState<string | null>(null);
+
+  // Monotonic generation counters to prevent stale async completions across
+  // reopens, session/host switches, or repeated lookups.
+  const dialogGen = React.useRef(0);
   const readingStatus = React.useRef(0);
+  const lookupGenByEmail = React.useRef<Record<string, number>>({});
 
   // On LOCAL_HOST_ID, read the host descriptor and hosted server URL from `/api/status`.
   const localStatus = useQuery({
@@ -236,7 +271,7 @@ export function SessionShareDialog({
         : null;
   const shareOrigin =
     hostId === LOCAL_HOST_ID
-      ? normalizeOrigin(localStatus.data?.server)
+      ? hostedShareOrigin(localStatus.data?.server)
       : window.location.origin;
 
   const access = useQuery({
@@ -273,14 +308,17 @@ export function SessionShareDialog({
     }
   }, [hostId, sessionId]);
 
-  // Reset per-open state whenever the dialog opens.
+  // Reset per-open state whenever the dialog opens or switches host/session.
   React.useEffect(() => {
     if (!open) return;
+    dialogGen.current += 1;
+    lookupGenByEmail.current = {};
     setSearchQuery("");
     setSearchOpen(false);
     setDraftPeople([]);
     setDirectoryByEmail({});
     setLoadingEmail({});
+    setLookupErrorByEmail({});
     setSelectedKeyByEmail({});
     setDraftLevelByEmail({});
     setConfirmedByKid({});
@@ -291,21 +329,43 @@ export function SessionShareDialog({
     setLinkCopied(false);
     setOfflineExpanded(defaultOfflineExpanded);
     setStatus(null);
+    setBusy(false);
     setVisibility("restricted");
     setOfflineEmails([]);
     setProblem(null);
     setNote(null);
     void readStatus();
     return () => {
+      dialogGen.current += 1;
       readingStatus.current += 1;
     };
   }, [open, readStatus, defaultOfflineExpanded]);
+
+  // Close the teammate search dropdown on outside pointer clicks.
+  React.useEffect(() => {
+    if (!searchOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(event.target as Node)
+      ) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [searchOpen]);
 
   React.useEffect(() => {
     if (!linkCopied) return;
     const timer = setTimeout(() => setLinkCopied(false), 2500);
     return () => clearTimeout(timer);
   }, [linkCopied]);
+
+  const allEnrolledByKid = React.useMemo(
+    () => new Map((access.data ?? []).map((c) => [c.kid, c])),
+    [access.data],
+  );
 
   const activeAgentCreds = React.useMemo(
     () =>
@@ -358,17 +418,41 @@ export function SessionShareDialog({
   const lookupPersonKeys = React.useCallback(
     async (email: string) => {
       const normalized = email.trim().toLowerCase();
+      const openCycle = dialogGen.current;
+      const callGen = (lookupGenByEmail.current[normalized] ?? 0) + 1;
+      lookupGenByEmail.current[normalized] = callGen;
       setLoadingEmail((prev) => ({ ...prev, [normalized]: true }));
+      setLookupErrorByEmail((prev) => ({ ...prev, [normalized]: null }));
       try {
         const users = await fetchKeyDirectory(hostId, local.local, normalized);
+        if (
+          dialogGen.current !== openCycle ||
+          lookupGenByEmail.current[normalized] !== callGen
+        ) {
+          return;
+        }
         const exact =
           users.find((u) => u.email.trim().toLowerCase() === normalized) ??
           null;
         setDirectoryByEmail((prev) => ({ ...prev, [normalized]: exact }));
       } catch (err) {
-        setProblem(hostProblem(err));
+        if (
+          dialogGen.current !== openCycle ||
+          lookupGenByEmail.current[normalized] !== callGen
+        ) {
+          return;
+        }
+        setLookupErrorByEmail((prev) => ({
+          ...prev,
+          [normalized]: hostProblem(err),
+        }));
       } finally {
-        setLoadingEmail((prev) => ({ ...prev, [normalized]: false }));
+        if (
+          dialogGen.current === openCycle &&
+          lookupGenByEmail.current[normalized] === callGen
+        ) {
+          setLoadingEmail((prev) => ({ ...prev, [normalized]: false }));
+        }
       }
     },
     [hostId, local.local],
@@ -389,6 +473,7 @@ export function SessionShareDialog({
         ...prev,
         [normalized]: directoryEntry,
       }));
+      setLookupErrorByEmail((prev) => ({ ...prev, [normalized]: null }));
     } else if (!(normalized in directoryByEmail)) {
       void lookupPersonKeys(normalized);
     }
@@ -401,6 +486,11 @@ export function SessionShareDialog({
       delete next[email];
       return next;
     });
+  };
+
+  const openTrustAnother = (email: string) => {
+    setTrustAnotherFor((prev) => ({ ...prev, [email]: true }));
+    void lookupPersonKeys(email);
   };
 
   const matchedAgentCreds = React.useCallback(
@@ -427,7 +517,7 @@ export function SessionShareDialog({
     [activeAgentCreds, directoryByEmail],
   );
 
-  // Derive 6-word safety codes for any visible untrusted published ES256 keys.
+  // Derive 6-word safety codes for any visible published ES256 keys.
   const keysNeedingCodes = React.useMemo(() => {
     const keys: PublishedBrowserKey[] = [];
     const seen = new Set<string>();
@@ -435,25 +525,29 @@ export function SessionShareDialog({
       const entry = directoryByEmail[email];
       if (!entry) continue;
       for (const key of newestEs256Keys(entry.keys)) {
-        if (!seen.has(key.kid)) {
+        if (!allEnrolledByKid.has(key.kid) && !seen.has(key.kid)) {
           seen.add(key.kid);
           keys.push(key);
         }
       }
     }
     return keys;
-  }, [peopleList, directoryByEmail]);
+  }, [peopleList, directoryByEmail, allEnrolledByKid]);
 
   React.useEffect(() => {
+    setCodesByKid({});
     if (!myHostKey || keysNeedingCodes.length === 0) {
-      setCodesByKid({});
       return;
     }
     let stopped = false;
     void (async () => {
       const next: Record<string, string> = {};
       for (const key of keysNeedingCodes) {
-        next[key.kid] = await shareCode(myHostKey, key.public_key);
+        try {
+          next[key.kid] = await shareCode(myHostKey, key.public_key);
+        } catch {
+          // Skip malformed keys; Trust stays disabled without a code.
+        }
       }
       if (!stopped) setCodesByKid(next);
     })();
@@ -462,12 +556,15 @@ export function SessionShareDialog({
     };
   }, [myHostKey, keysNeedingCodes]);
 
+  const anyPrivateBusy = updatingKid !== null || trustingEmail !== null;
+
   const grantExistingKey = async (
     email: string,
     kid: string,
     level: AccessLevel,
   ) => {
-    if (updatingKid || trustingEmail) return;
+    if (anyPrivateBusy) return;
+    const openCycle = dialogGen.current;
     setUpdatingKid(kid);
     setProblem(null);
     setNote(null);
@@ -478,6 +575,7 @@ export function SessionShareDialog({
       await queryClient.invalidateQueries({
         queryKey: ["host-access", hostId],
       });
+      if (dialogGen.current !== openCycle) return;
       setDraftPeople((prev) => prev.filter((e) => e !== email));
       setNote(
         level === "write"
@@ -485,9 +583,9 @@ export function SessionShareDialog({
           : `${email} can now read this session privately.`,
       );
     } catch (err) {
-      setProblem(hostProblem(err));
+      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
     } finally {
-      setUpdatingKid(null);
+      if (dialogGen.current === openCycle) setUpdatingKid(null);
     }
   };
 
@@ -496,11 +594,12 @@ export function SessionShareDialog({
     cred: AccessCredential,
     target: AccessLevel,
   ) => {
-    if (updatingKid || trustingEmail) return;
+    if (anyPrivateBusy) return;
     const currentlyWrite = hasSessionCap(cred, sessionId, "session.write");
     const currentlyRead = hasSessionCap(cred, sessionId, "history.read");
     if (target === "write" && currentlyWrite && currentlyRead) return;
     if (target === "read" && !currentlyWrite && currentlyRead) return;
+    const openCycle = dialogGen.current;
     setUpdatingKid(cred.kid);
     setProblem(null);
     setNote(null);
@@ -512,7 +611,9 @@ export function SessionShareDialog({
           ["history.read", "session.write"],
           hostId,
         );
-        setNote(`${email} can now type into this session.`);
+        if (dialogGen.current === openCycle) {
+          setNote(`${email} can now type into this session.`);
+        }
       } else {
         if (!currentlyRead) {
           await hostControl.addGrant(
@@ -530,36 +631,31 @@ export function SessionShareDialog({
             hostId,
           );
         }
-        setNote(`${email} is now private read-only on this session.`);
+        if (dialogGen.current === openCycle) {
+          setNote(`${email} is now private read-only on this session.`);
+        }
       }
       await queryClient.invalidateQueries({
         queryKey: ["host-access", hostId],
       });
     } catch (err) {
-      setProblem(hostProblem(err));
+      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
     } finally {
-      setUpdatingKid(null);
+      if (dialogGen.current === openCycle) setUpdatingKid(null);
     }
   };
 
   const removeSessionAccess = async (email: string, cred: AccessCredential) => {
-    if (updatingKid || trustingEmail) return;
+    if (anyPrivateBusy) return;
     const caps: string[] = [];
-    if (
-      cred.grants.some(
-        (g) => g.cap === "history.read" && g.session === sessionId,
-      )
-    ) {
+    if (hasSessionCap(cred, sessionId, "history.read")) {
       caps.push("history.read");
     }
-    if (
-      cred.grants.some(
-        (g) => g.cap === "session.write" && g.session === sessionId,
-      )
-    ) {
+    if (hasSessionCap(cred, sessionId, "session.write")) {
       caps.push("session.write");
     }
     if (caps.length === 0) return;
+    const openCycle = dialogGen.current;
     setUpdatingKid(cred.kid);
     setProblem(null);
     setNote(null);
@@ -568,11 +664,13 @@ export function SessionShareDialog({
       await queryClient.invalidateQueries({
         queryKey: ["host-access", hostId],
       });
-      setNote(`Removed ${email}’s private access to this session.`);
+      if (dialogGen.current === openCycle) {
+        setNote(`Removed ${email}’s private access to this session.`);
+      }
     } catch (err) {
-      setProblem(hostProblem(err));
+      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
     } finally {
-      setUpdatingKid(null);
+      if (dialogGen.current === openCycle) setUpdatingKid(null);
     }
   };
 
@@ -581,7 +679,15 @@ export function SessionShareDialog({
     key: PublishedBrowserKey,
     level: AccessLevel,
   ) => {
-    if (trustingEmail || updatingKid) return;
+    if (
+      anyPrivateBusy ||
+      !myHostKey ||
+      !codesByKid[key.kid] ||
+      !confirmedByKid[key.kid]
+    ) {
+      return;
+    }
+    const openCycle = dialogGen.current;
     setTrustingEmail(email);
     setProblem(null);
     setNote(null);
@@ -602,6 +708,7 @@ export function SessionShareDialog({
       await queryClient.invalidateQueries({
         queryKey: ["host-access", hostId],
       });
+      if (dialogGen.current !== openCycle) return;
       setDraftPeople((prev) => prev.filter((e) => e !== email));
       setConfirmedByKid((prev) => {
         const next = { ...prev };
@@ -619,14 +726,14 @@ export function SessionShareDialog({
           : `Trusted ${email} for private read access on this session.`,
       );
     } catch (err) {
-      setProblem(hostProblem(err));
+      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
     } finally {
-      setTrustingEmail(null);
+      if (dialogGen.current === openCycle) setTrustingEmail(null);
     }
   };
 
   const copyShareLink = async () => {
-    if (!myHostDescriptor) return;
+    if (!myHostDescriptor || !shareOrigin) return;
     const link = buildSharedLink(shareOrigin, sessionId, myHostDescriptor, {
       from: user?.email,
       title,
@@ -645,23 +752,26 @@ export function SessionShareDialog({
     change: () => Promise<PublicationState>,
     note?: string,
   ) => {
+    const openCycle = dialogGen.current;
     setBusy(true);
     setProblem(null);
     try {
       await change();
       queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      if (dialogGen.current !== openCycle) return;
       setStatus(null);
       await readStatus();
-      setNote(note ?? null);
+      if (dialogGen.current === openCycle) setNote(note ?? null);
     } catch (err) {
-      setProblem(hostProblem(err));
+      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
     } finally {
-      setBusy(false);
+      if (dialogGen.current === openCycle) setBusy(false);
     }
   };
 
   const copyReadOnlyLink = async () => {
+    if (!shareOrigin) return;
     const url = new URL(
       `/sessions/${encodeURIComponent(sessionId)}`,
       shareOrigin,
@@ -689,12 +799,19 @@ export function SessionShareDialog({
     EMAIL_RE.test(typedEmail) &&
     !peopleList.includes(typedEmail) &&
     !suggestions.some((u) => u.email.trim().toLowerCase() === typedEmail);
+  const showDropdown = searchOpen && (suggestions.length > 0 || canAddTyped);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         aria-describedby="share-desc"
         className="max-h-[90dvh] overflow-y-auto"
+        onEscapeKeyDown={(e) => {
+          if (showDropdown) {
+            e.preventDefault();
+            setSearchOpen(false);
+          }
+        }}
       >
         <DialogHeader>
           <DialogTitle>Share session</DialogTitle>
@@ -707,10 +824,15 @@ export function SessionShareDialog({
 
         {/* Primary section: Private host-to-browser sharing */}
         <section className="space-y-3" aria-label="Private sharing">
-          <div className="relative">
+          <div className="relative" ref={searchContainerRef}>
             <Input
               type="search"
+              role="combobox"
+              aria-expanded={showDropdown}
+              aria-controls="share-teammate-suggestions"
+              aria-autocomplete="list"
               value={searchQuery}
+              disabled={access.isError}
               placeholder="Add teammate by email or name…"
               aria-label="Add teammate"
               autoComplete="off"
@@ -727,13 +849,16 @@ export function SessionShareDialog({
                   } else if (canAddTyped) {
                     addPerson(typedEmail);
                   }
-                } else if (e.key === "Escape") {
+                } else if (e.key === "Escape" && searchOpen) {
+                  e.preventDefault();
+                  e.stopPropagation();
                   setSearchOpen(false);
                 }
               }}
             />
-            {searchOpen && (suggestions.length > 0 || canAddTyped) && (
+            {showDropdown && (
               <ul
+                id="share-teammate-suggestions"
                 role="listbox"
                 aria-label="Matching teammates"
                 className="absolute z-10 mt-1 max-h-56 w-full overflow-y-auto rounded-lg border border-border bg-card p-1 shadow-xl animate-fade-in"
@@ -741,7 +866,11 @@ export function SessionShareDialog({
                 {suggestions.map((person) => {
                   const keyCount = newestEs256Keys(person.keys).length;
                   return (
-                    <li key={person.email}>
+                    <li
+                      key={person.email}
+                      role="option"
+                      aria-selected={false}
+                    >
                       <button
                         type="button"
                         onClick={() => addPerson(person.email, person)}
@@ -767,7 +896,7 @@ export function SessionShareDialog({
                   );
                 })}
                 {canAddTyped && (
-                  <li>
+                  <li role="option" aria-selected={false}>
                     <button
                       type="button"
                       onClick={() => addPerson(typedEmail)}
@@ -781,7 +910,34 @@ export function SessionShareDialog({
             )}
           </div>
 
-          {peopleList.length > 0 ? (
+          {searchResults.isError && debouncedSearch.trim().length > 0 && (
+            <p role="alert" className="text-xs text-destructive">
+              Could not search teammates: {hostProblem(searchResults.error)}
+            </p>
+          )}
+
+          {access.isPending ? (
+            <p role="status" className="text-xs text-muted-foreground">
+              Loading current host access…
+            </p>
+          ) : access.isError ? (
+            <div
+              role="alert"
+              className="space-y-1.5 rounded-md border border-border p-2.5 text-xs text-muted-foreground"
+            >
+              <p>
+                Could not load people with private access:{" "}
+                {hostProblem(access.error)}
+              </p>
+              <button
+                type="button"
+                className="underline hover:text-foreground"
+                onClick={() => void access.refetch()}
+              >
+                Retry
+              </button>
+            </div>
+          ) : peopleList.length > 0 ? (
             <ul className="space-y-2" aria-label="People with private access">
               {peopleList.map((email) => {
                 const matched = matchedAgentCreds(email);
@@ -797,9 +953,14 @@ export function SessionShareDialog({
                 );
                 const dirEntry = directoryByEmail[email];
                 const publishedKeys = newestEs256Keys(dirEntry?.keys ?? []);
-                const enrolledKids = new Set(matched.map((c) => c.kid));
                 const untrustedPublished = publishedKeys.filter(
-                  (k) => !enrolledKids.has(k.kid),
+                  (k) => !allEnrolledByKid.has(k.kid),
+                );
+                const enrolledOwnerKeys = publishedKeys.filter(
+                  (k) => allEnrolledByKid.get(k.kid)?.kind === "owner",
+                );
+                const revokedKeys = publishedKeys.filter(
+                  (k) => allEnrolledByKid.get(k.kid)?.revoked === true,
                 );
                 const level: AccessLevel = draftLevelByEmail[email] ?? "read";
                 const showTrustAnother = !!trustAnotherFor[email];
@@ -818,7 +979,10 @@ export function SessionShareDialog({
                           sessionId,
                           "session.write",
                         );
-                        const rowBusy = updatingKid === cred.kid;
+                        const suffix =
+                          granted.length > 1
+                            ? ` (${cred.kid.slice(0, 8)})`
+                            : "";
                         return (
                           <div
                             key={cred.kid}
@@ -837,12 +1001,12 @@ export function SessionShareDialog({
                             <div className="flex flex-wrap items-center gap-1.5">
                               <div
                                 role="group"
-                                aria-label={`Access level for ${email}`}
+                                aria-label={`Access level for ${email}${suffix}`}
                                 className="inline-flex rounded-md border border-border p-0.5 text-xs"
                               >
                                 <button
                                   type="button"
-                                  disabled={rowBusy || updatingKid !== null}
+                                  disabled={anyPrivateBusy}
                                   aria-pressed={!canWrite}
                                   onClick={() =>
                                     void changeSessionLevel(email, cred, "read")
@@ -857,7 +1021,7 @@ export function SessionShareDialog({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={rowBusy || updatingKid !== null}
+                                  disabled={anyPrivateBusy}
                                   aria-pressed={canWrite}
                                   onClick={() =>
                                     void changeSessionLevel(
@@ -878,8 +1042,8 @@ export function SessionShareDialog({
                               <Button
                                 size="sm"
                                 variant="ghost"
-                                disabled={rowBusy || updatingKid !== null}
-                                aria-label={`Remove ${email}`}
+                                disabled={anyPrivateBusy}
+                                aria-label={`Remove ${email}${suffix}`}
                                 onClick={() =>
                                   void removeSessionAccess(email, cred)
                                 }
@@ -890,34 +1054,48 @@ export function SessionShareDialog({
                           </div>
                         );
                       })}
-                      {untrustedPublished.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTrustAnotherFor((prev) => ({
-                              ...prev,
-                              [email]: true,
-                            }))
-                          }
-                          className="text-xs text-muted-foreground underline hover:text-foreground"
-                        >
-                          Trust another browser for {email}
-                        </button>
+                      {trustedNotGranted.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 text-xs">
+                          <span className="text-muted-foreground">
+                            Another trusted browser ({trustedNotGranted[0].label}
+                            {" · "}
+                            {trustedNotGranted[0].kid.slice(0, 8)}…) is not
+                            granted here.
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={anyPrivateBusy}
+                            onClick={() =>
+                              void grantExistingKey(
+                                email,
+                                trustedNotGranted[0].kid,
+                                "read",
+                              )
+                            }
+                          >
+                            Allow browser
+                          </Button>
+                        </div>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => openTrustAnother(email)}
+                        className="text-xs text-muted-foreground underline hover:text-foreground"
+                      >
+                        Trust another browser for {email}
+                      </button>
                     </li>
                   );
                 }
 
                 // State B: Already trusted on this host from a previous session — 1-click grant.
                 if (trustedNotGranted.length > 0 && !showTrustAnother) {
-                  const chosenKid =
-                    selectedKeyByEmail[email] &&
-                    trustedNotGranted.some(
+                  const chosenCred =
+                    trustedNotGranted.find(
                       (c) => c.kid === selectedKeyByEmail[email],
-                    )
-                      ? selectedKeyByEmail[email]
-                      : trustedNotGranted[0].kid;
-                  const rowBusy = updatingKid === chosenKid;
+                    ) ?? trustedNotGranted[0];
+                  const rowBusy = updatingKid === chosenCred.kid;
                   return (
                     <li
                       key={email}
@@ -930,8 +1108,9 @@ export function SessionShareDialog({
                             {email}
                           </p>
                           <p className="text-xs text-muted-foreground">
-                            Trusted on your host · 1 click, no safety code
-                            needed
+                            Trusted on your host ({chosenCred.label} · key{" "}
+                            {chosenCred.kid.slice(0, 8)}…) · 1 click, no safety
+                            code needed
                           </p>
                         </div>
                         <button
@@ -946,7 +1125,7 @@ export function SessionShareDialog({
                       {trustedNotGranted.length > 1 && (
                         <select
                           aria-label={`Choose browser for ${email}`}
-                          value={chosenKid}
+                          value={chosenCred.kid}
                           onChange={(e) =>
                             setSelectedKeyByEmail((prev) => ({
                               ...prev,
@@ -970,6 +1149,7 @@ export function SessionShareDialog({
                         >
                           <button
                             type="button"
+                            disabled={anyPrivateBusy}
                             aria-pressed={level === "read"}
                             onClick={() =>
                               setDraftLevelByEmail((prev) => ({
@@ -987,6 +1167,7 @@ export function SessionShareDialog({
                           </button>
                           <button
                             type="button"
+                            disabled={anyPrivateBusy}
                             aria-pressed={level === "write"}
                             onClick={() =>
                               setDraftLevelByEmail((prev) => ({
@@ -1005,45 +1186,40 @@ export function SessionShareDialog({
                         </div>
                         <Button
                           size="sm"
-                          disabled={rowBusy || updatingKid !== null}
+                          disabled={anyPrivateBusy}
                           onClick={() =>
-                            void grantExistingKey(email, chosenKid, level)
+                            void grantExistingKey(email, chosenCred.kid, level)
                           }
                         >
                           {rowBusy ? "Allowing…" : "Allow"}
                         </Button>
                       </div>
-                      {untrustedPublished.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTrustAnotherFor((prev) => ({
-                              ...prev,
-                              [email]: true,
-                            }))
-                          }
-                          className="text-xs text-muted-foreground underline hover:text-foreground"
-                        >
-                          Or trust a different browser for {email}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => openTrustAnother(email)}
+                        className="text-xs text-muted-foreground underline hover:text-foreground"
+                      >
+                        Or trust a different browser for {email}
+                      </button>
                     </li>
                   );
                 }
 
                 // State C: First-time trust (or trusting another browser) via 6-word safety code.
-                const candidateKeys = showTrustAnother
-                  ? untrustedPublished
-                  : publishedKeys;
                 const selectedKey =
-                  candidateKeys.find(
+                  untrustedPublished.find(
                     (k) => k.kid === selectedKeyByEmail[email],
-                  ) ?? candidateKeys[0];
+                  ) ?? untrustedPublished[0];
                 const isLookingUp = !!loadingEmail[email];
+                const lookupError = lookupErrorByEmail[email];
                 const code = selectedKey ? codesByKid[selectedKey.kid] : null;
                 const confirmed = selectedKey
                   ? !!confirmedByKid[selectedKey.kid]
                   : false;
+                const keyUnavailable =
+                  hostId === LOCAL_HOST_ID
+                    ? localStatus.isError
+                    : !myHostKey;
 
                 return (
                   <li
@@ -1069,9 +1245,20 @@ export function SessionShareDialog({
                       <p className="text-xs text-muted-foreground">
                         Looking up browser key…
                       </p>
+                    ) : lookupError ? (
+                      <div className="space-y-2 text-xs text-destructive">
+                        <p>Could not look up browser keys: {lookupError}</p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void lookupPersonKeys(email)}
+                        >
+                          Retry
+                        </Button>
+                      </div>
                     ) : selectedKey ? (
                       <>
-                        {candidateKeys.length > 1 && (
+                        {untrustedPublished.length > 1 && (
                           <select
                             aria-label={`Choose browser for ${email}`}
                             value={selectedKey.kid}
@@ -1083,7 +1270,7 @@ export function SessionShareDialog({
                             }
                             className="block h-8 w-full rounded-md border border-input bg-card px-2 text-xs"
                           >
-                            {candidateKeys.map((k) => (
+                            {untrustedPublished.map((k) => (
                               <option key={k.kid} value={k.kid}>
                                 {k.label} ({k.kid.slice(0, 8)}…)
                               </option>
@@ -1101,6 +1288,7 @@ export function SessionShareDialog({
                           >
                             <button
                               type="button"
+                              disabled={anyPrivateBusy}
                               aria-pressed={level === "read"}
                               onClick={() =>
                                 setDraftLevelByEmail((prev) => ({
@@ -1118,6 +1306,7 @@ export function SessionShareDialog({
                             </button>
                             <button
                               type="button"
+                              disabled={anyPrivateBusy}
                               aria-pressed={level === "write"}
                               onClick={() =>
                                 setDraftLevelByEmail((prev) => ({
@@ -1153,7 +1342,7 @@ export function SessionShareDialog({
                               Future shares with them take 1 click.
                             </p>
                           </div>
-                        ) : localStatus.isError ? (
+                        ) : keyUnavailable ? (
                           <p className="text-xs text-destructive">
                             Safety code unavailable. Reconnect to your host and
                             try again.
@@ -1168,7 +1357,7 @@ export function SessionShareDialog({
                           <input
                             type="checkbox"
                             checked={confirmed}
-                            disabled={!code}
+                            disabled={!code || anyPrivateBusy}
                             onChange={(e) =>
                               setConfirmedByKid((prev) => ({
                                 ...prev,
@@ -1183,9 +1372,7 @@ export function SessionShareDialog({
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
                             size="sm"
-                            disabled={
-                              !code || !confirmed || trustingEmail !== null
-                            }
+                            disabled={!code || !confirmed || anyPrivateBusy}
                             onClick={() =>
                               void trustAndAllow(email, selectedKey, level)
                             }
@@ -1202,13 +1389,33 @@ export function SessionShareDialog({
                           )}
                         </div>
                       </>
+                    ) : revokedKeys.length > 0 ? (
+                      <div className="space-y-2 text-xs text-muted-foreground">
+                        <p>
+                          {email}’s published browser key was previously revoked
+                          on this host and cannot be re-enrolled here. Ask them
+                          to publish a new browser key, then click Refresh.
+                        </p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void lookupPersonKeys(email)}
+                        >
+                          Refresh
+                        </Button>
+                      </div>
+                    ) : enrolledOwnerKeys.length > 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        {email}’s published browser key is already enrolled as
+                        an owner device on this host. Manage owner keys under
+                        Settings.
+                      </p>
                     ) : (
                       <div className="space-y-2 text-xs text-muted-foreground">
                         <p>
-                          {email} has not enabled private sharing on their
-                          browser yet. Send them the share link below — they’ll
-                          be asked once to publish their browser key — then
-                          click Refresh.
+                          {showTrustAnother
+                            ? `No additional published browser keys found for ${email}.`
+                            : `${email} has not enabled private sharing on their browser yet. Send them the share link below — they’ll be asked once to publish their browser key — then click Refresh.`}
                         </p>
                         <Button
                           size="sm"
@@ -1230,7 +1437,7 @@ export function SessionShareDialog({
             </p>
           )}
 
-          {myHostDescriptor && (
+          {myHostDescriptor && shareOrigin ? (
             <div className="space-y-1.5 pt-1">
               <Button
                 size="sm"
@@ -1244,7 +1451,12 @@ export function SessionShareDialog({
                 offline copy if enabled.
               </p>
             </div>
-          )}
+          ) : hostId === LOCAL_HOST_ID && myHostDescriptor && !shareOrigin ? (
+            <p className="text-xs text-muted-foreground">
+              Connect this host to a hosted Conversations server to copy a
+              shareable link.
+            </p>
+          ) : null}
         </section>
 
         {/* Secondary section: Optional offline server copy (read-only) */}
@@ -1327,7 +1539,8 @@ export function SessionShareDialog({
                 )}
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {(state === "shared" || state === "syncing") &&
-                    !local.local && (
+                    !local.local &&
+                    shareOrigin && (
                       <Button
                         size="sm"
                         variant="outline"

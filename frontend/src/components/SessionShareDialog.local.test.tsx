@@ -149,3 +149,42 @@ it("derives the 6-word safety code from local /api/status, trusts locally as age
     ),
   );
 });
+
+it("withholds Copy share link on local host when /api/status has no non-loopback server URL", async () => {
+  const owner = await makeTestHost();
+  vi.mocked(localRequest).mockImplementation((path: string) => {
+    if (path === "/api/status") {
+      return Promise.resolve({
+        descriptor: owner.descriptor,
+        server: "http://127.0.0.1:8088",
+      });
+    }
+    return Promise.resolve({ users: [] });
+  });
+  vi.mocked(hostControl.publicationStatus).mockResolvedValue({
+    state: "private",
+    rev: 0,
+    audience: null,
+    published: 0,
+    pending: 0,
+    error: null,
+  });
+  vi.mocked(hostControl.listAccess).mockResolvedValue([]);
+
+  renderWithProviders(
+    <SessionShareDialog
+      hostId={LOCAL_HOST_ID}
+      sessionId={SESSION}
+      title="Work"
+      open
+      onOpenChange={() => {}}
+    />,
+  );
+
+  expect(
+    await screen.findByText(/Connect this host to a hosted Conversations server/i),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Copy share link" }),
+  ).toBeNull();
+});

@@ -100,7 +100,9 @@ import {
   type PublicationStatus,
 } from "@/lib/hostControl";
 import { pairHost } from "@/lib/hostPairing";
+import { shareCode } from "@/lib/pairCode";
 import { makeTestHost } from "@/lib/testHost";
+import { buildSharedLink } from "./SharedSession";
 import { PrivateSessionList, PrivateSessionView } from "./PrivateSessions";
 
 const SESSION = "11111111-2222-3333-4444-555555555555";
@@ -216,6 +218,8 @@ const statusOf = (
 });
 
 let HOST: string;
+let HOST_KEY: string;
+let HOST_DESCRIPTOR: string;
 
 beforeEach(async () => {
   vi.mocked(hostControl.listAccess).mockRejectedValue(
@@ -234,6 +238,8 @@ beforeEach(async () => {
   const host = await makeTestHost();
   await pairHost(host.descriptor, "laptop");
   HOST = host.id;
+  HOST_KEY = host.key;
+  HOST_DESCRIPTOR = host.descriptor;
   rows = [];
   held = statusOf("private", null);
   vi.mocked(hostControl.publicationStatus).mockImplementation(async () => held);
@@ -617,10 +623,11 @@ describe("private session view", () => {
     await user.type(screen.getByLabelText("Add teammate"), "alice");
     await user.click(await screen.findByText("alice@example.com"));
 
-    // 6-word safety code is shown and trust stays disabled until confirmed.
+    // 6-word safety code matches shareCode(HOST_KEY, public_key) and trust stays disabled until confirmed.
+    const expectedCode = await shareCode(HOST_KEY, colleagueKey.public_key);
     expect(
       await screen.findByTestId(`share-code-${colleagueKey.kid}`),
-    ).toBeInTheDocument();
+    ).toHaveTextContent(expectedCode);
     const trustButton = screen.getByRole("button", { name: "Trust & allow" });
     expect(trustButton).toBeDisabled();
 
@@ -648,10 +655,174 @@ describe("private session view", () => {
       /Trusted alice@example\.com/i,
     );
 
-    // Single Copy share link button copies /shared/:id#host=chd1...
+    // Single Copy share link button copies exact /shared/:id#host=... URL.
     await user.click(screen.getByRole("button", { name: "Copy share link" }));
-    const copied = await navigator.clipboard.readText();
-    expect(copied).toContain(`/shared/${SESSION}#host=chd1.`);
+    expect(await navigator.clipboard.readText()).toBe(
+      buildSharedLink(window.location.origin, SESSION, HOST_DESCRIPTOR, {
+        title: "Fix the build",
+      }),
+    );
+  });
+
+  it("handles multiple keys, skips revoked/owner keys, keeps dialog open on Escape, and surfaces listAccess errors", async () => {
+    const key1 = {
+      kid: "1".repeat(43),
+      alg: "es256" as const,
+      public_key: "A".repeat(88),
+      label: "Chrome",
+      created_at: "2026-12-10T10:00:00Z",
+    };
+    const key2 = {
+      kid: "2".repeat(43),
+      alg: "es256" as const,
+      public_key: "B".repeat(88),
+      label: "Firefox",
+      created_at: "2026-12-09T10:00:00Z",
+    };
+    const revokedKey = {
+      kid: "R".repeat(43),
+      alg: "es256" as const,
+      public_key: "R".repeat(88),
+      label: "Old Safari",
+      created_at: "2026-12-08T10:00:00Z",
+    };
+    const ownerKey = {
+      kid: "O".repeat(43),
+      alg: "es256" as const,
+      public_key: "O".repeat(88),
+      label: "Owner Chrome",
+      created_at: "2026-12-08T10:00:00Z",
+    };
+    vi.mocked(hostControl.listAccess).mockResolvedValue([
+      {
+        kid: revokedKey.kid,
+        label: "revoked@example.com",
+        alg: "es256",
+        kind: "agent",
+        revoked: true,
+        grants: [],
+      },
+      {
+        kid: ownerKey.kid,
+        label: "owner@example.com",
+        alg: "es256",
+        kind: "owner",
+        revoked: false,
+        grants: [{ cap: "history.read", session: "*" }],
+      },
+    ]);
+    vi.mocked(api.userKeyDirectory).mockImplementation(async (q) => {
+      if (q.includes("multi")) {
+        return [
+          {
+            email: "multi@example.com",
+            display_name: "Multi",
+            keys: [
+              key2,
+              key1,
+              {
+                kid: "X".repeat(43),
+                alg: "ed25519" as unknown as "es256",
+                public_key: "X".repeat(44),
+                label: "Unsupported",
+                created_at: "2026-12-11T10:00:00Z",
+              },
+            ],
+          },
+        ];
+      }
+      if (q.includes("revoked")) {
+        return [
+          {
+            email: "revoked@example.com",
+            display_name: null,
+            keys: [revokedKey],
+          },
+        ];
+      }
+      if (q.includes("owner")) {
+        return [
+          {
+            email: "owner@example.com",
+            display_name: null,
+            keys: [ownerKey],
+          },
+        ];
+      }
+      return [];
+    });
+
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+
+    // Escape closes the search dropdown without dismissing the Share dialog.
+    const search = screen.getByLabelText("Add teammate");
+    await user.type(search, "multi");
+    expect(
+      await screen.findByRole("listbox", { name: "Matching teammates" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("listbox", { name: "Matching teammates" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "Share session" }),
+    ).toBeInTheDocument();
+
+    // Selecting multi@example.com filters out non-es256, defaults to newest (key1),
+    // and switching to key2 updates the safety code and resets confirmation.
+    await user.keyboard("{Enter}");
+    const code1 = await shareCode(HOST_KEY, key1.public_key);
+    const code2 = await shareCode(HOST_KEY, key2.public_key);
+    expect(
+      await screen.findByTestId(`share-code-${key1.kid}`),
+    ).toHaveTextContent(code1);
+    const confirm = screen.getByRole("checkbox", {
+      name: "Confirm safety code for multi@example.com",
+    });
+    await user.click(confirm);
+    expect(confirm).toBeChecked();
+    await user.selectOptions(
+      screen.getByLabelText("Choose browser for multi@example.com"),
+      key2.kid,
+    );
+    expect(
+      await screen.findByTestId(`share-code-${key2.kid}`),
+    ).toHaveTextContent(code2);
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Confirm safety code for multi@example.com",
+      }),
+    ).not.toBeChecked();
+
+    // Revoked and owner keys are never offered for fresh trust.
+    await user.type(search, "revoked@example.com{Enter}");
+    expect(
+      await screen.findByText(/previously revoked on this host/i),
+    ).toBeInTheDocument();
+    await user.type(search, "owner@example.com{Enter}");
+    expect(
+      await screen.findByText(/already enrolled as an owner device/i),
+    ).toBeInTheDocument();
+  });
+
+  it("shows an explicit error when hostControl.listAccess is refused instead of claiming no one has access", async () => {
+    // Default beforeEach mocks listAccess as refused.
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+    expect(
+      await screen.findByText(/Could not load people with private access/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/No one else has private access/i),
+    ).toBeNull();
+    expect(screen.getByLabelText("Add teammate")).toBeDisabled();
   });
 
   it("grants an already-trusted colleague in 1 click without safety codes, and toggles read/write or removes access", async () => {
