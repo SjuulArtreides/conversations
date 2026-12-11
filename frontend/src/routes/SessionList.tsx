@@ -13,6 +13,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { privateProjects } from "@/lib/privateProjects";
 import { hostControl, HostControlError, unlockAgain } from "@/lib/hostControl";
+import { usePairedHosts } from "@/lib/hostPairing";
 import { useSharedHosts } from "@/lib/sharedHosts";
 import { api } from "@/lib/api";
 import { useDebounce } from "@/lib/useDebounce";
@@ -67,7 +68,11 @@ export function SessionList() {
 
 function SessionCollection({ local }: { local: boolean }) {
   const collections = useHostCollections();
-  const savedSharedHosts = useSharedHosts();
+  const { hosts: pairedHosts } = usePairedHosts();
+  const pairedHostIds = new Set(pairedHosts.map((host) => host.id));
+  const savedSharedHosts = useSharedHosts().filter(
+    (host) => !pairedHostIds.has(host.id),
+  );
   const sharedHostQueries = useQueries({
     queries: (local ? [] : savedSharedHosts).map((host) => ({
       queryKey: ["shared-host-sessions", host.id] as const,
@@ -79,23 +84,23 @@ function SessionCollection({ local }: { local: boolean }) {
       retry: false,
     })),
   });
-  const sharedHostSessions = React.useMemo(
-    () =>
-      savedSharedHosts.flatMap((host, idx) =>
-        (sharedHostQueries[idx]?.data ?? []).map((entry) => ({
-          ...entry,
-          hostId: host.id,
-          hostLabel: host.ownerEmail || host.label,
-        })),
-      ),
-    [savedSharedHosts, sharedHostQueries],
+  const sharedHostSessions = savedSharedHosts.flatMap((host, idx) =>
+    (sharedHostQueries[idx]?.data ?? []).map((entry) => ({
+      ...entry,
+      hostId: host.id,
+      hostLabel: host.ownerEmail || host.label,
+    })),
+  );
+  const lockedSharedHosts = savedSharedHosts.filter(
+    (_host, idx) =>
+      sharedHostQueries[idx]?.error instanceof HostControlError &&
+      sharedHostQueries[idx]?.error.code === "locked",
   );
   const privateQuery = {
     data: collections.flatMap((collection) => collection.data),
-    isLoading:
-      collections.some((collection) => collection.isLoading) ||
-      sharedHostQueries.some((query) => query.isLoading),
+    isLoading: collections.some((collection) => collection.isLoading),
   };
+  const sharedLoading = sharedHostQueries.some((query) => query.isLoading);
   const [limit, setLimit] = React.useState(48);
   const [showEmpty, setShowEmpty] = React.useState(false);
   const [search, setSearch] = React.useState("");
@@ -137,16 +142,44 @@ function SessionCollection({ local }: { local: boolean }) {
   const all = local ? [] : (sessionsQuery.data ?? []);
   // Identity-relative tabs only make sense when we know who "me" is.
   const showTabs = !local && !!user;
-  const remoteSharedIds = new Set(all.map((session) => session.id));
-  const extraSharedCount = sharedHostSessions.filter(
+  const terms = debouncedSearch
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const matchesFilter = (entry: SessionEntry) =>
+    (!project || entry.cwd === project) &&
+    terms.every((term) =>
+      `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent} ${(entry.prs ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(term),
+    );
+  const isHiddenEmpty = (entry: SessionEntry) =>
+    !entry.running && entry.messages === 0 && entry.reopenable !== true;
+  const visibleSharedHostSessions = sharedHostSessions.filter(
+    (entry) =>
+      !local &&
+      matchesFilter(entry) &&
+      (showEmpty || terms.length > 0 || !isHiddenEmpty(entry)),
+  );
+  const remoteAllIds = new Set(all.map((session) => session.id));
+  const remoteSharedIds = new Set(
+    (user ? filterByScope(all, "shared", user.email) : []).map(
+      (session) => session.id,
+    ),
+  );
+  const extraAllSharedCount = visibleSharedHostSessions.filter(
+    (entry) => !remoteAllIds.has(entry.id),
+  ).length;
+  const extraSharedScopeCount = visibleSharedHostSessions.filter(
     (entry) => !remoteSharedIds.has(entry.id),
   ).length;
   const baseCounts = user ? scopeCounts(all, user.email) : null;
   const counts = baseCounts
     ? {
         ...baseCounts,
-        all: baseCounts.all + extraSharedCount,
-        shared: baseCounts.shared + extraSharedCount,
+        all: baseCounts.all + extraAllSharedCount,
+        shared: baseCounts.shared + extraSharedScopeCount,
       }
     : null;
   const visible = sortSessions(
@@ -182,18 +215,6 @@ function SessionCollection({ local }: { local: boolean }) {
         session: SessionEntry & { hostId: string; hostLabel: string };
       }
     | { source: "remote"; session: Summary };
-  const terms = debouncedSearch
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  const matchesFilter = (entry: SessionEntry) =>
-    (!project || entry.cwd === project) &&
-    terms.every((term) =>
-      `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent} ${(entry.prs ?? []).join(" ")}`
-        .toLowerCase()
-        .includes(term),
-    );
   const matchingPrivateItems = [
     ...privateQuery.data.filter(
       (entry) => (local || scope === "all") && matchesFilter(entry),
@@ -205,8 +226,6 @@ function SessionCollection({ local }: { local: boolean }) {
         matchesFilter(entry),
     ),
   ];
-  const isHiddenEmpty = (entry: SessionEntry) =>
-    !entry.running && entry.messages === 0 && entry.reopenable !== true;
   const privateItems =
     showEmpty || terms.length
       ? matchingPrivateItems
@@ -315,6 +334,11 @@ function SessionCollection({ local }: { local: boolean }) {
           collection={collection}
         />
       ))}
+      {!local &&
+        (scope === "all" || scope === "shared") &&
+        lockedSharedHosts.map((host) => (
+          <LockedSharedHostBanner key={host.id} host={host} />
+        ))}
 
       {showTabs && (
         <ScopeTabs scope={scope} counts={counts} onChange={setScope} />
@@ -345,12 +369,15 @@ function SessionCollection({ local }: { local: boolean }) {
         />
       )}
       {!hasResults &&
-        ((!local && sessionsQuery.isLoading) || privateQuery.isLoading) && (
+        ((!local && sessionsQuery.isLoading) ||
+          privateQuery.isLoading ||
+          ((scope === "all" || scope === "shared") && sharedLoading)) && (
           <Spinner label="Loading sessions…" />
         )}
       {!hasResults &&
         !(!local && sessionsQuery.isLoading) &&
-        !privateQuery.isLoading && (
+        !privateQuery.isLoading &&
+        !((scope === "all" || scope === "shared") && sharedLoading) && (
           <EmptyState
             title={isFiltering ? "No matching sessions" : hint.title}
             message={
@@ -412,6 +439,54 @@ function SessionCollection({ local }: { local: boolean }) {
           Show more sessions ({ranked.length - limit} remaining)
         </Button>
       )}
+    </div>
+  );
+}
+
+function LockedSharedHostBanner({
+  host,
+}: {
+  host: { id: string; label: string; ownerEmail?: string };
+}) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const name = host.ownerEmail || host.label;
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-3 text-sm"
+      data-testid={`locked-shared-host-${host.id}`}
+    >
+      <div className="min-w-0">
+        <p className="font-medium">Shared sessions from {name} are locked</p>
+        <p className="text-xs text-muted-foreground">
+          {error ?? "Unlock with your passkey to see private sessions from this host."}
+        </p>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setError(null);
+          void unlockAgain(host.id).then(
+            () => {
+              setBusy(false);
+              void queryClient.invalidateQueries({
+                queryKey: ["shared-host-sessions", host.id],
+              });
+            },
+            (err: Error) => {
+              setBusy(false);
+              setError(err.message);
+            },
+          );
+        }}
+      >
+        {busy ? "Unlocking…" : "Unlock"}
+      </Button>
     </div>
   );
 }

@@ -15,7 +15,11 @@ import {
   isPinned,
   setHostAuthMode,
 } from "@/lib/hostPairing";
-import { saveSharedHost, setSharedHostAuthMode } from "@/lib/sharedHosts";
+import {
+  saveSharedHost,
+  setSharedHostAuthMode,
+  sharedHost,
+} from "@/lib/sharedHosts";
 import { parseDescriptor, type PinnedHost } from "@/lib/hostStatements";
 import { pairCode } from "@/lib/pairCode";
 import { useLocalHost } from "@/lib/localHost";
@@ -147,7 +151,7 @@ export function HostLink() {
           : undefined,
       );
       if (invitation) {
-        if (!alreadyPaired) {
+        if (!alreadyPaired && !sharedHost(ceremony.host.id)) {
           await saveSharedHost(ceremony.descriptor, {
             ownerEmail: invitation.inviter,
             authMode: "passkey",
@@ -283,15 +287,15 @@ export function HostLink() {
                     setSharedHostAuthMode(ceremony.host.id, "passkey");
                   }
                   closePrivateChannels();
-                  navigate(invitation ? "/?scope=shared" : "/");
+                  navigate(
+                    invitation && !alreadyPaired ? "/?scope=shared" : "/",
+                  );
                 },
                 (error: Error) => {
                   const raw = error.message;
                   const pending =
                     invitation &&
-                    /no locally approved passkey|cancelled|not approved/i.test(
-                      raw,
-                    );
+                    /no locally approved passkey|not approved/i.test(raw);
                   setState({
                     kind: "error",
                     message: pending

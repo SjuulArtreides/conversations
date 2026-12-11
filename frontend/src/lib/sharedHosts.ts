@@ -5,6 +5,7 @@ import {
   type PinnedHost,
 } from "./hostStatements";
 import { clearHostNetwork } from "./hostNetwork";
+import { pairedHost } from "./hostPairing";
 
 /**
  * Colleagues' hosts pinned by opening a share link. Stored separately from
@@ -73,16 +74,20 @@ export async function saveSharedHost(
 ): Promise<SharedHost> {
   const pinned = await parseDescriptor(descriptor);
   const existing = sharedHost(pinned.id);
-  const ownerEmail = options.ownerEmail?.trim() || existing?.ownerEmail;
-  const fallbackLabel = ownerEmail
-    ? `${ownerEmail}'s host`
-    : (existing?.label ?? "Shared host");
-  const label = (options.label?.trim() || fallbackLabel).slice(0, 64);
+  // Preserve existing owner metadata and authMode on repeat visits so an
+  // untrusted URL fragment cannot spoof the label or downgrade passkey mode.
+  const ownerEmail = existing?.ownerEmail ?? (options.ownerEmail?.trim() || undefined);
+  const fallbackLabel = ownerEmail ? `${ownerEmail}'s host` : "Shared host";
+  const label = (
+    existing?.label ||
+    options.label?.trim() ||
+    fallbackLabel
+  ).slice(0, 64);
   const next: SharedHost = {
     ...pinned,
     label,
     ...(ownerEmail ? { ownerEmail } : {}),
-    authMode: options.authMode ?? existing?.authMode ?? "browser-key",
+    authMode: existing?.authMode ?? options.authMode ?? "browser-key",
     addedAt: existing?.addedAt ?? Date.now(),
   };
   const rest = read().filter((h) => h.id !== next.id);
@@ -100,7 +105,7 @@ export function setSharedHostAuthMode(
 }
 
 export function removeSharedHost(id: string) {
-  clearHostNetwork(id);
+  if (!pairedHost(id)) clearHostNetwork(id);
   const hosts = read().filter((h) => h.id !== id);
   write(hosts);
 }

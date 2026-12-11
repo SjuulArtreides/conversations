@@ -32,9 +32,13 @@ describe("defaultBrowserLabel", () => {
 describe("BrowserKeyPrompt", () => {
   const mutate = vi.fn();
 
-  beforeEach(() => {
+  beforeEach(async () => {
     localStorage.clear();
     vi.clearAllMocks();
+    const { pairHost } = await import("@/lib/hostPairing");
+    const { makeTestHost } = await import("@/lib/testHost");
+    const own = await makeTestHost();
+    await pairHost(own.descriptor, "Work Mac");
     vi.mocked(useAuth).mockReturnValue({
       user: {
         email: "robert@arrakis.tech",
@@ -79,7 +83,7 @@ describe("BrowserKeyPrompt", () => {
     expect(screen.queryByTestId("browser-key-prompt")).toBeNull();
     expect(
       localStorage.getItem("conversations.browser-key-prompt-dismissed"),
-    ).toBe("browser-kid-1");
+    ).toBe("robert@arrakis.tech:browser-kid-1");
   });
 
   it("suppresses the shell banner on /settings and /shared/* routes", () => {

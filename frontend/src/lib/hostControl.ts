@@ -649,8 +649,8 @@ async function probeChannel(
       setTimeout(() => resolve(null), PROBE_TIMEOUT_MS),
     );
     const result = await Promise.race([channel.settingsGet(), timeout]);
-    alive =
-      result !== null && (result as { status: string }).status === "executed";
+    const status = (result as { status?: string } | null)?.status;
+    alive = status === "executed" || status === "refused";
   } catch {
     alive = false;
   }

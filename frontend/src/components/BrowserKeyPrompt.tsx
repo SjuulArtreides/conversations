@@ -2,6 +2,7 @@ import * as React from "react";
 import { useLocation } from "react-router-dom";
 import { useAuth } from "@/lib/useAuth";
 import { useLocalHost } from "@/lib/localHost";
+import { usePairedHosts } from "@/lib/hostPairing";
 import { useBrowserPublication } from "@/lib/browserPublication";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -56,17 +57,21 @@ export function BrowserKeyPrompt({
 }) {
   const { user } = useAuth();
   const local = useLocalHost();
+  const { hosts: pairedHosts } = usePairedHosts();
   const { pathname } = useLocation();
   const { toast } = useToast();
+  // On `/` with no paired hosts, SessionList already renders the inline
+  // "Set up this browser" card with PublishBrowserFingerprint.
   const suppressed =
     !inline &&
-    SUPPRESSED_PREFIXES.some(
+    (SUPPRESSED_PREFIXES.some(
       (prefix) => pathname === prefix || pathname.startsWith(prefix),
-    );
+    ) ||
+      (pathname === "/" && pairedHosts.length === 0));
   const enabled = !local.local && !!user && !suppressed;
   const { key, registration, publish } = useBrowserPublication(enabled);
   const [label, setLabel] = React.useState(() => defaultBrowserLabel());
-  const [dismissedKid, setDismissedKid] = React.useState<string | null>(() => {
+  const [dismissedKey, setDismissedKey] = React.useState<string | null>(() => {
     try {
       return localStorage.getItem(DISMISSED_KEY);
     } catch {
@@ -77,15 +82,16 @@ export function BrowserKeyPrompt({
   if (!enabled) return null;
   if (!key.data) return null;
   if (registration.data !== false || publish.isSuccess) return null;
-  if (!inline && dismissedKid === key.data.kid) return null;
+  const accountScopedKey = `${user!.email}:${key.data.kid}`;
+  if (!inline && dismissedKey === accountScopedKey) return null;
 
   const dismiss = () => {
     try {
-      localStorage.setItem(DISMISSED_KEY, key.data!.kid);
+      localStorage.setItem(DISMISSED_KEY, accountScopedKey);
     } catch {
       // Ignore storage quota errors.
     }
-    setDismissedKid(key.data!.kid);
+    setDismissedKey(accountScopedKey);
   };
 
   const submit = (event: React.FormEvent) => {

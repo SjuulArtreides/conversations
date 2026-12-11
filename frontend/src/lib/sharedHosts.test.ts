@@ -41,4 +41,20 @@ describe("sharedHosts", () => {
     expect(sharedHost(colleague.id)).toBeNull();
     unpairHost(own.id);
   });
+
+  it("does not overwrite existing ownerEmail, label, or passkey authMode on repeat save", async () => {
+    const colleague = await makeTestHost();
+    await saveSharedHost(colleague.descriptor, {
+      ownerEmail: "sjuul@arrakis.tech",
+      authMode: "passkey",
+    });
+    const updated = await saveSharedHost(colleague.descriptor, {
+      ownerEmail: "spoofed@evil.example",
+      label: "Spoofed Host",
+      authMode: "browser-key",
+    });
+    expect(updated.ownerEmail).toBe("sjuul@arrakis.tech");
+    expect(updated.label).toBe("sjuul@arrakis.tech's host");
+    expect(updated.authMode).toBe("passkey");
+  });
 });
