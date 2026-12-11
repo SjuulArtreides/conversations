@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { ProjectDot } from "./ProjectColorPicker";
 
 interface ProjectAssignProps {
   sessionId: string;
@@ -235,13 +236,14 @@ export function ProjectAssign({
                 <button
                   type="button"
                   className={cn(
-                    "block w-full truncate px-3 py-1.5 text-left text-foreground transition-colors hover:bg-accent",
+                    "flex w-full items-center gap-2 truncate px-3 py-1.5 text-left text-foreground transition-colors hover:bg-accent",
                     p.id === selection && "bg-accent/60",
                   )}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => select(p.id)}
                 >
-                  {p.name}
+                  {p.color && <ProjectDot color={p.color} className="size-2" />}
+                  <span className="truncate">{p.name}</span>
                 </button>
               </li>
             ))}

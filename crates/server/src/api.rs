@@ -926,6 +926,9 @@ pub struct ProjectRequest {
     /// Optional free-text description. Absent or explicit `null` ⇒ `None`.
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional palette token. Absent or explicit `null` ⇒ `None`.
+    #[serde(default)]
+    pub color: Option<crate::store::ProjectColor>,
 }
 
 /// Request body for assigning (or, with `null`, clearing) a session's project.
@@ -1052,7 +1055,12 @@ async fn create_project(
 ) -> Result<(StatusCode, Json<crate::store::Project>)> {
     let project = state
         .repo
-        .create_project(viewer.as_deref(), &req.name, req.description.as_deref())
+        .create_project(
+            viewer.as_deref(),
+            &req.name,
+            req.description.as_deref(),
+            req.color,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
@@ -1085,7 +1093,7 @@ async fn update_project(
     authorize_owner(viewer.as_deref(), owner, "project")?;
     state
         .repo
-        .update_project(&id, &req.name, req.description.as_deref())
+        .update_project(&id, &req.name, req.description.as_deref(), req.color)
         .await?;
     match state.repo.get_project(viewer.as_deref(), &id).await? {
         Some(detail) => Ok(Json(detail.project)),

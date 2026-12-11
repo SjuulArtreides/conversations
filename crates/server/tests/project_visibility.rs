@@ -50,7 +50,7 @@ fn set(ids: &[&str]) -> HashSet<String> {
 
 async fn exercise(repo: Arc<dyn Repository>) {
     let repo = repo.as_ref();
-    let project = repo.create_project(None, "P", None).await.unwrap();
+    let project = repo.create_project(None, "P", None, None).await.unwrap();
 
     // Org-wide member.
     repo.upsert_session("u@x", None, None, &sample_session("pub"))

@@ -219,7 +219,7 @@ export const localHostChannel: PrivateChannel = {
     read(`${path(session)}/search?${query({ query: text, limit })}`),
   sessionsList: (after = null, limit = 50, running_only = false) =>
     read(
-      `/api/local/sessions?${query({ after, limit, readiness: true, terminal_fit: true, migration_status: true, ...(running_only ? { running_only } : {}) })}`,
+      `/api/local/sessions?${query({ after, limit, readiness: true, terminal_fit: true, migration_status: true, projects: true, ...(running_only ? { running_only } : {}) })}`,
     ),
   settingsGet: () => read("/api/local/settings"),
   subscribeTerminal: subscribe,
@@ -377,9 +377,31 @@ export const localHostChannel: PrivateChannel = {
           body: JSON.stringify({
             name: args.name,
             description: args.description,
+            ...(args.color != null ? { color: args.color } : {}),
           }),
         });
         return { ...done(), detail: JSON.stringify(result) };
+      }
+      case "projects.update": {
+        const result = await localRequest<unknown>(
+          `/api/projects/${encodeURIComponent(String(args.id))}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              name: args.name,
+              description: args.description ?? null,
+              color: args.color ?? null,
+            }),
+          },
+        );
+        return { ...done(), detail: JSON.stringify(result) };
+      }
+      case "projects.delete": {
+        await localRequest<void>(
+          `/api/projects/${encodeURIComponent(String(args.id))}`,
+          { method: "DELETE" },
+        );
+        return { ...done(), detail: JSON.stringify({ deleted: args.id }) };
       }
       case "session.project.get": {
         const result = await localRequest<{ project_id: string | null }>(

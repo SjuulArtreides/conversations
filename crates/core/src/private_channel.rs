@@ -40,12 +40,39 @@ pub struct SessionRenameArgs {
     pub title: String,
 }
 
+/// Host-owned project listing. Older browsers omit `colors` and strictly reject
+/// unknown keys on `Project`, so `color` is only returned when `colors: true`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsListArgs {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub colors: bool,
+}
 /// Host-owned project creation; never account-owned metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectCreateArgs {
     pub name: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::ProjectColor>,
+}
+/// Host-owned project update; replaces name, description and color.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdateArgs {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<crate::ProjectColor>,
+}
+/// Host-owned project deletion; unassigns member sessions without touching history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDeleteArgs {
+    pub id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +152,8 @@ pub struct SessionsListArgs {
     pub terminal_fit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migration_status: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projects: bool,
 }
 fn required_list_cursor<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -459,6 +488,10 @@ pub struct SessionEntry {
     /// because released peers decode the original directory strictly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_source: Option<PairedSessionSource>,
+    /// Host-local project membership, populated only when the caller opts in with
+    /// `projects: true` and holds owner-metadata authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

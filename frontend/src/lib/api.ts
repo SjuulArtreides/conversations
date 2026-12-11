@@ -28,6 +28,7 @@ import type {
   LiveSession,
   LiveShare,
   LlmModel,
+  ProjectColor,
   LlmStatus,
   PasswordResetLink,
   PrComment,
@@ -233,17 +234,28 @@ export const api = {
   projects: () =>
     request<{ projects: Project[] }>("/api/projects").then((r) => r.projects),
 
-  createProject: (name: string, description?: string) =>
+  createProject: (
+    name: string,
+    description?: string,
+    color?: ProjectColor | null,
+  ) =>
     request<Project>("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, description }),
+      body: JSON.stringify({
+        name,
+        description,
+        ...(color !== undefined ? { color } : {}),
+      }),
     }),
 
   getProject: (id: string) =>
     request<ProjectDetail>(`/api/projects/${enc(id)}`),
 
-  updateProject: (id: string, patch: { name: string; description?: string }) =>
+  updateProject: (
+    id: string,
+    patch: { name: string; description?: string; color?: ProjectColor | null },
+  ) =>
     request<Project>(`/api/projects/${enc(id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },

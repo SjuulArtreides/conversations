@@ -109,7 +109,7 @@ async fn exercise(repo: Arc<dyn Repository>) {
     let mallory = login(&app, "mallory@example.com").await;
 
     let project = repo
-        .create_project(Some("alice@example.com"), "shared", None)
+        .create_project(Some("alice@example.com"), "shared", None, None)
         .await
         .unwrap();
     upload(&repo, "alice-session", "alice@example.com").await;
@@ -460,7 +460,7 @@ async fn discovery_distinguishes_missing_foreign_ineligible_and_eligible_sources
     assert!(row(&peers, "child").is_some(), "{peers}");
 
     let project = repo
-        .create_project(Some("alice@example.com"), "fixture", None)
+        .create_project(Some("alice@example.com"), "fixture", None, None)
         .await
         .unwrap();
     sqlx::query("INSERT INTO agent_handoffs(session_id,source_session_id,project_id,agent,brief,idempotency_key,status,created_at) VALUES ('child','source',?,'claude','test','key','failed',CURRENT_TIMESTAMP)")

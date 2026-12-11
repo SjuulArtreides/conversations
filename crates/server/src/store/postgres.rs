@@ -22,8 +22,8 @@ use super::publication::SourceContext;
 use super::session::SessionBackend;
 use super::{
     validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, LiveSession, LiveShare,
-    LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectCount,
-    ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
+    LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectColor,
+    ProjectCount, ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
     SessionPrWithStatus, SessionSummary, StoredPrComment, StoredRepoLink, StoredSession,
     StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED, LIVE_STATUS_GRADUATED,
     LIVE_STATUS_LIVE, USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION, VISIBILITY_RESTRICTED,
@@ -1317,18 +1317,20 @@ impl Repository for PostgresRepo {
         owner_email: Option<&str>,
         name: &str,
         description: Option<&str>,
+        color: Option<ProjectColor>,
     ) -> Result<Project> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
         sqlx::query(
             r#"
-            INSERT INTO projects (id, name, description, owner_email, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO projects (id, name, description, color, owner_email, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(&id)
         .bind(name)
         .bind(description)
+        .bind(color.map(ProjectColor::as_str))
         .bind(owner_email)
         .bind(now)
         .bind(now)
@@ -1339,6 +1341,7 @@ impl Repository for PostgresRepo {
             id,
             name: name.to_string(),
             description: description.map(str::to_string),
+            color,
             owner_email: owner_email.map(str::to_string),
             session_count: 0,
             created_at: now,
@@ -1356,7 +1359,7 @@ impl Repository for PostgresRepo {
         };
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
             FROM projects p
@@ -1381,7 +1384,7 @@ impl Repository for PostgresRepo {
         };
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
             FROM projects p WHERE p.id = $1
@@ -1446,14 +1449,21 @@ impl Repository for PostgresRepo {
         Ok(row.map(|r| r.get::<Option<String>, _>("owner_email")))
     }
 
-    async fn update_project(&self, id: &str, name: &str, description: Option<&str>) -> Result<()> {
-        // `description` is always set to the provided value (passing `None`
-        // clears it) — the edit form always sends both fields.
+    async fn update_project(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+    ) -> Result<()> {
+        // `description` and `color` are always set to the provided values (passing `None`
+        // clears them) — the edit form always sends all fields.
         let res = sqlx::query(
-            "UPDATE projects SET name = $1, description = $2, updated_at = $3 WHERE id = $4",
+            "UPDATE projects SET name = $1, description = $2, color = $3, updated_at = $4 WHERE id = $5",
         )
         .bind(name)
         .bind(description)
+        .bind(color.map(ProjectColor::as_str))
         .bind(Utc::now())
         .bind(id)
         .execute(&self.pool)
@@ -2920,6 +2930,10 @@ fn project_from_row(row: &PgRow) -> Project {
         id: row.get("id"),
         name: row.get("name"),
         description: row.get("description"),
+        color: row
+            .get::<Option<String>, _>("color")
+            .as_deref()
+            .and_then(ProjectColor::parse),
         owner_email: row.get("owner_email"),
         session_count: row.get::<i64, _>("session_count") as usize,
         created_at: row.get("created_at"),
