@@ -15,6 +15,7 @@ import {
   isPinned,
   setHostAuthMode,
 } from "@/lib/hostPairing";
+import { saveSharedHost, setSharedHostAuthMode } from "@/lib/sharedHosts";
 import { parseDescriptor, type PinnedHost } from "@/lib/hostStatements";
 import { pairCode } from "@/lib/pairCode";
 import { useLocalHost } from "@/lib/localHost";
@@ -145,7 +146,16 @@ export function HostLink() {
             }
           : undefined,
       );
-      if (!alreadyPaired) await pairHost(ceremony.descriptor, "My host");
+      if (invitation) {
+        if (!alreadyPaired) {
+          await saveSharedHost(ceremony.descriptor, {
+            ownerEmail: invitation.inviter,
+            authMode: "passkey",
+          });
+        }
+      } else if (!alreadyPaired) {
+        await pairHost(ceremony.descriptor, "My host");
+      }
 
       setCredentialId(credId);
       setRegistered(true);
@@ -242,17 +252,21 @@ export function HostLink() {
               matching words prove this offer is really yours.
             </p>
           )}
-          <p>
-            {invitation
-              ? "Compare this code with the inviter before they approve your key."
-              : "Match this code on your laptop before approving:"}
-          </p>
-          <code
-            className="block break-all rounded bg-background p-3 text-lg font-semibold tracking-wider"
-            aria-label="Device verification code"
-          >
-            {credentialId.slice(-12)}
-          </code>
+          {(!invitation || !code) && (
+            <>
+              <p>
+                {invitation
+                  ? "Compare this code with the inviter before they approve your key."
+                  : "Match this code on your laptop before approving:"}
+              </p>
+              <code
+                className="block break-all rounded bg-background p-3 text-lg font-semibold tracking-wider"
+                aria-label="Device verification code"
+              >
+                {credentialId.slice(-12)}
+              </code>
+            </>
+          )}
           <details>
             <summary>Full device identifier</summary>
             <code className="break-all text-xs">{credentialId}</code>
@@ -263,16 +277,32 @@ export function HostLink() {
               setState({ kind: "working" });
               void unlockHost(ceremony.host.id).then(
                 () => {
-                  setHostAuthMode(ceremony.host.id, "passkey");
+                  if (alreadyPaired || !invitation) {
+                    setHostAuthMode(ceremony.host.id, "passkey");
+                  } else {
+                    setSharedHostAuthMode(ceremony.host.id, "passkey");
+                  }
                   closePrivateChannels();
-                  navigate("/");
+                  navigate(invitation ? "/?scope=shared" : "/");
                 },
-                (error: Error) =>
-                  setState({ kind: "error", message: error.message }),
+                (error: Error) => {
+                  const raw = error.message;
+                  const pending =
+                    invitation &&
+                    /no locally approved passkey|cancelled|not approved/i.test(
+                      raw,
+                    );
+                  setState({
+                    kind: "error",
+                    message: pending
+                      ? "The inviter has not approved your key yet. Ask them to approve it, then try again."
+                      : raw,
+                  });
+                },
               );
             }}
           >
-            Continue to sessions
+            {invitation ? "Open shared sessions" : "Continue to sessions"}
           </Button>
           <p className="text-muted-foreground">
             {invitation

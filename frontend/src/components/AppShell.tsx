@@ -11,6 +11,7 @@ import { useToast } from "@/components/ui/toast";
 import { Notifications } from "./Notifications";
 import { SettingsGearLink } from "./SettingsGearLink";
 import { HomeLink } from "./HomeLink";
+import { BrowserKeyPrompt } from "./BrowserKeyPrompt";
 
 const APP_INFO_QUERY_KEY = ["app-info"] as const;
 
@@ -241,6 +242,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <SettingsGearLink />
         </div>
       </header>
+      <BrowserKeyPrompt />
       <main
         className={`mx-auto ${sessionPage ? "py-2 pl-1 pr-0 sm:px-4 sm:py-6" : "px-4 py-6"} ${widthClass}`}
       >

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { pairCode, WORDS } from "./pairCode";
+import { pairCode, shareCode, WORDS } from "./pairCode";
 
 describe("pairCode", () => {
   beforeEach(() => {
@@ -30,5 +30,18 @@ describe("pairCode", () => {
   it("has a 256-word list of distinct words", () => {
     expect(WORDS.length).toBe(256);
     expect(new Set(WORDS).size).toBe(256);
+  });
+
+  it("derives a deterministic 6-word shareCode distinct from pairCode", async () => {
+    const hostKey = "host-pub-key-1";
+    const browserKey = "browser-pub-key-b64";
+    const code = await shareCode(hostKey, browserKey);
+    expect(code).toBe(await shareCode(` ${hostKey} `, ` ${browserKey} `));
+    expect(code.split(" ")).toHaveLength(6);
+    for (const word of code.split(" ")) {
+      expect(WORDS).toContain(word);
+    }
+    expect(code).not.toBe(await pairCode(hostKey, browserKey));
+    expect(code).not.toBe(await shareCode(hostKey, "other-browser-key"));
   });
 });

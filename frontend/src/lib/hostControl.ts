@@ -25,6 +25,7 @@ import {
   pinIsIntact,
   type VerifiablePairedHost,
 } from "./hostPairing";
+import { sharedHost, sharedPinIsIntact } from "./sharedHosts";
 import {
   checkDone,
   checkEnrolled,
@@ -301,19 +302,31 @@ async function pinnedHostOrThrow(
   hostId: string,
 ): Promise<VerifiablePairedHost> {
   const host = pairedHost(hostId);
-  if (!host) {
-    throw new HostControlError(
-      NOT_APPROVED_MESSAGE,
-      "not_paired",
-    );
+  if (host) {
+    if (!isPinned(host) || !(await pinIsIntact(host))) {
+      throw new HostControlError(
+        "This host was paired before its identity key was pinned (or its pin is damaged). Forget it and pair again with the descriptor from `credential descriptor`.",
+        "not_paired",
+      );
+    }
+    return host;
   }
-  if (!isPinned(host) || !(await pinIsIntact(host))) {
-    throw new HostControlError(
-      "This host was paired before its identity key was pinned (or its pin is damaged). Forget it and pair again with the descriptor from `credential descriptor`.",
-      "not_paired",
-    );
+  const shared = sharedHost(hostId);
+  if (shared) {
+    if (!(await sharedPinIsIntact(shared))) {
+      throw new HostControlError(
+        "This shared host pin is damaged. Reopen the share link from the host owner.",
+        "not_paired",
+      );
+    }
+    return {
+      id: shared.id,
+      key: shared.key,
+      label: shared.label,
+      authMode: shared.authMode ?? "browser-key",
+    };
   }
-  return host;
+  throw new HostControlError(NOT_APPROVED_MESSAGE, "not_paired");
 }
 
 /** Complete a registration the host started locally (link from `passkey enroll-start`). */
@@ -814,10 +827,10 @@ function pairedHostOrThrow(): string {
   return host.id;
 }
 
-/** `hostId` itself, if this browser paired it; never another host. */
+/** `hostId` itself, if this browser paired it or saved it from a share link. */
 function pairedOrThrow(hostId: string): string {
   if (isLocalHost() && hostId === LOCAL_HOST_ID) return hostId;
-  if (!pairedHost(hostId)) {
+  if (!pairedHost(hostId) && !sharedHost(hostId)) {
     throw new HostControlError(
       "That host is not paired with this browser.",
       "not_paired",

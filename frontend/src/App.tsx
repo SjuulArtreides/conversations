@@ -21,6 +21,7 @@ import { PrivateProjectDetail } from "./routes/PrivateProjectDetail";
 import { Settings } from "./routes/Settings";
 import { Login } from "./routes/Login";
 import { HostLink } from "./routes/HostLink";
+import { SharedSession } from "./routes/SharedSession";
 import {
   PrivateSessionList,
   PrivateSessionView,
@@ -46,12 +47,15 @@ function HostLinkSignIn() {
 const SESSION_AFTER_LOGIN = "conversations.session-after-login";
 
 function SessionSignIn() {
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   React.useEffect(() => {
-    sessionStorage.setItem(SESSION_AFTER_LOGIN, pathname + search);
+    const target = pathname.startsWith("/shared/")
+      ? pathname + search + hash
+      : pathname + search;
+    sessionStorage.setItem(SESSION_AFTER_LOGIN, target);
     navigate("/login", { replace: true });
-  }, [pathname, search, navigate]);
+  }, [pathname, search, hash, navigate]);
   return <Spinner label="Opening sign in…" />;
 }
 
@@ -87,7 +91,9 @@ export default function App() {
         navigate({ pathname: "/host-link", hash }, { replace: true });
       } else if (
         session &&
-        /^\/(?:private|sessions)\/[^/?#\\]+(?:\?[^#]*)?$/.test(session)
+        /^\/(?:private|sessions|shared)\/[^/?#\\]+(?:\?[^#]*)?(?:#.*)?$/.test(
+          session,
+        )
       ) {
         navigate(session, { replace: true });
       }
@@ -175,6 +181,10 @@ export default function App() {
             <Route
               path="/private/:id"
               element={needsLogin ? <SessionSignIn /> : <PrivateSessionView />}
+            />
+            <Route
+              path="/shared/:id"
+              element={needsLogin ? <SessionSignIn /> : <SharedSession />}
             />
             <Route
               path="*"

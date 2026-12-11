@@ -283,3 +283,20 @@ export async function pairCode(
   const bytes = new Uint8Array(digest);
   return [0, 1, 2, 3, 4, 5].map((i) => WORDS[bytes[i]]).join(" ");
 }
+
+/** Six words derived from a host's Ed25519 public key and a colleague's
+ * browser ECDSA public key (base64). Both sides compute the exact same words
+ * independently so first-time sharing only needs one short comparison. */
+export async function shareCode(
+  hostKey: string,
+  browserKeyBase64: string,
+): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(
+      `conversations-share-code/v1\n${hostKey.trim()}\n${browserKeyBase64.trim()}`,
+    ),
+  );
+  const bytes = new Uint8Array(digest);
+  return [0, 1, 2, 3, 4, 5].map((i) => WORDS[bytes[i]]).join(" ");
+}

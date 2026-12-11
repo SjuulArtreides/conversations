@@ -297,4 +297,60 @@ describe("Invite to type", () => {
       /not trusted yet.*inviter/i,
     );
   });
+
+  it("saves colleague invitations in sharedHosts without hijacking activeHost and shows only the pair code when vouched", async () => {
+    const { makeTestHost } = await import("@/lib/testHost");
+    const { sharedHost, removeSharedHost } = await import("@/lib/sharedHosts");
+    const own = await makeTestHost();
+    await pairHost(own.descriptor, "Robert's Mac");
+    const message = inviteMessage(
+      "Live debugging",
+      hostLink(new URL(origin).hostname),
+      "sjuul@arrakis.tech",
+    );
+    window.location.hash = new URL(message.split("\n").at(-1)!).hash;
+    const vouch = {
+      statement: { p: "cGF5bG9hZA", s: "c2ln" },
+      host_key: own.key,
+    };
+    control.passkeyVouch.mockResolvedValue(vouch);
+    control.finishEnrollment.mockImplementation(
+      async (
+        _host: unknown,
+        _c: unknown,
+        _o: unknown,
+        vouchFor?: unknown,
+      ) => {
+        await (vouchFor as (id: string) => Promise<unknown>)("cred-id-invite");
+        return "cred-id-invite";
+      },
+    );
+    control.unlockHost.mockRejectedValue(
+      new Error("no locally approved passkey for this relying party"),
+    );
+
+    const user = userEvent.setup();
+    renderWithProviders(<HostLink />);
+    await user.click(
+      await screen.findByRole("checkbox", { name: /expected this invitation/i }),
+    );
+    await user.click(screen.getByRole("button", { name: "Create passkey" }));
+
+    expect(await screen.findByTestId("pair-code")).toBeVisible();
+    // No confusing second 12-char verification code alongside the pair code.
+    expect(screen.queryByLabelText("Device verification code")).toBeNull();
+    // Active personal host stays untouched; inviter's host lives in sharedHosts.
+    expect(activeHost()?.id).toBe(own.id);
+    expect(sharedHost(HOST)?.label).toBe("sjuul@arrakis.tech's host");
+
+    await user.click(
+      screen.getByRole("button", { name: "Open shared sessions" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /has not approved your key yet/i,
+    );
+
+    removeSharedHost(HOST);
+    unpairHost(own.id);
+  });
 });

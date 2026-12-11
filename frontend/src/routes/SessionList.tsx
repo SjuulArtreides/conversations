@@ -6,13 +6,14 @@ import {
   PrivateSessionCard,
   privateSessionTitle,
 } from "@/components/PrivateSessionCard";
-import type { SessionEntry } from "@/lib/privateChannel";
+import { listSessions, type SessionEntry } from "@/lib/privateChannel";
 import type { Summary } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { privateProjects } from "@/lib/privateProjects";
-import { HostControlError, unlockAgain } from "@/lib/hostControl";
+import { hostControl, HostControlError, unlockAgain } from "@/lib/hostControl";
+import { useSharedHosts } from "@/lib/sharedHosts";
 import { api } from "@/lib/api";
 import { useDebounce } from "@/lib/useDebounce";
 import { useAuth, useRedirectOnUnauthorized } from "@/lib/useAuth";
@@ -66,9 +67,34 @@ export function SessionList() {
 
 function SessionCollection({ local }: { local: boolean }) {
   const collections = useHostCollections();
+  const savedSharedHosts = useSharedHosts();
+  const sharedHostQueries = useQueries({
+    queries: (local ? [] : savedSharedHosts).map((host) => ({
+      queryKey: ["shared-host-sessions", host.id] as const,
+      queryFn: () =>
+        hostControl.privateRead(host.id, (channel) => listSessions(channel), {
+          allowUnlock: false,
+        }),
+      staleTime: 30_000,
+      retry: false,
+    })),
+  });
+  const sharedHostSessions = React.useMemo(
+    () =>
+      savedSharedHosts.flatMap((host, idx) =>
+        (sharedHostQueries[idx]?.data ?? []).map((entry) => ({
+          ...entry,
+          hostId: host.id,
+          hostLabel: host.ownerEmail || host.label,
+        })),
+      ),
+    [savedSharedHosts, sharedHostQueries],
+  );
   const privateQuery = {
     data: collections.flatMap((collection) => collection.data),
-    isLoading: collections.some((collection) => collection.isLoading),
+    isLoading:
+      collections.some((collection) => collection.isLoading) ||
+      sharedHostQueries.some((query) => query.isLoading),
   };
   const [limit, setLimit] = React.useState(48);
   const [showEmpty, setShowEmpty] = React.useState(false);
@@ -111,7 +137,18 @@ function SessionCollection({ local }: { local: boolean }) {
   const all = local ? [] : (sessionsQuery.data ?? []);
   // Identity-relative tabs only make sense when we know who "me" is.
   const showTabs = !local && !!user;
-  const counts = user ? scopeCounts(all, user.email) : null;
+  const remoteSharedIds = new Set(all.map((session) => session.id));
+  const extraSharedCount = sharedHostSessions.filter(
+    (entry) => !remoteSharedIds.has(entry.id),
+  ).length;
+  const baseCounts = user ? scopeCounts(all, user.email) : null;
+  const counts = baseCounts
+    ? {
+        ...baseCounts,
+        all: baseCounts.all + extraSharedCount,
+        shared: baseCounts.shared + extraSharedCount,
+      }
+    : null;
   const visible = sortSessions(
     filterByScope(all, scope, user?.email ?? null),
     sort,
@@ -150,16 +187,24 @@ function SessionCollection({ local }: { local: boolean }) {
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
-  const matchingPrivateItems = privateQuery.data.filter(
-    (entry) =>
-      (local || scope === "all") &&
-      (!project || entry.cwd === project) &&
-      terms.every((term) =>
-        `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent} ${(entry.prs ?? []).join(" ")}`
-          .toLowerCase()
-          .includes(term),
-      ),
-  );
+  const matchesFilter = (entry: SessionEntry) =>
+    (!project || entry.cwd === project) &&
+    terms.every((term) =>
+      `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent} ${(entry.prs ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(term),
+    );
+  const matchingPrivateItems = [
+    ...privateQuery.data.filter(
+      (entry) => (local || scope === "all") && matchesFilter(entry),
+    ),
+    ...sharedHostSessions.filter(
+      (entry) =>
+        !local &&
+        (scope === "all" || scope === "shared") &&
+        matchesFilter(entry),
+    ),
+  ];
   const isHiddenEmpty = (entry: SessionEntry) =>
     !entry.running && entry.messages === 0 && entry.reopenable !== true;
   const privateItems =
