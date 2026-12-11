@@ -496,25 +496,15 @@ export function SessionShareDialog({
   const matchedAgentCreds = React.useCallback(
     (email: string): AccessCredential[] => {
       const normalized = email.trim().toLowerCase();
-      const dirKids = new Set(
-        (directoryByEmail[normalized]?.keys ?? []).map((k) => k.kid),
+      // Match ONLY against the host-owned credential label, never against
+      // untrusted directory entries: a malicious key directory must not be
+      // able to alias another trusted colleague's key onto this email and
+      // skip the safety-code comparison.
+      return activeAgentCreds.filter(
+        (cred) => credentialEmail(cred.label) === normalized,
       );
-      const result: AccessCredential[] = [];
-      const seen = new Set<string>();
-      for (const cred of activeAgentCreds) {
-        if (
-          credentialEmail(cred.label) === normalized ||
-          dirKids.has(cred.kid)
-        ) {
-          if (!seen.has(cred.kid)) {
-            seen.add(cred.kid);
-            result.push(cred);
-          }
-        }
-      }
-      return result;
     },
-    [activeAgentCreds, directoryByEmail],
+    [activeAgentCreds],
   );
 
   // Derive 6-word safety codes for any visible published ES256 keys.
@@ -962,6 +952,15 @@ export function SessionShareDialog({
                 const revokedKeys = publishedKeys.filter(
                   (k) => allEnrolledByKid.get(k.kid)?.revoked === true,
                 );
+                const conflictingAgentCreds = publishedKeys
+                  .map((k) => allEnrolledByKid.get(k.kid))
+                  .filter(
+                    (c): c is AccessCredential =>
+                      !!c &&
+                      c.kind === "agent" &&
+                      !c.revoked &&
+                      credentialEmail(c.label) !== email,
+                  );
                 const level: AccessLevel = draftLevelByEmail[email] ?? "read";
                 const showTrustAnother = !!trustAnotherFor[email];
 
@@ -1241,6 +1240,15 @@ export function SessionShareDialog({
                       </button>
                     </div>
 
+                    {conflictingAgentCreds.length > 0 && (
+                      <p role="alert" className="text-xs text-destructive">
+                        Directory mismatch: the browser key listed for {email}{" "}
+                        is already trusted on your host under a different name (
+                        {conflictingAgentCreds[0].label}). Do not grant access
+                        without verifying with {email} directly.
+                      </p>
+                    )}
+
                     {isLookingUp ? (
                       <p className="text-xs text-muted-foreground">
                         Looking up browser key…
@@ -1389,7 +1397,7 @@ export function SessionShareDialog({
                           )}
                         </div>
                       </>
-                    ) : revokedKeys.length > 0 ? (
+                    ) : conflictingAgentCreds.length > 0 ? null : revokedKeys.length > 0 ? (
                       <div className="space-y-2 text-xs text-muted-foreground">
                         <p>
                           {email}’s published browser key was previously revoked

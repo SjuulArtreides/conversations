@@ -809,6 +809,57 @@ describe("private session view", () => {
     ).toBeInTheDocument();
   });
 
+  it("refuses to alias an already-trusted key onto another teammate when the directory lies", async () => {
+    const malloryKey = {
+      kid: "M".repeat(43),
+      alg: "es256" as const,
+      public_key: "M".repeat(88),
+      label: "Chrome",
+      created_at: "2026-12-10T10:00:00Z",
+    };
+    // Host already trusts Mallory's key under Mallory's host-owned label.
+    vi.mocked(hostControl.listAccess).mockResolvedValue([
+      {
+        kid: malloryKey.kid,
+        label: "mallory@example.com",
+        alg: "es256",
+        kind: "agent",
+        revoked: false,
+        grants: [{ cap: "history.read", session: "other-session" }],
+      },
+    ]);
+    // A compromised directory returns Mallory's kid under Alice's email.
+    vi.mocked(api.userKeyDirectory).mockResolvedValue([
+      {
+        email: "alice@example.com",
+        display_name: "Alice",
+        keys: [malloryKey],
+      },
+    ]);
+
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+
+    await user.type(screen.getByLabelText("Add teammate"), "alice");
+    await user.click(await screen.findByText("alice@example.com"));
+
+    const aliceRow = await screen.findByTestId("person-alice@example.com");
+    expect(within(aliceRow).getByRole("alert")).toHaveTextContent(
+      /already trusted on your host under a different name \(mallory@example\.com\)/i,
+    );
+    expect(
+      within(aliceRow).queryByRole("button", { name: "Allow" }),
+    ).toBeNull();
+    expect(
+      within(aliceRow).queryByRole("button", { name: "Trust & allow" }),
+    ).toBeNull();
+    expect(hostControl.addGrant).not.toHaveBeenCalled();
+    expect(hostControl.trustPublishedBrowser).not.toHaveBeenCalled();
+  });
+
   it("shows an explicit error when hostControl.listAccess is refused instead of claiming no one has access", async () => {
     // Default beforeEach mocks listAccess as refused.
     put(message("u1", "user", [{ type: "text", text: "hello" }]));
