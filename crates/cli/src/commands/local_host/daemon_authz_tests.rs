@@ -2663,13 +2663,17 @@ mod passkey {
                 }
             };
 
-            // Refuses host-wide grants and privileged capabilities for agent browser keys.
-            for bad_grants in [
+            // Refuses host-wide grants and privileged capabilities (including ceilings) for agent browser keys.
+            for (idx, bad_grants) in [
                 json!(["history.read"]),
                 json!([format!("session.start:{S1}")]),
                 json!([format!("session.manage_sharing:{S1}")]),
+                json!(["ceiling:session.start"]),
                 json!(["browser_trust.manage"]),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let bad_req = json!({
                     "kid": colleague_kid,
                     "public_key": STANDARD.encode(colleague_pub),
@@ -2678,12 +2682,15 @@ mod passkey {
                     "compared": true,
                     "grants": bad_grants,
                 });
-                assert_ne!(
-                    execute_signed(&host, sign_owner("browser_trust.start", "host", &bad_req, 1))
-                        .await
-                        .0,
-                    OpStatus::Executed,
-                    "should refuse agent browser trust with grants {bad_grants}"
+                let (status, detail) = execute_signed(
+                    &host,
+                    sign_owner("browser_trust.start", "host", &bad_req, 1 + idx as u64),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    OpStatus::Failed,
+                    "should fail inside browser_trust_grants (not PayloadMismatch) for {bad_grants}: {detail:?}"
                 );
             }
 
@@ -2839,10 +2846,15 @@ mod passkey {
                 "expected Execute for S1 session.reply, got {reply_decision:?}"
             );
 
-            // Revoking the credential immediately blocks all access.
-            Store::open(dir.path())
-                .unwrap()
-                .revoke_credential(&colleague_kid, now_secs())
+            // Revoking the approving owner passkey cascades cleanly to the colleague's Kind::Agent key.
+            let mut store = Store::open(dir.path()).unwrap();
+            let preview = store.revocation_preview(&_approver).unwrap();
+            assert!(
+                preview.iter().any(|item| item.ends_with("sjuul@arrakis.tech")),
+                "approver revocation preview must include colleague key: {preview:?}"
+            );
+            store
+                .revoke_confirmed(&_approver, now_secs(), Some(&preview))
                 .unwrap();
             assert!(matches!(
                 authz::dispatch::decide(

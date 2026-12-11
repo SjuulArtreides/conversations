@@ -854,10 +854,8 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
             !matches!(
                 g.cap,
                 authz::envelope::Cap::HistoryRead | authz::envelope::Cap::SessionWrite
-            )
-        }) || authz::store::validate_enrollment(authz::store::Kind::Agent, &input.label, &grants)
-            .is_err()
-        {
+            ) || (!g.ceiling_only && g.session.is_none())
+        }) {
             return error(
                 StatusCode::BAD_REQUEST,
                 "Colleague browser keys may only hold scoped history.read or session.write permissions.",
