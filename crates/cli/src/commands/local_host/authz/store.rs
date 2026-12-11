@@ -4235,7 +4235,8 @@ impl Store {
         let owner: Option<String> = self
             .conn
             .query_row(
-                "SELECT session_id FROM native_bindings WHERE native = ?1",
+                "SELECT session_id FROM native_bindings WHERE native = ?1
+                 UNION SELECT session_id FROM sessions WHERE resume_id = ?1 LIMIT 1",
                 params![native],
                 |r| r.get(0),
             )

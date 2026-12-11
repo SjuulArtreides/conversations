@@ -241,10 +241,16 @@ impl MessagingClient {
         let paired = store.paired_machines()?;
         let mut local: Vec<_> = registered
             .into_iter()
-            .map(|status| status.registration.launch)
-            .filter(|launch| {
-                launch.id != self.session && launch.agent != conversations_core::AgentKind::Zsh
+            .filter(|status| {
+                let launch = &status.registration.launch;
+                launch.id != self.session
+                    && (launch.agent != conversations_core::AgentKind::Zsh
+                        || status
+                            .native_session_id
+                            .as_deref()
+                            .is_some_and(|native| !native.is_empty()))
             })
+            .map(|status| status.registration.launch)
             .collect();
         local.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         if !store
@@ -436,17 +442,50 @@ impl MessagingClient {
             let launch = &status.registration.launch;
             launch.id == target
                 && launch.id != self.session
-                && launch.agent != conversations_core::AgentKind::Zsh
+                && (launch.agent != conversations_core::AgentKind::Zsh
+                    || status
+                        .native_session_id
+                        .as_deref()
+                        .is_some_and(|native| !native.is_empty()))
         });
-        let local = if registered_locally {
+        let (local, offline_pinned_local) = {
             let mut store = super::local_host::authz::store::Store::open(&self.local_dir)?;
             let host_id = store.host_id()?;
-            store
-                .target(&target)?
-                .is_none_or(|(pinned, _, _)| pinned == host_id)
-        } else {
-            false
+            let known_local_session = if target == self.session {
+                false
+            } else {
+                match store.session(&target)? {
+                    Some(session) => {
+                        session.agent != conversations_core::AgentKind::Zsh
+                            || store.native_for(&target)?.is_some()
+                    }
+                    None => false,
+                }
+            };
+            let pin = store.target(&target)?;
+            let pinned_locally = pin
+                .as_ref()
+                .is_some_and(|(pinned, _, _)| pinned == &host_id);
+            let fresh_send = store.send_get(&self.session, &target, &idem)?.is_none();
+            let genuine_local_reply = known_local_session
+                && match reply_to.as_deref() {
+                    Some(reply) => matches!(
+                        store.inbox_origin(&self.session, reply)?,
+                        Some((from, Some(from_host))) if from == target && from_host == host_id
+                    ),
+                    None => false,
+                };
+            let local = (registered_locally || genuine_local_reply)
+                && pin.as_ref().is_none_or(|(pinned, _, _)| pinned == &host_id);
+            (
+                local,
+                !registered_locally && known_local_session && pinned_locally && fresh_send,
+            )
         };
+        anyhow::ensure!(
+            local || !offline_pinned_local,
+            "recipient is an offline local session; new messages require it to resume, while a genuine reply may be queued"
+        );
         let machine = if local {
             None
         } else {

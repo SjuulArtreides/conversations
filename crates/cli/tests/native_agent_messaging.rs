@@ -187,6 +187,317 @@ async fn private_sessions_on_the_same_host_can_message_with_an_offline_pair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_in_a_wrapped_zsh_binds_one_thread_and_exchanges_local_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, json!({}));
+    host.start().await;
+    host.start_session(S).await;
+    host.start_zsh_session(T).await;
+    assert_eq!(
+        native::ask_host(
+            &host.runtime.join("host.sock"),
+            json!({"type": "owner_rename", "session": T, "title": "Registry Operator"}),
+        )["type"],
+        "owner_rename_applied",
+    );
+
+    let mut recipient = host.mcp(S, false, &[]).await;
+    let before_binding = recipient
+        .tool("sessions_list", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        before_binding.contains("no record of this session"),
+        "the only other session is an unbound zsh and must stay undiscoverable: {before_binding}"
+    );
+
+    let mut wrapped = host.mcp_codex(T).await;
+    let listed = wrapped
+        .codex_tool("sessions_list", json!({}), U)
+        .await
+        .unwrap();
+    assert!(listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["session_id"] == S));
+
+    let peers = recipient.tool("sessions_list", json!({})).await.unwrap();
+    let wrapped_peer = peers["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == T)
+        .unwrap();
+    assert_eq!(wrapped_peer["title"], "Registry Operator");
+    assert_eq!(wrapped_peer["agent"], "zsh");
+
+    let sent = recipient
+        .send_message(T, SECRET, "wrapped-zsh-message", None)
+        .await
+        .unwrap();
+    let inbox = wrapped
+        .codex_tool(
+            "messages_receive",
+            json!({"acknowledge": [], "wait_seconds": 0}),
+            U,
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox["messages"][0]["text"], SECRET);
+    wrapped
+        .codex_tool(
+            "messages_send",
+            json!({"recipient_session_id": S, "text": REPLY, "idempotency_key": "wrapped-zsh-reply", "reply_to": sent["id"]}),
+            U,
+        )
+        .await
+        .unwrap();
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"][0]["text"], REPLY);
+
+    let other_thread = wrapped
+        .codex_tool("sessions_list", json!({}), S)
+        .await
+        .unwrap_err();
+    assert!(
+        other_thread.contains("another native thread"),
+        "{other_thread}"
+    );
+
+    let second_wrapper = "99999999-9999-4999-8999-999999999999";
+    host.start_zsh_session(second_wrapper).await;
+    host.authz_sql(&format!("DELETE FROM native_bindings WHERE native='{S}'"));
+    let mut other_wrapper = host.mcp_codex(second_wrapper).await;
+    let owned = other_wrapper
+        .codex_tool("sessions_list", json!({}), S)
+        .await
+        .unwrap_err();
+    assert!(owned.contains("already belongs"), "{owned}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_reply_to_an_offline_sender_is_queued_for_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut offline_machine = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    host.start().await;
+    offline_machine.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    let (host_id, offline_id) = (host.id(), offline_machine.id());
+    host.cli(&["machine", "pair", &offline_id]);
+    offline_machine.cli(&["machine", "pair", &host_id]);
+    offline_machine.stop().await;
+
+    let mut sender = host.mcp(T, false, &[]).await;
+    let mut recipient = host.mcp(S, false, &[]).await;
+    let original = sender
+        .send_message(S, SECRET, "offline-original", None)
+        .await
+        .unwrap();
+    let original_id = original["id"].as_str().unwrap();
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_targets WHERE session_id='{T}'"
+        )),
+        0,
+        "this regression needs an unpinned local sender"
+    );
+    sender.close().await;
+
+    let pid = std::fs::read_to_string(host.stubs.join(format!("claude.pid.{T}"))).unwrap();
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-TERM", pid.trim()])
+        .status()
+        .unwrap()
+        .success());
+    wait_until("the sender left the live host directory", 10, || {
+        let status = native::ask_host(&host.runtime.join("host.sock"), json!({"type": "status"}));
+        status["sessions"]
+            .as_array()
+            .is_some_and(|sessions| sessions.iter().all(|session| session["launch"]["id"] != T))
+    })
+    .await;
+
+    let new_message = recipient
+        .send_message(T, "do not queue a new message", "offline-new", None)
+        .await
+        .unwrap_err();
+    assert!(
+        new_message.contains("verified paired-machine directory"),
+        "{new_message}"
+    );
+    recipient
+        .send_message(
+            T,
+            "forged reply",
+            "offline-forged",
+            Some("not-an-inbox-message"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_targets WHERE session_id='{T}'"
+        )),
+        0,
+        "a forged reply must not pin the recipient"
+    );
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM grants WHERE session_id='{T}'"
+        )),
+        0,
+        "a forged reply must not grant recipient write access"
+    );
+
+    let reply = recipient
+        .send_message(T, REPLY, "offline-reply", Some(original_id))
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "queued", "{reply}");
+    let after_reply = recipient
+        .send_message(T, "still offline", "offline-new-after-reply", None)
+        .await
+        .unwrap_err();
+    assert!(
+        after_reply.contains("offline local session"),
+        "{after_reply}"
+    );
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{T}' AND state='queued'"
+        )),
+        1
+    );
+
+    host.restart_session(T).await;
+    let mut restarted = host.mcp(T, false, &[]).await;
+    let inbox = restarted.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1, "{inbox}");
+    assert_eq!(inbox["messages"][0]["text"], REPLY);
+    assert_eq!(
+        restarted.status(original_id).await.unwrap()["status"],
+        "acknowledged"
+    );
+    for marker in [SECRET, REPLY, T] {
+        assert!(central.recorded.containing(marker).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_local_retry_reuses_the_admitted_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, json!({}));
+    host.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    let mut sender = host.mcp(S, false, &[]).await;
+    let original = sender
+        .send_message(T, SECRET, "offline-idempotent-retry", None)
+        .await
+        .unwrap();
+    let original_id = original["id"].as_str().unwrap();
+
+    let pid = std::fs::read_to_string(host.stubs.join(format!("claude.pid.{T}"))).unwrap();
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-TERM", pid.trim()])
+        .status()
+        .unwrap()
+        .success());
+    wait_until("the recipient left the live host directory", 10, || {
+        let status = native::ask_host(&host.runtime.join("host.sock"), json!({"type": "status"}));
+        status["sessions"]
+            .as_array()
+            .is_some_and(|sessions| sessions.iter().all(|session| session["launch"]["id"] != T))
+    })
+    .await;
+
+    let retry = sender
+        .send_message(T, SECRET, "offline-idempotent-retry", None)
+        .await
+        .unwrap();
+    assert_eq!(retry["id"], original_id);
+    assert_eq!(retry["status"], "queued");
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{T}'"
+        )),
+        1,
+        "an idempotent retry must not admit a duplicate"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_reply_is_not_captured_by_an_offline_local_session_with_the_same_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut remote = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    host.start().await;
+    remote.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    remote.start_session(T).await;
+    let (host_id, remote_id) = (host.id(), remote.id());
+    host.cli(&["machine", "pair", &remote_id]);
+    remote.cli(&["machine", "pair", &host_id]);
+
+    let mut remote_sender = remote.mcp(T, false, &[]).await;
+    let original = remote_sender
+        .send_message(S, SECRET, "remote-collision-original", None)
+        .await
+        .unwrap();
+    let original_id = original["id"].as_str().unwrap();
+    let mut recipient = host.mcp(S, false, &[]).await;
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"][0]["sender_session_id"], T);
+    remote_sender.close().await;
+
+    let pid = std::fs::read_to_string(host.stubs.join(format!("claude.pid.{T}"))).unwrap();
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-TERM", pid.trim()])
+        .status()
+        .unwrap()
+        .success());
+    wait_until(
+        "the colliding local session left the live directory",
+        10,
+        || {
+            let status =
+                native::ask_host(&host.runtime.join("host.sock"), json!({"type": "status"}));
+            status["sessions"]
+                .as_array()
+                .is_some_and(|sessions| sessions.iter().all(|session| session["launch"]["id"] != T))
+        },
+    )
+    .await;
+
+    let reply = recipient
+        .send_message(T, REPLY, "remote-collision-reply", Some(original_id))
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "queued", "{reply}");
+    let mut remote_recipient = remote.mcp(T, false, &[]).await;
+    let inbox = remote_recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1, "{inbox}");
+    assert_eq!(inbox["messages"][0]["text"], REPLY);
+    assert_eq!(
+        host.authz_count(&format!(
+            "SELECT COUNT(*) FROM agent_inbox WHERE session_id='{T}'"
+        )),
+        0,
+        "the remote reply must not enter the colliding local inbox"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_messaging_requires_matching_shared_credentials_and_permissions() {
     let temp = tempfile::tempdir().unwrap();
     let central = start_central(&temp.path().join("central")).await;
