@@ -2553,6 +2553,327 @@ mod passkey {
     }
 
     #[test]
+    fn browser_trust_agent_grants_scoped_session_access_and_ceiling() {
+        let name = "passkey::browser_trust_agent_grants_scoped_session_access_and_ceiling";
+        if !isolated(name) {
+            return;
+        }
+        use super::authz::envelope::{key_id, test_signing::Signer, DOMAIN_OP};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use conversations_core::host_relay::OpStatus;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        const S1: &str = "11111111-1111-4111-8111-111111111111";
+        const S2: &str = "22222222-2222-4222-8222-222222222222";
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        rt().block_on(async {
+            let mut passkey = SoftPasskey::new(true);
+            let _approver = approved(
+                &fixture,
+                &mut passkey,
+                &[
+                    "browser_trust.manage",
+                    "passkey.manage",
+                    "history.read",
+                    "session.write",
+                    "session.manage_sharing",
+                ],
+            )
+            .await;
+            let owner = Signer::new();
+            let (owner_kid, host_id) = authz::enroll_from_cli(
+                dir.path(),
+                "owner",
+                "ed25519",
+                &STANDARD.encode(&owner.public),
+                "Owner browser",
+                &[
+                    "passkey.manage".into(),
+                    "history.read".into(),
+                    "session.write".into(),
+                    "session.manage_sharing".into(),
+                ],
+            )
+            .unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store
+                .grant_owner_only_caps(&owner_kid, &[super::authz::envelope::Cap::BrowserTrust])
+                .unwrap();
+            for id in [S1, S2] {
+                store
+                    .insert_session(
+                        &authz::sessions::LocalSession {
+                            session_id: id.into(),
+                            agent: conversations_core::AgentKind::Claude,
+                            cwd: "/w".into(),
+                            resume_id: None,
+                            launcher: conversations_core::AgentLauncher::default(),
+                            adk_statusline: false,
+                        },
+                        "signed_start",
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let host = fixture.host(ORIGIN.to_owned());
+
+            // Colleague's ES256 browser key (direct browser-key auth, no passkey).
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let colleague =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            let colleague_pub = colleague.public_key().as_ref();
+            let colleague_kid = key_id(colleague_pub);
+
+            let sign_owner = |op, sess, args: &Value, counter| {
+                let now = now_secs();
+                owner.sign_bytes(
+                    owner
+                        .op_payload(
+                            &host_id,
+                            op,
+                            sess,
+                            &args.to_string(),
+                            &format!("{counter:032x}"),
+                            now,
+                            now + 60,
+                        )
+                        .as_bytes(),
+                )
+            };
+            let sign_colleague = |op, sess, args: &Value, counter| {
+                let now = now_secs();
+                let payload = serde_json::to_vec(&json!({
+                    "v": 1, "typ": "op", "aud": host_id, "kid": colleague_kid,
+                    "dlg": Value::Null, "op": op, "sess": sess,
+                    "jti": format!("{counter:032x}"), "iat": now, "exp": now + 60,
+                    "args": args,
+                }))
+                .unwrap();
+                let mut message = DOMAIN_OP.to_vec();
+                message.extend_from_slice(&payload);
+                SignedFrame {
+                    payload,
+                    sig: colleague.sign(&rng, &message).unwrap().as_ref().to_vec(),
+                    kid: colleague_kid.clone(),
+                }
+            };
+
+            // Refuses host-wide grants and privileged capabilities (including ceilings) for agent browser keys.
+            for (idx, bad_grants) in [
+                json!(["history.read"]),
+                json!([format!("session.start:{S1}")]),
+                json!([format!("session.manage_sharing:{S1}")]),
+                json!(["ceiling:session.start"]),
+                json!(["browser_trust.manage"]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bad_req = json!({
+                    "kid": colleague_kid,
+                    "public_key": STANDARD.encode(colleague_pub),
+                    "label": "sjuul@arrakis.tech",
+                    "kind": "agent",
+                    "compared": true,
+                    "grants": bad_grants,
+                });
+                let (status, detail) = execute_signed(
+                    &host,
+                    sign_owner("browser_trust.start", "host", &bad_req, 1 + idx as u64),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    OpStatus::Failed,
+                    "should fail inside browser_trust_grants (not PayloadMismatch) for {bad_grants}: {detail:?}"
+                );
+            }
+
+            // Enrolls colleague browser key as Kind::Agent scoped to S1 read-only + read/write ceiling.
+            let request = json!({
+                "kid": colleague_kid,
+                "public_key": STANDARD.encode(colleague_pub),
+                "label": "sjuul@arrakis.tech",
+                "kind": "agent",
+                "compared": true,
+                "grants": [
+                    format!("history.read:{S1}"),
+                    "ceiling:history.read",
+                    "ceiling:session.write",
+                ],
+            });
+            let (status, detail) =
+                execute_signed(&host, sign_owner("browser_trust.start", "host", &request, 10))
+                    .await;
+            assert_eq!(status, OpStatus::Executed, "{detail:?}");
+            let started: Value = serde_json::from_str(&detail.unwrap()).unwrap();
+            let finish = json!({
+                "challenge": started["challenge"],
+                "response": assert_(&mut passkey, ORIGIN, started["options"].clone()).unwrap(),
+            });
+            let (status, detail) =
+                execute_signed(&host, sign_owner("browser_trust.finish", "host", &finish, 11))
+                    .await;
+            assert_eq!(status, OpStatus::Executed, "{detail:?}");
+            assert_eq!(
+                count(
+                    dir.path(),
+                    "SELECT COUNT(*) FROM credentials WHERE label = 'sjuul@arrakis.tech' AND kind = 'agent' AND ceiling = 'history.read,session.write'"
+                ),
+                1
+            );
+            // Colleague agent keys are never queued for paired-machine owner vouching.
+            assert_eq!(
+                count(dir.path(), "SELECT COUNT(*) FROM vouch_outbox"),
+                0
+            );
+
+            // Colleague can read S1 history, CANNOT read S2, CANNOT rename (write) S1, CANNOT read host settings.
+            let s1_decision = authz::dispatch::decide(
+                dir.path(),
+                &sign_colleague(
+                    "history.get",
+                    S1,
+                    &json!({"session": S1, "after": 0, "limit": 10}),
+                    100,
+                ),
+                now_secs(),
+            )
+            .unwrap();
+            assert!(
+                matches!(s1_decision, authz::dispatch::Decision::Execute(_)),
+                "expected Execute for S1 history.get, got {s1_decision:?}"
+            );
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &sign_colleague(
+                        "history.get",
+                        S2,
+                        &json!({"session": S2, "after": 0, "limit": 10}),
+                        101,
+                    ),
+                    now_secs(),
+                )
+                .unwrap(),
+                authz::dispatch::Decision::Refused(_)
+            ));
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &sign_colleague(
+                        "session.reply",
+                        S1,
+                        &json!({"session": S1, "text": "before write grant"}),
+                        102,
+                    ),
+                    now_secs(),
+                )
+                .unwrap(),
+                authz::dispatch::Decision::Refused(_)
+            ));
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &sign_colleague("settings.get", "host", &json!({}), 103),
+                    now_secs(),
+                )
+                .unwrap(),
+                authz::dispatch::Decision::Refused(_)
+            ));
+
+            // Owner grants S2 history.read + S1 session.write in 1 click via grant.add (no Touch ID).
+            assert_eq!(
+                execute_signed(
+                    &host,
+                    sign_owner(
+                        "grant.add",
+                        S2,
+                        &json!({"session": S2, "recipient": colleague_kid, "caps": ["history.read"]}),
+                        12,
+                    )
+                )
+                .await
+                .0,
+                OpStatus::Executed
+            );
+            assert_eq!(
+                execute_signed(
+                    &host,
+                    sign_owner(
+                        "grant.add",
+                        S1,
+                        &json!({"session": S1, "recipient": colleague_kid, "caps": ["session.write"]}),
+                        13,
+                    )
+                )
+                .await
+                .0,
+                OpStatus::Executed
+            );
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &sign_colleague(
+                        "history.get",
+                        S2,
+                        &json!({"session": S2, "after": 0, "limit": 10}),
+                        104,
+                    ),
+                    now_secs(),
+                )
+                .unwrap(),
+                authz::dispatch::Decision::Execute(_)
+            ));
+            let reply_decision = authz::dispatch::decide(
+                dir.path(),
+                &sign_colleague(
+                    "session.reply",
+                    S1,
+                    &json!({"session": S1, "text": "after write grant"}),
+                    106,
+                ),
+                now_secs(),
+            )
+            .unwrap();
+            assert!(
+                matches!(reply_decision, authz::dispatch::Decision::Execute(_)),
+                "expected Execute for S1 session.reply, got {reply_decision:?}"
+            );
+
+            // Revoking the approving owner passkey cascades cleanly to the colleague's Kind::Agent key.
+            let mut store = Store::open(dir.path()).unwrap();
+            let preview = store.revocation_preview(&_approver).unwrap();
+            assert!(
+                preview.iter().any(|item| item.ends_with("sjuul@arrakis.tech")),
+                "approver revocation preview must include colleague key: {preview:?}"
+            );
+            store
+                .revoke_confirmed(&_approver, now_secs(), Some(&preview))
+                .unwrap();
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &sign_colleague(
+                        "history.get",
+                        S1,
+                        &json!({"session": S1, "after": 0, "limit": 10}),
+                        105,
+                    ),
+                    now_secs(),
+                )
+                .unwrap(),
+                authz::dispatch::Decision::Refused(_)
+            ));
+        });
+    }
+
+    #[test]
     fn enrollment_needs_local_approval_and_rejects_bad_ceremonies() {
         let name = "passkey::enrollment_needs_local_approval_and_rejects_bad_ceremonies";
         if !isolated(name) {

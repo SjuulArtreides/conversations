@@ -804,6 +804,8 @@ struct Trust {
     label: String,
     compared: bool,
     grants: Vec<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> Response {
     let public = match STANDARD.decode(&input.public_key) {
@@ -816,18 +818,51 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
             "Compare this exact key's fingerprint with its owner before trusting it.",
         );
     }
-    if input.grants.is_empty()
-        || input
+    let kind = match input.kind.as_deref() {
+        None | Some("owner") => "owner",
+        Some("agent") => "agent",
+        Some(_) => return error(StatusCode::BAD_REQUEST, "Unsupported credential kind."),
+    };
+    if kind == "owner" {
+        if input.grants.is_empty()
+            || input
+                .grants
+                .iter()
+                .any(|g| !is_enrollable_owner_cap(g.as_str()))
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Choose at least one supported permission.",
+            );
+        }
+    } else {
+        if !(1..=4).contains(&input.grants.len()) {
+            return error(StatusCode::BAD_REQUEST, "Choose 1–4 scoped permissions.");
+        }
+        let parsed: Result<Vec<authz::store::Grant>, _> = input
             .grants
             .iter()
-            .any(|g| !is_enrollable_owner_cap(g.as_str()))
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Choose at least one supported permission.",
-        );
+            .map(|g| authz::store::Grant::parse(g))
+            .collect();
+        let Ok(grants) = parsed else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Colleague browser keys need explicit session or ceiling permissions.",
+            );
+        };
+        if grants.iter().any(|g| {
+            !matches!(
+                g.cap,
+                authz::envelope::Cap::HistoryRead | authz::envelope::Cap::SessionWrite
+            ) || (!g.ceiling_only && g.session.is_none())
+        }) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Colleague browser keys may only hold scoped history.read or session.write permissions.",
+            );
+        }
     }
-    match authz::enroll_from_cli(&state.dir,"owner","es256",&input.public_key,&input.label,&input.grants) {
+    match authz::enroll_from_cli(&state.dir, kind, "es256", &input.public_key, &input.label, &input.grants) {
         Ok((kid,_)) => {
             Json(json!({"kid":kid})).into_response()
         }
@@ -1424,6 +1459,98 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(caps, vec!["history.read"]);
+    }
+    #[tokio::test]
+    async fn trust_accepts_scoped_agent_browser_key_and_refuses_host_wide_or_privileged_grants() {
+        let f = fixture().await;
+        let cookie = cookie(&f).await;
+        let client = reqwest::Client::new();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .unwrap();
+        let kid = super::super::authz::envelope::key_id(key.public_key().as_ref());
+        const S1: &str = "33333333-3333-4333-8333-333333333333";
+        let send = |grants: Value, kind: &str| {
+            client
+                .post(format!("{}/api/trust", f.base))
+                .header("Origin", &f.base)
+                .header("Cookie", &cookie)
+                .json(&json!({
+                    "kid": kid,
+                    "public_key": STANDARD.encode(key.public_key().as_ref()),
+                    "label": "sjuul@arrakis.tech",
+                    "compared": true,
+                    "kind": kind,
+                    "grants": grants,
+                }))
+                .send()
+        };
+        // Unsupported kind, host-wide grants, and privileged capabilities are refused.
+        assert_eq!(
+            send(json!([format!("history.read:{S1}")]), "admin")
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            send(json!(["history.read"]), "agent")
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            send(json!([format!("session.start:{S1}")]), "agent")
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            send(json!([format!("session.manage_sharing:{S1}")]), "agent")
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        // Valid scoped colleague key with read grant + read/write ceiling succeeds once, then 409.
+        let valid = json!([
+            format!("history.read:{S1}"),
+            "ceiling:history.read",
+            "ceiling:session.write",
+        ]);
+        assert_eq!(send(valid.clone(), "agent").await.unwrap().status(), 200);
+        assert_eq!(send(valid, "agent").await.unwrap().status(), 409);
+        let store = super::super::authz::store::Store::open(&f.state.dir).unwrap();
+        let (kind, ceiling): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT kind, ceiling FROM credentials WHERE cred_id = ?1",
+                [&kid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "agent");
+        assert_eq!(ceiling, "history.read,session.write");
+        let grants: Vec<(String, String)> = store
+            .connection()
+            .prepare("SELECT session_id, cap FROM grants WHERE cred_id = ?1")
+            .unwrap()
+            .query_map([&kid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(grants, vec![(S1.to_owned(), "history.read".to_owned())]);
     }
     /// A new owner enrolment via the local trust UI must be able to pick the
     /// owner-only capabilities the browser's delegation asks for (PR refresh,

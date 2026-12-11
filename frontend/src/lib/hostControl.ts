@@ -1405,8 +1405,22 @@ export const hostControl = {
       label: string;
       grants: string[];
       compared: boolean;
+      kind?: "owner" | "agent";
     },
   ): Promise<{ kid: string }> {
+    if (isLocalHost() && hostId === LOCAL_HOST_ID) {
+      const approved = await localRequest<{ kid: string }>("/api/trust", {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+      if (approved?.kid !== request.kid) {
+        throw new HostControlError(
+          "Your host did not confirm the browser key you selected.",
+          "untrusted",
+        );
+      }
+      return { kid: approved.kid };
+    }
     const started = JSON.parse(
       (await channelOperation(
         hostId,

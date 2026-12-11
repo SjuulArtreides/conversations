@@ -1000,7 +1000,9 @@ struct BrowserTrustApproval {
     delegation: Option<String>,
 }
 
-fn browser_trust_grants(request: &super::envelope::BrowserTrust) -> Result<(Vec<u8>, Vec<Grant>)> {
+fn browser_trust_grants(
+    request: &super::envelope::BrowserTrust,
+) -> Result<(Kind, Vec<u8>, Vec<Grant>)> {
     use super::envelope::Cap;
     let public = STANDARD.decode(&request.public_key)?;
     ensure!(
@@ -1011,23 +1013,45 @@ fn browser_trust_grants(request: &super::envelope::BrowserTrust) -> Result<(Vec<
         (1..=4).contains(&request.grants.len()),
         "choose 1–4 permissions"
     );
-    let grants = request
-        .grants
-        .iter()
-        .map(|name| {
-            let cap = Cap::parse(name).context("unknown browser trust permission")?;
-            ensure!(
-                matches!(
-                    cap,
-                    Cap::HistoryRead | Cap::SessionStart | Cap::SessionReopen | Cap::SessionWrite
-                ),
-                "this permission requires local approval"
-            );
-            Grant::parse(name)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    validate_enrollment(Kind::Owner, &request.label, &grants)?;
-    Ok((public, grants))
+    let kind = match request.kind.as_deref() {
+        None | Some("owner") => Kind::Owner,
+        Some("agent") => Kind::Agent,
+        Some(_) => bail!("unsupported credential kind"),
+    };
+    let grants = match kind {
+        Kind::Owner => request
+            .grants
+            .iter()
+            .map(|name| {
+                let cap = Cap::parse(name).context("unknown browser trust permission")?;
+                ensure!(
+                    matches!(
+                        cap,
+                        Cap::HistoryRead
+                            | Cap::SessionStart
+                            | Cap::SessionReopen
+                            | Cap::SessionWrite
+                    ),
+                    "this permission requires local approval"
+                );
+                Grant::parse(name)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Kind::Agent => request
+            .grants
+            .iter()
+            .map(|name| {
+                let grant = Grant::parse(name)?;
+                ensure!(
+                    matches!(grant.cap, Cap::HistoryRead | Cap::SessionWrite),
+                    "colleague browser keys may only hold history.read or session.write"
+                );
+                Ok(grant)
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    validate_enrollment(kind, &request.label, &grants)?;
+    Ok((kind, public, grants))
 }
 
 pub(in crate::commands::local_host) fn browser_trust(
@@ -1138,7 +1162,7 @@ pub(in crate::commands::local_host) fn browser_trust(
                 parent.as_ref().is_none_or(|parent| parent == &approver),
                 "approval must use the delegated passkey"
             );
-            let (public, grants) = browser_trust_grants(&approval.request)?;
+            let (kind, public, grants) = browser_trust_grants(&approval.request)?;
             let tx = store
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1178,14 +1202,16 @@ pub(in crate::commands::local_host) fn browser_trust(
             }
             let kid = Store::insert_credential(
                 &tx,
-                Kind::Owner,
+                kind,
                 Alg::Es256,
                 &public,
                 &approval.request.label,
                 &grants,
             )?;
             Store::set_enrollment_parent(&tx, &kid, &approver)?;
-            super::vouch::queue_grants(&tx, Some(&kid), None, now)?;
+            if kind == Kind::Owner {
+                super::vouch::queue_grants(&tx, Some(&kid), None, now)?;
+            }
             tx.commit()?;
             Ok(serde_json::json!({ "kid": kid }))
         }
