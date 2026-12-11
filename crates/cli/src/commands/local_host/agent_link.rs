@@ -1000,6 +1000,7 @@ pub async fn registered_sessions(dir: &Path) -> Result<Vec<super::protocol::Sess
 }
 
 /// Ask the local host (over its owner-only socket) to start a handoff child.
+#[allow(clippy::too_many_arguments)]
 pub async fn local_handoff(
     dir: &Path,
     source: &str,
@@ -1008,8 +1009,26 @@ pub async fn local_handoff(
     agent: Option<conversations_core::AgentKind>,
     model: Option<String>,
     variant: Option<String>,
+    project_id: Option<String>,
+    inherit_project: bool,
 ) -> Result<serde_json::Value> {
     use super::protocol::{ClientMessage, ServerMessage};
+    if inherit_project || project_id.is_some() {
+        match super::request(dir, ClientMessage::Status)
+            .await
+            .context("the local Conversations host is not reachable")?
+        {
+            ServerMessage::Status {
+                handoff_projects: true,
+                ..
+            } => {}
+            ServerMessage::Status { .. } => bail!(
+                "restart or upgrade the Conversations host onto the updated CLI to assign handoff sessions to projects"
+            ),
+            ServerMessage::Error { message } => bail!("{message}"),
+            _ => bail!("unexpected answer from the local host"),
+        }
+    }
     let reply = super::request(
         dir,
         ClientMessage::Handoff {
@@ -1019,6 +1038,8 @@ pub async fn local_handoff(
             agent,
             model: model.clone(),
             variant: variant.clone(),
+            project_id,
+            inherit_project,
         },
     )
     .await?;
@@ -1027,6 +1048,7 @@ pub async fn local_handoff(
             session_id,
             state,
             error,
+            project_id,
         } => Ok(serde_json::json!({
             "session_id": session_id,
             "source_session_id": source,
@@ -1035,6 +1057,7 @@ pub async fn local_handoff(
             "dispatched": true,
             "model": model,
             "variant": variant,
+            "project_id": project_id,
         })),
         ServerMessage::Error { message } => bail!("{message}"),
         _ => bail!("unexpected answer from the local host"),

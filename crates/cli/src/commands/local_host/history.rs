@@ -114,6 +114,14 @@ pub struct Summary {
     pub last_updated: Option<i64>,
 }
 
+#[derive(Debug)]
+pub struct MessagesSlice {
+    pub total_messages: u64,
+    pub items: Vec<(u64, Message)>,
+    pub has_more: bool,
+    pub has_earlier: bool,
+}
+
 pub struct History {
     conn: Connection,
 }
@@ -288,6 +296,13 @@ impl History {
             "UPDATE linear_refs SET unlinked=1 WHERE session_id=?1 AND url=?2",
             params![session, canonical.url],
         )? > 0)
+    }
+
+    pub fn open_if_exists(dir: &Path) -> Result<Option<Self>> {
+        if !dir.join("history.db").is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Self::open(dir)?))
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
@@ -496,6 +511,132 @@ impl History {
             serde_json::from_str(&json).context("stored message is unreadable")
         })
         .collect()
+    }
+
+    /// Bounded chronological slice of ONE session's history for agent context.
+    /// When `after_seq` is `Some(seq)`, returns up to `limit` messages strictly
+    /// after `seq` in ascending order. When `after_seq` is `None`, returns the
+    /// most recent `limit` messages in ascending order.
+    pub fn messages_page(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<MessagesSlice> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        if limit == 0 || total == 0 {
+            let (has_more, has_earlier) = if total == 0 {
+                (false, false)
+            } else {
+                match after_seq {
+                    Some(after) => {
+                        let after = i64::try_from(after).context("history cursor out of range")?;
+                        let more = self
+                            .conn
+                            .query_row(
+                                "SELECT 1 FROM messages WHERE session_id = ?1 AND seq > ?2 LIMIT 1",
+                                params![session_id, after],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some();
+                        let earlier = after > 0
+                            && self
+                                .conn
+                                .query_row(
+                                    "SELECT 1 FROM messages WHERE session_id = ?1 AND seq <= ?2 LIMIT 1",
+                                    params![session_id, after],
+                                    |_| Ok(()),
+                                )
+                                .optional()?
+                                .is_some();
+                        (more, earlier)
+                    }
+                    None => (false, true),
+                }
+            };
+            return Ok(MessagesSlice {
+                total_messages: total.max(0) as u64,
+                items: Vec::new(),
+                has_more,
+                has_earlier,
+            });
+        }
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        match after_seq {
+            Some(after) => {
+                let after = i64::try_from(after).context("history cursor out of range")?;
+                let mut stmt = self.conn.prepare(
+                    "SELECT seq, message_json FROM messages
+                     WHERE session_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let mut rows: Vec<(u64, Message)> = Vec::with_capacity(limit);
+                let mut has_more = false;
+                for row in stmt.query_map(params![session_id, after, fetch_limit], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (seq, json) = row?;
+                    if rows.len() == limit {
+                        has_more = true;
+                        break;
+                    }
+                    let msg: Message =
+                        serde_json::from_str(&json).context("stored message is unreadable")?;
+                    rows.push((seq as u64, msg));
+                }
+                let has_earlier = if after > 0 {
+                    self.conn
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE session_id = ?1 AND seq <= ?2 LIMIT 1",
+                            params![session_id, after],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                } else {
+                    false
+                };
+                Ok(MessagesSlice {
+                    total_messages: total as u64,
+                    items: rows,
+                    has_more,
+                    has_earlier,
+                })
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT seq, message_json FROM messages
+                     WHERE session_id = ?1
+                     ORDER BY seq DESC LIMIT ?2",
+                )?;
+                let mut rows: Vec<(u64, Message)> = Vec::with_capacity(limit);
+                let mut has_earlier = false;
+                for row in stmt.query_map(params![session_id, fetch_limit], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (seq, json) = row?;
+                    if rows.len() == limit {
+                        has_earlier = true;
+                        break;
+                    }
+                    let msg: Message =
+                        serde_json::from_str(&json).context("stored message is unreadable")?;
+                    rows.push((seq as u64, msg));
+                }
+                rows.reverse();
+                Ok(MessagesSlice {
+                    total_messages: total as u64,
+                    items: rows,
+                    has_more: false,
+                    has_earlier,
+                })
+            }
+        }
     }
 
     /// One bounded page of ONE session's history after sequence `after`, in
@@ -812,6 +953,68 @@ impl History {
         )?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
+
+    /// Full-text search restricted to an explicit allow-list of sessions.
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        sessions: &[String],
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        let Some(expression) = fts_expression(query) else {
+            anyhow::bail!("search query has no searchable words");
+        };
+        if sessions.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 400;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut scored: Vec<(f64, Hit)> = Vec::new();
+        for chunk in sessions.chunks(CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT f.session_id, f.uuid, m.seq, snippet(messages_fts, 0, '[', ']', '…', 12), rank
+                 FROM messages_fts f JOIN messages m ON m.session_id = f.session_id AND m.uuid = f.uuid
+                 WHERE messages_fts MATCH ?1 AND f.session_id IN ({placeholders})
+                 ORDER BY rank LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(expression.clone().into());
+            values.push(limit_i64.into());
+            for sid in chunk {
+                values.push(sid.clone().into());
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+                Ok((
+                    r.get::<_, f64>(4)?,
+                    Hit {
+                        session_id: r.get(0)?,
+                        uuid: r.get(1)?,
+                        seq: r.get::<_, i64>(2)? as u64,
+                        snippet: r.get(3)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                scored.push(row?);
+            }
+        }
+        scored.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+                .then_with(|| a.1.seq.cmp(&b.1.seq))
+        });
+        scored.truncate(limit);
+        Ok(scored.into_iter().map(|(_, hit)| hit).collect())
+    }
+}
+
+pub fn has_searchable_words(query: &str) -> bool {
+    fts_expression(query).is_some()
 }
 
 /// Shared validation for owner-local and signed title changes. Blank clears the override.
@@ -2040,5 +2243,77 @@ mod tests {
             render_search(dir.path(), "kubernetes", None, 5).unwrap(),
             "No matches.\n"
         );
+    }
+
+    #[test]
+    fn messages_page_and_search_sessions_bound_and_isolate_sibling_history() {
+        let dir = private_dir();
+        let mut history = History::open(dir.path()).unwrap();
+        history
+            .ingest(
+                "s1",
+                &source(),
+                &claude_messages(&[
+                    user("m1", "alpha first turn"),
+                    user("m2", "alpha second turn about deployment"),
+                    user("m3", "alpha third turn"),
+                    user("m4", "alpha fourth turn"),
+                ]),
+            )
+            .unwrap();
+        history
+            .ingest(
+                "s2",
+                &source(),
+                &claude_messages(&[user("n1", "beta deployment notes")]),
+            )
+            .unwrap();
+        history
+            .ingest(
+                "outsider",
+                &source(),
+                &claude_messages(&[user("o1", "secret deployment token in outsider")]),
+            )
+            .unwrap();
+
+        let tail = history.messages_page("s1", None, 2).unwrap();
+        assert_eq!(tail.total_messages, 4);
+        assert!(tail.has_earlier);
+        assert!(!tail.has_more);
+        assert_eq!(
+            tail.items
+                .iter()
+                .map(|(seq, m)| (*seq, m.uuid.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(3, "m3"), (4, "m4")]
+        );
+
+        let page1 = history.messages_page("s1", Some(0), 2).unwrap();
+        assert!(!page1.has_earlier);
+        assert!(page1.has_more);
+        assert_eq!(
+            page1.items.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let page2 = history.messages_page("s1", Some(2), 2).unwrap();
+        assert!(page2.has_earlier);
+        assert!(!page2.has_more);
+        assert_eq!(
+            page2.items.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        let allowed = vec!["s1".to_owned(), "s2".to_owned()];
+        let hits = history.search_sessions("deployment", &allowed, 10).unwrap();
+        let hit_sessions: std::collections::BTreeSet<_> =
+            hits.iter().map(|h| h.session_id.as_str()).collect();
+        assert_eq!(hit_sessions, std::collections::BTreeSet::from(["s1", "s2"]));
+        assert!(hits.iter().all(|h| h.session_id != "outsider"));
+        assert!(history.search_sessions("   !!!   ", &allowed, 10).is_err());
+        assert!(history
+            .search_sessions("deployment", &[], 10)
+            .unwrap()
+            .is_empty());
     }
 }

@@ -1675,6 +1675,8 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
             agent,
             model,
             variant,
+            project_id,
+            inherit_project,
         } => {
             let reply = match handoff_local(
                 &host,
@@ -1684,13 +1686,16 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                 agent,
                 model.as_deref(),
                 variant.as_deref(),
+                project_id.as_deref(),
+                inherit_project,
             )
             .await
             {
-                Ok((session_id, state, error)) => ServerMessage::HandoffResult {
+                Ok((session_id, state, error, project_id)) => ServerMessage::HandoffResult {
                     session_id,
                     state,
                     error,
+                    project_id,
                 },
                 Err(error) => ServerMessage::Error {
                     message: format!("{error:#}"),
@@ -1810,6 +1815,7 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                     backend: host.backend,
                     sessions,
                     in_place_sessions: true,
+                    handoff_projects: true,
                 },
                 Err(error) => ServerMessage::Error {
                     message: format!("could not read host status: {error:#}"),
@@ -3859,19 +3865,29 @@ async fn end_handoff_local(host: &Host, source: &str, child: &str) -> Result<(St
 fn handoff_request_digest(
     brief: &str,
     model: Option<&conversations_core::messaging::HandoffModel>,
+    project_id: Option<&str>,
+    inherit_project: bool,
 ) -> Result<Vec<u8>> {
-    // Preserve old model-less request hashes; a model/variant becomes part of the idempotent request.
-    let request_bytes = match model {
-        Some(model) => serde_json::to_vec(&(brief, model))?,
-        None => brief.as_bytes().to_vec(),
+    // Preserve old model-less and project-less request hashes. Request intent
+    // (explicit `project_id` vs `inherit_project: true`) is hashed directly so
+    // idempotent retries stay stable even if the source's project changes or a
+    // target project is deleted while polling.
+    let (domain, request_bytes) = match (model, project_id, inherit_project) {
+        (_, Some(project_id), false) => {
+            (Some(2u8), serde_json::to_vec(&(brief, model, project_id))?)
+        }
+        (_, None, true) => (Some(3u8), serde_json::to_vec(&(brief, model, true))?),
+        (Some(model), None, false) => (Some(1u8), serde_json::to_vec(&(brief, model))?),
+        (None, None, false) => (None, brief.as_bytes().to_vec()),
+        (_, Some(_), true) => unreachable!("inherit_project and project_id are mutually exclusive"),
     };
     let mut digest = ring::digest::digest(&ring::digest::SHA256, &request_bytes)
         .as_ref()
         .to_vec();
-    // Legacy hashes are exactly 32 bytes. A separate 33-byte domain prevents a
-    // crafted plain brief from colliding with the serialized model request.
-    if model.is_some() {
-        digest.insert(0, 1);
+    // Legacy hashes are exactly 32 bytes. Domain-tagged 33-byte hashes prevent
+    // crafted plain briefs or model payloads from aliasing other request kinds.
+    if let Some(tag) = domain {
+        digest.insert(0, tag);
     }
     Ok(digest)
 }
@@ -3880,6 +3896,7 @@ fn handoff_request_digest(
 /// request arrives on the owner-only local socket; nothing remote can reach it
 /// (agent keys have no signed operation that starts a session). The child is
 /// launched from local settings and the host's own working directory.
+#[allow(clippy::too_many_arguments)]
 async fn handoff_local(
     host: &Host,
     source: &str,
@@ -3888,7 +3905,9 @@ async fn handoff_local(
     agent: Option<conversations_core::AgentKind>,
     model: Option<&str>,
     variant: Option<&str>,
-) -> Result<(String, String, Option<String>)> {
+    project_id: Option<&str>,
+    inherit_project: bool,
+) -> Result<(String, String, Option<String>, Option<String>)> {
     use conversations_core::AgentKind;
     ensure!(
         authz::envelope::valid_session_id(source),
@@ -3902,6 +3921,13 @@ async fn handoff_local(
         !brief.trim().is_empty() && brief.len() <= 16 * 1024,
         "brief must be 1 byte to 16 KiB"
     );
+    ensure!(
+        !(inherit_project && project_id.is_some()),
+        "specify either inherit_project or project_id, not both"
+    );
+    if let Some(pid) = project_id {
+        ensure!(authz::envelope::valid_session_id(pid), "invalid project_id");
+    }
     let source_agent = host
         .sessions
         .lock()
@@ -3913,27 +3939,96 @@ async fn handoff_local(
     ensure!(agent != AgentKind::Zsh, "a handoff needs a coding agent");
     let model = conversations_core::messaging::validate_handoff_model(agent, model, variant)
         .map_err(anyhow::Error::msg)?;
-    let digest = handoff_request_digest(brief, model.as_ref())?;
+    let digest = handoff_request_digest(brief, model.as_ref(), project_id, inherit_project)?;
     let child = uuid::Uuid::new_v4().to_string();
-    let (dir, s, i, c, a, d) = (
-        host.dir.clone(),
-        source.to_owned(),
-        idem.to_owned(),
-        child.clone(),
-        agent.as_str().to_owned(),
-        digest.clone(),
-    );
-    let reserved = tokio::task::spawn_blocking(move || {
-        authz::store::Store::open(&dir)?.handoff_reserve(&s, &i, &c, &a, &d)
-    })
-    .await??;
-    if let Err(prior) = reserved {
-        ensure!(
-            prior.brief_sha256 == digest && prior.agent == agent.as_str(),
-            "idempotency key already used for a different handoff"
-        );
-        return Ok((prior.child, prior.state, prior.error));
+
+    enum ReserveStep {
+        Fresh {
+            resolved_project: Option<String>,
+        },
+        Replay {
+            child: String,
+            state: String,
+            error: Option<String>,
+            project_id: Option<String>,
+        },
     }
+
+    let step = {
+        let dir = host.dir.clone();
+        let source_owned = source.to_owned();
+        let idem_owned = idem.to_owned();
+        let child_owned = child.clone();
+        let agent_str = agent.as_str().to_owned();
+        let digest_owned = digest.clone();
+        let requested_project = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || -> Result<ReserveStep> {
+            let mut store = authz::store::Store::open(&dir)?;
+            if inherit_project || requested_project.is_some() {
+                ensure!(
+                    store.paired_tools_allowed(&source_owned, authz::store::now_secs())?,
+                    "Other people can type into this session, so it cannot assign handoff sessions to local projects. Tell the human."
+                );
+            }
+            let replay = |prior: authz::store::HandoffRow| -> Result<ReserveStep> {
+                ensure!(
+                    prior.brief_sha256 == digest_owned && prior.agent == agent_str,
+                    "idempotency key already used for a different handoff"
+                );
+                let prior_project = match super::projects::Projects::open_if_exists(&dir)? {
+                    Some(projects) => projects.membership(&prior.child)?,
+                    None => None,
+                };
+                Ok(ReserveStep::Replay {
+                    child: prior.child,
+                    state: prior.state,
+                    error: prior.error,
+                    project_id: prior_project,
+                })
+            };
+            // Check an existing reservation BEFORE validating live project
+            // existence or resolving source membership, so retries/polls stay
+            // idempotent even if the source moved projects or the project was deleted.
+            if let Some(prior) = store.handoff_get(&source_owned, &idem_owned)? {
+                return replay(prior);
+            }
+            let resolved_project = if let Some(pid) = requested_project {
+                let exists = super::projects::Projects::open_if_exists(&dir)?
+                    .and_then(|projects| projects.get(&pid).transpose())
+                    .transpose()?
+                    .is_some();
+                ensure!(exists, "unknown local project");
+                Some(pid)
+            } else if inherit_project {
+                match super::projects::Projects::open_if_exists(&dir)? {
+                    Some(projects) => projects.membership(&source_owned)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match store.handoff_reserve(
+                &source_owned,
+                &idem_owned,
+                &child_owned,
+                &agent_str,
+                &digest_owned,
+            )? {
+                Ok(()) => Ok(ReserveStep::Fresh { resolved_project }),
+                Err(prior) => replay(prior),
+            }
+        })
+        .await??
+    };
+    let resolved_project = match step {
+        ReserveStep::Replay {
+            child,
+            state,
+            error,
+            project_id,
+        } => return Ok((child, state, error, project_id)),
+        ReserveStep::Fresh { resolved_project } => resolved_project,
+    };
     let outcome: Result<()> = async {
         let settings = super::settings::Settings::load(&host.dir)?;
         let launcher = if settings.launch.default_launcher.supports(agent) {
@@ -3972,16 +4067,36 @@ async fn handoff_local(
             },
         )?;
         ensure!(recorded, "a local record for this session already exists");
-        authz::store::Store::open(&host.dir)?.link_handoff(source, &child)?;
-        if let Some(model) = &model {
-            authz::store::Store::open(&host.dir)?.set_handoff_model(&child, model)?;
-        }
-        if host.cmux.is_some() {
-            authz::store::Store::open(&host.dir)?.open_for_restore(&child, &host.server)?;
+        let setup: Result<()> = (|| {
+            authz::store::Store::open(&host.dir)?.link_handoff(source, &child)?;
+            if let Some(model) = &model {
+                authz::store::Store::open(&host.dir)?.set_handoff_model(&child, model)?;
+            }
+            if let Some(project_id) = resolved_project.as_deref() {
+                super::projects::Projects::open(&host.dir)?.assign(&child, Some(project_id))?;
+            }
+            if host.cmux.is_some() {
+                authz::store::Store::open(&host.dir)?.open_for_restore(&child, &host.server)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            let _ = authz::forget_started(&host.dir, &launch.id);
+            if resolved_project.is_some() {
+                let _ = super::projects::Projects::open_if_exists(&host.dir).and_then(|p| {
+                    p.map_or(Ok(()), |mut projects| projects.assign(&launch.id, None))
+                });
+            }
+            return Err(error);
         }
         if let Err(error) = host.launch(&launch).await {
             if !authz::dispatch::is_uncertain(&error) {
                 let _ = authz::forget_started(&host.dir, &launch.id);
+                if resolved_project.is_some() {
+                    let _ = super::projects::Projects::open_if_exists(&host.dir).and_then(|p| {
+                        p.map_or(Ok(()), |mut projects| projects.assign(&launch.id, None))
+                    });
+                }
             }
             return Err(error);
         }
@@ -3989,11 +4104,12 @@ async fn handoff_local(
     }
     .await;
     if outcome.is_ok() && agent == AgentKind::OpenCode && model.is_some() {
-        let (dir, source, idem, monitor_child) = (
+        let (dir, source, idem, monitor_child, has_project) = (
             host.dir.clone(),
             source.to_owned(),
             idem.to_owned(),
             child.clone(),
+            resolved_project.is_some(),
         );
         tokio::spawn(async move {
             let result =
@@ -4004,6 +4120,13 @@ async fn handoff_local(
                     if !f.may_be_running {
                         let _ = authz::store::Store::open(&dir)
                             .and_then(|mut s| s.close_for_restore(&monitor_child));
+                        if has_project {
+                            let _ = super::projects::Projects::open_if_exists(&dir).and_then(|p| {
+                                p.map_or(Ok(()), |mut projects| {
+                                    projects.assign(&monitor_child, None)
+                                })
+                            });
+                        }
                     }
                     (
                         if f.may_be_running {
@@ -4021,17 +4144,19 @@ async fn handoff_local(
                 eprintln!("Cannot persist handoff confirmation: {error:#}");
             }
         });
-        return Ok((child, "starting".into(), None));
+        return Ok((child, "starting".into(), None, resolved_project));
     }
-    let (state, error) = match &outcome {
-        Ok(()) => ("started".to_owned(), None),
+    let (state, error, kept_project) = match &outcome {
+        Ok(()) => ("started".to_owned(), None, true),
         Err(error) if authz::dispatch::is_uncertain(error) => (
             "uncertain".to_owned(),
             Some(format!("{error:#}").chars().take(500).collect::<String>()),
+            true,
         ),
         Err(error) => (
             "failed".to_owned(),
             Some(format!("{error:#}").chars().take(500).collect::<String>()),
+            false,
         ),
     };
     let (dir, s, i, st, er) = (
@@ -4045,7 +4170,8 @@ async fn handoff_local(
         authz::store::Store::open(&dir)?.handoff_finish(&s, &i, &st, er.as_deref())
     })
     .await??;
-    Ok((child, state, error))
+    let returned_project = kept_project.then_some(resolved_project).flatten();
+    Ok((child, state, error, returned_project))
 }
 
 /// Report the recorded state of the message the signing key sent as operation
@@ -6904,9 +7030,21 @@ esac
             variant: None,
         };
         let crafted = serde_json::to_string(&("work", &model)).unwrap();
-        let legacy = handoff_request_digest(&crafted, None).unwrap();
-        let selected = handoff_request_digest("work", Some(&model)).unwrap();
+        let legacy = handoff_request_digest(&crafted, None, None, false).unwrap();
+        let selected = handoff_request_digest("work", Some(&model), None, false).unwrap();
+        let with_project =
+            handoff_request_digest("work", Some(&model), Some("proj-1"), false).unwrap();
+        let with_other_project =
+            handoff_request_digest("work", Some(&model), Some("proj-2"), false).unwrap();
+        let project_only = handoff_request_digest("work", None, Some("proj-1"), false).unwrap();
+        let inherited = handoff_request_digest("work", None, None, true).unwrap();
+        let plain = handoff_request_digest("work", None, None, false).unwrap();
         assert_ne!(legacy, selected);
+        assert_ne!(selected, with_project);
+        assert_ne!(with_project, with_other_project);
+        assert_ne!(project_only, plain);
+        assert_ne!(inherited, plain);
+        assert_ne!(inherited, project_only);
         assert_eq!(
             legacy,
             ring::digest::digest(&ring::digest::SHA256, crafted.as_bytes()).as_ref()

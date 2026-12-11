@@ -24,7 +24,7 @@ mod order;
 mod pr_cache_tests;
 mod pr_metadata;
 pub(crate) mod private_peer;
-mod projects;
+pub(crate) mod projects;
 pub(crate) mod protocol;
 pub(crate) mod publication;
 mod readiness;

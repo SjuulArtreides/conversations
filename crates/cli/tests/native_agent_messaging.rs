@@ -3158,6 +3158,657 @@ async fn paired_start_and_end_refuse_rewritten_relay_signaling() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_tools_expose_same_project_roster_and_history_with_strict_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, json!({}));
+    host.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    host.start_session(U).await;
+
+    let stopped = "11111111-2222-4333-8444-555555555555";
+    let ungrouped = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    host.start_session(ungrouped).await;
+    host.authz_sql(&format!(
+        "INSERT INTO sessions(session_id,agent,cwd,resume_id,launcher,adk_statusline,origin,created_at,updated_at)
+         VALUES('{stopped}','claude','/tmp/alpha-stopped','{stopped}','opencode',0,'signed_start',100,100);"
+    ));
+
+    let p1 = "aaaaaaaa-1111-4111-8111-111111111111";
+    let p2 = "bbbbbbbb-2222-4222-8222-222222222222";
+    let projects_path = host.runtime.join("projects.db");
+    {
+        let conn = rusqlite::Connection::open(&projects_path).unwrap();
+        std::fs::set_permissions(&projects_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT,color TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+             CREATE TABLE project_sessions(session_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE);
+             CREATE INDEX project_members ON project_sessions(project_id,session_id);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Alpha','Alpha project work','emerald','2026-12-11T00:00:00Z','2026-12-11T00:00:00Z')",
+            [p1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Beta','Secret beta work','rose','2026-12-11T00:00:00Z','2026-12-11T00:00:00Z')",
+            [p2],
+        )
+        .unwrap();
+        for (sid, pid) in [(S, p1), (T, p1), (stopped, p1), (U, p2)] {
+            conn.execute(
+                "INSERT INTO project_sessions(session_id,project_id) VALUES(?1,?2)",
+                [sid, pid],
+            )
+            .unwrap();
+        }
+    }
+
+    // Seed transcripts for live sibling T, stopped sibling `stopped`, and other-project session U.
+    let history_path = host.runtime.join("history.db");
+    {
+        let conn = rusqlite::Connection::open(&history_path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS imported_sessions(session_id TEXT PRIMARY KEY, title TEXT, remote_cwd TEXT);
+             CREATE TABLE IF NOT EXISTS local_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL, uuid TEXT NOT NULL, seq INTEGER NOT NULL, message_json TEXT NOT NULL, sha256 BLOB NOT NULL, agent TEXT NOT NULL, native_id TEXT NOT NULL, source TEXT NOT NULL, first_ingested INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_id, uuid));
+             CREATE TABLE IF NOT EXISTS linear_refs(session_id TEXT NOT NULL, url TEXT NOT NULL, workspace TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, unlinked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id,url));
+             CREATE TABLE IF NOT EXISTS linear_backfilled(session_id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS terminal_prs(session_id TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(session_id, url));
+             CREATE TABLE IF NOT EXISTS host_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, seq);
+             CREATE INDEX IF NOT EXISTS messages_activity ON messages(session_id, updated_at);
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, session_id UNINDEXED, uuid UNINDEXED, tokenize = 'unicode61');
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        let insert_msg = |sid: &str,
+                          uuid: &str,
+                          seq: i64,
+                          role: &str,
+                          text: &str,
+                          blocks: Value,
+                          ts: i64| {
+            let msg = json!({
+                "uuid": uuid,
+                "parent_uuid": null,
+                "is_sidechain": false,
+                "role": role,
+                "kind": "mixed",
+                "timestamp": "2026-12-11T10:00:00Z",
+                "model": null,
+                "text": text,
+                "blocks": blocks,
+                "usage": null,
+                "raw": {},
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO messages(session_id,uuid,seq,message_json,sha256,agent,native_id,source,first_ingested,updated_at)
+                 VALUES(?1,?2,?3,?4,x'00','claude',?1,'fixture',?5,?5)",
+                rusqlite::params![sid, uuid, seq, msg, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages_fts(text,session_id,uuid) VALUES(?1,?2,?3)",
+                rusqlite::params![text, sid, uuid],
+            )
+            .unwrap();
+        };
+        insert_msg(
+            T,
+            "t-1",
+            1001,
+            "user",
+            "Check deployment zebraalphaplan in sibling T",
+            json!([{"type": "text", "text": "Check deployment zebraalphaplan in sibling T"}]),
+            200,
+        );
+        insert_msg(
+            T,
+            "t-2",
+            1002,
+            "assistant",
+            "Checked config",
+            json!([
+                {"type": "thinking", "thinking": "HIDDEN_THOUGHT_SIBLING"},
+                {"type": "text", "text": "Checked config"},
+                {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"path": "deploy.yaml"}},
+                {"type": "tool_result", "tool_use_id": "tu1", "content": "VERBOSE_TOOL_PAYLOAD"}
+            ]),
+            201,
+        );
+        insert_msg(
+            stopped,
+            "h-1",
+            1,
+            "user",
+            "Historical zebraalphaplan notes from stopped session",
+            json!([{"type": "text", "text": "Historical zebraalphaplan notes from stopped session"}]),
+            150,
+        );
+        insert_msg(
+            U,
+            "u-1",
+            1,
+            "user",
+            "CONFIDENTIAL_BETA_SECRET zebraalphaplan in project Beta",
+            json!([{"type": "text", "text": "CONFIDENTIAL_BETA_SECRET zebraalphaplan in project Beta"}]),
+            300,
+        );
+        conn.execute(
+            "INSERT INTO local_titles(session_id,title,updated_at) VALUES(?1,'Stopped design review',150)",
+            [stopped],
+        )
+        .unwrap();
+    }
+
+    let mut mcp_s = host.mcp(S, false, &[]).await;
+    let mut mcp_ungrouped = host.mcp(ungrouped, false, &[]).await;
+
+    // 1. sessions_list tags local project metadata and same_project accurately.
+    let peers = mcp_s.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(peers["local_project"]["id"], p1);
+    assert_eq!(peers["local_project"]["name"], "Alpha");
+    assert_eq!(peers["local_project"]["color"], "emerald");
+    let peer_list = peers["sessions"].as_array().unwrap();
+    let peer_t = peer_list.iter().find(|r| r["session_id"] == T).unwrap();
+    assert_eq!(peer_t["project_id"], p1);
+    assert_eq!(peer_t["project_name"], "Alpha");
+    assert_eq!(peer_t["same_project"], true);
+    let peer_u = peer_list.iter().find(|r| r["session_id"] == U).unwrap();
+    assert_eq!(peer_u["project_id"], p2);
+    assert_eq!(peer_u["project_name"], "Beta");
+    assert_eq!(peer_u["same_project"], false);
+    let peer_ungrouped = peer_list
+        .iter()
+        .find(|r| r["session_id"] == ungrouped)
+        .unwrap();
+    assert!(peer_ungrouped.get("project_id").is_none());
+
+    // 2. project_sessions returns Alpha roster (active + stopped), never Beta.
+    let roster = mcp_s.tool("project_sessions", json!({})).await.unwrap();
+    assert_eq!(roster["project"]["id"], p1);
+    assert_eq!(roster["project"]["name"], "Alpha");
+    let members = roster["sessions"].as_array().unwrap();
+    let member_ids: Vec<&str> = members
+        .iter()
+        .map(|m| m["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(members.len(), 3);
+    assert!(member_ids.contains(&S));
+    assert!(member_ids.contains(&T));
+    assert!(member_ids.contains(&stopped));
+    assert!(!member_ids.contains(&U));
+    // Active sessions come before stopped sessions.
+    assert_eq!(members.last().unwrap()["session_id"], stopped);
+    assert_eq!(members.last().unwrap()["running"], false);
+    assert_eq!(members.last().unwrap()["title"], "Stopped design review");
+    assert_eq!(members.last().unwrap()["can_message"], false);
+    let live_t = members.iter().find(|m| m["session_id"] == T).unwrap();
+    assert_eq!(live_t["running"], true);
+    assert_eq!(live_t["can_message"], true);
+
+    let running_only = mcp_s
+        .tool("project_sessions", json!({"include_stopped": false}))
+        .await
+        .unwrap();
+    assert_eq!(running_only["sessions"].as_array().unwrap().len(), 2);
+
+    // 3. Ungrouped session gets project: null and is refused on read/search.
+    let empty_roster = mcp_ungrouped
+        .tool("project_sessions", json!({}))
+        .await
+        .unwrap();
+    assert!(empty_roster["project"].is_null());
+    assert_eq!(empty_roster["sessions"], json!([]));
+    assert!(mcp_ungrouped
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .is_err());
+    assert!(mcp_ungrouped
+        .tool("project_session_search", json!({"query": "zebraalphaplan"}))
+        .await
+        .is_err());
+
+    // 4. project_session_read works for active sibling T and stopped sibling `stopped`,
+    //    summarizes tool calls by default, exposes details on opt-in, and refuses project Beta (U).
+    let read_t = mcp_s
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .unwrap();
+    assert_eq!(read_t["untrusted_peer_content"], true);
+    assert!(read_t["total_messages"].as_u64().unwrap() >= 2);
+    let msgs_t = read_t["messages"].as_array().unwrap();
+    let msg_t2 = msgs_t
+        .iter()
+        .find(|m| m["seq"] == 1002)
+        .expect("seeded assistant turn in sibling T");
+    assert!(msg_t2["text"].as_str().unwrap().contains("[tool: Read]"));
+    assert!(!msg_t2["text"]
+        .as_str()
+        .unwrap()
+        .contains("VERBOSE_TOOL_PAYLOAD"));
+    assert!(!msg_t2["text"]
+        .as_str()
+        .unwrap()
+        .contains("HIDDEN_THOUGHT_SIBLING"));
+
+    let read_t_detailed = mcp_s
+        .tool(
+            "project_session_read",
+            json!({"session_id": T, "after_seq": 1001, "include_tool_details": true}),
+        )
+        .await
+        .unwrap();
+    let detailed_msgs = read_t_detailed["messages"].as_array().unwrap();
+    let detailed_t2 = detailed_msgs
+        .iter()
+        .find(|m| m["seq"] == 1002)
+        .expect("detailed assistant turn after_seq=1001");
+    assert!(detailed_t2["text"]
+        .as_str()
+        .unwrap()
+        .contains("VERBOSE_TOOL_PAYLOAD"));
+    assert!(!detailed_t2["text"]
+        .as_str()
+        .unwrap()
+        .contains("HIDDEN_THOUGHT_SIBLING"));
+
+    let read_stopped = mcp_s
+        .tool("project_session_read", json!({"session_id": stopped}))
+        .await
+        .unwrap();
+    assert_eq!(read_stopped["running"], false);
+    assert!(read_stopped["messages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Historical zebraalphaplan notes"));
+
+    let cross_project = mcp_s
+        .tool("project_session_read", json!({"session_id": U}))
+        .await
+        .unwrap_err();
+    assert!(
+        cross_project.contains("not in this session's local project"),
+        "{cross_project}"
+    );
+    let unknown = mcp_s
+        .tool(
+            "project_session_read",
+            json!({"session_id": "99999999-9999-4999-8999-999999999999"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cross_project, unknown);
+
+    // 5. project_session_search finds matches in active T and stopped `stopped`, never Beta U.
+    let search = mcp_s
+        .tool("project_session_search", json!({"query": "zebraalphaplan"}))
+        .await
+        .unwrap();
+    assert_eq!(search["untrusted_peer_content"], true);
+    let hits = search["hits"].as_array().unwrap();
+    let hit_sessions: std::collections::BTreeSet<&str> = hits
+        .iter()
+        .map(|h| h["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hit_sessions,
+        std::collections::BTreeSet::from([T, stopped]),
+        "{hits:?}"
+    );
+    assert!(!serde_json::to_string(&search)
+        .unwrap()
+        .contains("CONFIDENTIAL_BETA_SECRET"));
+    let cross_search = mcp_s
+        .tool(
+            "project_session_search",
+            json!({"query": "zebraalphaplan", "session_id": U}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cross_search.contains("not in this session's local project"),
+        "{cross_search}"
+    );
+
+    // Valid same-project session_id filter narrows results to that single session.
+    let filtered_search = mcp_s
+        .tool(
+            "project_session_search",
+            json!({"query": "zebraalphaplan", "session_id": stopped}),
+        )
+        .await
+        .unwrap();
+    let filtered_hits = filtered_search["hits"].as_array().unwrap();
+    assert_eq!(filtered_hits.len(), 1);
+    assert_eq!(filtered_hits[0]["session_id"], stopped);
+    assert_eq!(filtered_hits[0]["running"], false);
+
+    // 6. Guest-writable session is refused on all project tools and stripped of project metadata.
+    host.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{S}','session.write',0,NULL);
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{T}','session.write',0,NULL);"
+    ));
+    let shared_peers = mcp_s.tool("sessions_list", json!({})).await.unwrap();
+    assert!(shared_peers.get("local_project").is_none());
+    assert!(shared_peers["sessions"][0].get("project_id").is_none());
+    for (tool, args) in [
+        ("project_sessions", json!({})),
+        ("project_session_read", json!({"session_id": T})),
+        ("project_session_search", json!({"query": "zebraalphaplan"})),
+    ] {
+        let err = mcp_s.tool(tool, args).await.unwrap_err();
+        assert!(err.contains("Other people can type"), "{tool}: {err}");
+    }
+
+    // 7. Nothing about private projects or sibling transcripts reached central.
+    for marker in [p1, p2, "zebraalphaplan", "CONFIDENTIAL_BETA_SECRET"] {
+        assert!(
+            central.recorded.containing(marker).is_empty(),
+            "private project marker leaked to central: {marker}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_handoff_project_inheritance_is_opt_in_and_strictly_validated() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, json!({}));
+    host.start().await;
+    host.start_session(S).await;
+
+    let p1 = "cccccccc-1111-4111-8111-111111111111";
+    let p2 = "dddddddd-2222-4222-8222-222222222222";
+    let projects_path = host.runtime.join("projects.db");
+    {
+        let conn = rusqlite::Connection::open(&projects_path).unwrap();
+        std::fs::set_permissions(&projects_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT,color TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+             CREATE TABLE project_sessions(session_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE);
+             CREATE INDEX project_members ON project_sessions(project_id,session_id);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'SourceProject',NULL,'blue','2026-12-11T00:00:00Z','2026-12-11T00:00:00Z')",
+            [p1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'ExplicitProject',NULL,'amber','2026-12-11T00:00:00Z','2026-12-11T00:00:00Z')",
+            [p2],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_sessions(session_id,project_id) VALUES(?1,?2)",
+            [S, p1],
+        )
+        .unwrap();
+    }
+
+    let mut mcp = host.mcp(S, false, &[]).await;
+
+    // 0. Solo owner-only session in a local project still surfaces `local_project` in sessions_list.
+    let solo_peers = mcp.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(solo_peers["local_project"]["id"], p1);
+    assert_eq!(solo_peers["local_project"]["name"], "SourceProject");
+    assert_eq!(solo_peers["sessions"], json!([]));
+    assert_eq!(solo_peers["central_status"], "source_not_listed");
+
+    // 1. Default handoff (inherit_project omitted) starts ungrouped.
+    let ungrouped_child = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Default ungrouped task",
+                "idempotency_key": "handoff-default-ungrouped",
+                "agent": "claude",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ungrouped_child["project_id"].is_null());
+    let ungrouped_id = ungrouped_child["session_id"].as_str().unwrap();
+
+    // 2. Opt-in inherit_project=true assigns child to S's project (p1).
+    let inherited = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Inherited project task",
+                "idempotency_key": "handoff-inherit-p1",
+                "agent": "claude",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inherited["project_id"], p1);
+    let inherited_id = inherited["session_id"].as_str().unwrap();
+
+    // Idempotent retry returns the same child and project_id; changing project args under same key fails.
+    let retry = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Inherited project task",
+                "idempotency_key": "handoff-inherit-p1",
+                "agent": "claude",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry["session_id"], inherited_id);
+    assert_eq!(retry["project_id"], p1);
+    let conflict = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Inherited project task",
+                "idempotency_key": "handoff-inherit-p1",
+                "agent": "claude",
+                "project_id": p2,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        conflict.contains("idempotency key already used"),
+        "{conflict}"
+    );
+
+    // 3. Explicit project_id assigns child to p2.
+    let explicit = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Explicit project task",
+                "idempotency_key": "handoff-explicit-p2",
+                "agent": "claude",
+                "project_id": p2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit["project_id"], p2);
+    let explicit_id = explicit["session_id"].as_str().unwrap();
+
+    // Confirm assignments in projects.db and via project_sessions.
+    {
+        let conn = rusqlite::Connection::open(&projects_path).unwrap();
+        let lookup = |sid: &str| -> Option<String> {
+            rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT project_id FROM project_sessions WHERE session_id=?1",
+                [sid],
+                |r| r.get(0),
+            ))
+            .unwrap()
+        };
+        assert_eq!(lookup(ungrouped_id), None);
+        assert_eq!(lookup(inherited_id).as_deref(), Some(p1));
+        assert_eq!(lookup(explicit_id).as_deref(), Some(p2));
+    }
+
+    // 3b. Idempotent retries remain stable even if source moves projects or an explicit target project is deleted.
+    {
+        let conn = rusqlite::Connection::open(&projects_path).unwrap();
+        conn.execute(
+            "UPDATE project_sessions SET project_id=?2 WHERE session_id=?1",
+            [S, p2],
+        )
+        .unwrap();
+    }
+    let retry_after_move = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Inherited project task",
+                "idempotency_key": "handoff-inherit-p1",
+                "agent": "claude",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_after_move["session_id"], inherited_id);
+    assert_eq!(retry_after_move["project_id"], p1);
+
+    {
+        let conn = rusqlite::Connection::open(&projects_path).unwrap();
+        conn.execute("DELETE FROM projects WHERE id=?1", [p2])
+            .unwrap();
+    }
+    let retry_after_delete = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Explicit project task",
+                "idempotency_key": "handoff-explicit-p2",
+                "agent": "claude",
+                "project_id": p2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_after_delete["session_id"], explicit_id);
+    assert!(retry_after_delete["project_id"].is_null());
+
+    // Source is now ungrouped (p2 deleted): inherit_project=true starts ungrouped,
+    // and cannot alias inherit_project=false under the same idempotency key.
+    let ungrouped_inherit = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Ungrouped inherit",
+                "idempotency_key": "handoff-ungrouped-inherit",
+                "agent": "claude",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ungrouped_inherit["project_id"].is_null());
+    let mismatch_inherit = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Ungrouped inherit",
+                "idempotency_key": "handoff-ungrouped-inherit",
+                "agent": "claude",
+                "inherit_project": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch_inherit.contains("idempotency key already used"),
+        "{mismatch_inherit}"
+    );
+
+    // 4. Validation errors: both flags, unknown project_id, paired machine + project.
+    let both_err = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Bad both",
+                "idempotency_key": "handoff-both",
+                "agent": "claude",
+                "inherit_project": true,
+                "project_id": p2,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(both_err.contains("not both"), "{both_err}");
+
+    let unknown_err = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Unknown project",
+                "idempotency_key": "handoff-unknown-proj",
+                "agent": "claude",
+                "project_id": "eeeeeeee-3333-4333-8333-333333333333",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_err.contains("unknown local project"),
+        "{unknown_err}"
+    );
+
+    let paired_err = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Paired with project",
+                "idempotency_key": "handoff-paired-proj",
+                "agent": "claude",
+                "machine": "other-mac",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(paired_err.contains("host-scoped"), "{paired_err}");
+
+    // 5. Guest-writable source cannot assign handoff children to local projects.
+    host.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{S}','session.write',0,NULL);"
+    ));
+    let guest_err = mcp
+        .tool(
+            "sessions_handoff",
+            json!({
+                "brief": "Guest trying to assign project",
+                "idempotency_key": "handoff-guest-proj",
+                "agent": "claude",
+                "inherit_project": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(guest_err.contains("Other people can type"), "{guest_err}");
+}
+
 // ------------------------------------------------------------------- turn --
 
 struct Turn {

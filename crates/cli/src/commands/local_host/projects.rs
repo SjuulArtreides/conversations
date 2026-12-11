@@ -6,11 +6,17 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub(super) struct Projects {
+pub(crate) struct Projects {
     pub(super) conn: Connection,
 }
 impl Projects {
-    pub(super) fn open(dir: &Path) -> Result<Self> {
+    pub(crate) fn open_if_exists(dir: &Path) -> Result<Option<Self>> {
+        if !dir.join("projects.db").is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Self::open(dir)?))
+    }
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
         let mut conn = open_private(dir, "projects.db")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(version <= 2, "project database was written by a newer host");
@@ -31,10 +37,10 @@ impl Projects {
         }
         Ok(Self { conn })
     }
-    pub(super) fn get(&self, id: &str) -> Result<Option<Project>> {
+    pub(crate) fn get(&self, id: &str) -> Result<Option<Project>> {
         Ok(self.conn.query_row("SELECT id,name,description,color,created_at,updated_at,(SELECT COUNT(*) FROM project_sessions WHERE project_id=projects.id) FROM projects WHERE id=?1", [id], project_row).optional()?)
     }
-    pub(super) fn list(&self) -> Result<Vec<Project>> {
+    pub(crate) fn list(&self) -> Result<Vec<Project>> {
         Ok(self.conn.prepare("SELECT id,name,description,color,created_at,updated_at,(SELECT COUNT(*) FROM project_sessions WHERE project_id=projects.id) FROM projects ORDER BY updated_at DESC,id")?.query_map([],project_row)?.collect::<rusqlite::Result<_>>()?)
     }
     pub(super) fn create(
@@ -82,7 +88,7 @@ impl Projects {
             .execute("DELETE FROM projects WHERE id=?1", [id])?;
         Ok(changed > 0)
     }
-    pub(super) fn members(&self, id: &str) -> Result<Vec<String>> {
+    pub(crate) fn members(&self, id: &str) -> Result<Vec<String>> {
         Ok(self
             .conn
             .prepare(
@@ -91,7 +97,7 @@ impl Projects {
             .query_map([id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub(super) fn membership(&self, session: &str) -> Result<Option<String>> {
+    pub(crate) fn membership(&self, session: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
@@ -101,7 +107,7 @@ impl Projects {
             )
             .optional()?)
     }
-    pub(super) fn memberships(&self) -> Result<HashMap<String, String>> {
+    pub(crate) fn memberships(&self) -> Result<HashMap<String, String>> {
         let mut stmt = self
             .conn
             .prepare("SELECT session_id, project_id FROM project_sessions")?;
@@ -115,7 +121,7 @@ impl Projects {
         }
         Ok(map)
     }
-    pub(super) fn assign(&mut self, session: &str, project: Option<&str>) -> Result<()> {
+    pub(crate) fn assign(&mut self, session: &str, project: Option<&str>) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

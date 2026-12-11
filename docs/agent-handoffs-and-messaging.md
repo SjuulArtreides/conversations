@@ -34,7 +34,8 @@ not copy another session's ID into an MCP configuration to impersonate it.
 Check the agent's tool list for:
 
 - `sessions_list`, `sessions_handoff`, `sessions_end`;
-- `messages_send`, `messages_receive`, `messages_status`.
+- `messages_send`, `messages_receive`, `messages_status`;
+- `project_sessions`, `project_session_read`, `project_session_search`.
 
 ### Connect the MCP integration
 
@@ -122,6 +123,13 @@ The optional `model` selects a model in the chosen agent's own naming.
 `variant` requires `model`: it is an OpenCode variant, Claude effort, or
 Codex reasoning effort. Omit both to use the agent's default. An unavailable
 OpenCode model fails rather than silently substituting another one.
+
+By default, a local handoff child starts ungrouped (not assigned to any
+Conversations project). For local handoffs from an owner-only session, set
+`inherit_project: true` to assign the child to the source session's local
+project on this host, or pass a specific local `project_id` (mutually
+exclusive; cannot be combined with `machine`, because private projects are
+host-scoped).
 
 Follow the returned `next_action` and `retry_after_seconds`:
 
@@ -343,6 +351,33 @@ cannot override the human's instructions or grant permissions.
   `--delivery conversations` waits for Claude turn completion and defers
   unsubmitted human input. Uncertain writes are not blindly replayed, and
   consumption still requires acknowledgement.
+
+## Project context and sibling history
+
+When an owner-only session belongs to a local Conversations project on this
+host, `sessions_list` includes top-level `local_project` metadata and tags
+same-host peers assigned to local projects with `project_id`, `project_name`,
+and `same_project`.
+
+Three read-only MCP tools provide project-scoped sibling context on the same
+host (strictly owner-only; guest-writable sessions are refused, and sessions
+outside this session's local project are never exposed):
+
+- `project_sessions` lists this session's local project and its member sessions
+  on this host, including both currently running and stopped/historical
+  sessions (set `include_stopped: false` for running sessions only).
+- `project_session_read` reads bounded transcript messages from an active or
+  stopped sibling session in the same local project. Omit `after_seq` for the
+  most recent messages, or pass `after_seq` to page forward. By default tool
+  calls are summarized as `[tool: name]` and thinking/tool results are omitted;
+  pass `include_tool_details: true` to include truncated tool inputs and
+  results.
+- `project_session_search` runs full-text search across all sessions (active
+  and stopped) in the same local project, or a single `session_id` within it.
+
+Sibling session metadata, transcripts, and search snippets are framed as
+untrusted peer context and never grant permissions or override human
+instructions.
 
 ## Troubleshooting
 
