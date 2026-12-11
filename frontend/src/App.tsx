@@ -43,6 +43,18 @@ function HostLinkSignIn() {
   return <Spinner label="Opening sign in…" />;
 }
 
+const SESSION_AFTER_LOGIN = "conversations.session-after-login";
+
+function SessionSignIn() {
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  React.useEffect(() => {
+    sessionStorage.setItem(SESSION_AFTER_LOGIN, pathname + search);
+    navigate("/login", { replace: true });
+  }, [pathname, search, navigate]);
+  return <Spinner label="Opening sign in…" />;
+}
+
 export default function App() {
   const { isLoading, authEnabled, user } = useAuth();
   const host = useLocalHost();
@@ -69,7 +81,16 @@ export default function App() {
   React.useEffect(() => {
     if (!isLoading && !needsLogin && !host.local && location.pathname === "/") {
       const hash = takeHostLinkAfterLogin();
-      if (hash) navigate({ pathname: "/host-link", hash }, { replace: true });
+      const session = sessionStorage.getItem(SESSION_AFTER_LOGIN);
+      sessionStorage.removeItem(SESSION_AFTER_LOGIN);
+      if (hash) {
+        navigate({ pathname: "/host-link", hash }, { replace: true });
+      } else if (
+        session &&
+        /^\/(?:private|sessions)\/[^/?#\\]+(?:\?[^#]*)?$/.test(session)
+      ) {
+        navigate(session, { replace: true });
+      }
     }
   }, [isLoading, needsLogin, host.local, location.pathname, navigate]);
 
@@ -118,9 +139,15 @@ export default function App() {
             <Route path="/" element={protect(<SessionList />)} />
             <Route
               path="/sessions/:id"
-              element={protect(
-                host.local ? <PrivateSessionView /> : <SessionRoute />,
-              )}
+              element={
+                needsLogin ? (
+                  <SessionSignIn />
+                ) : host.local ? (
+                  <PrivateSessionView />
+                ) : (
+                  <SessionRoute />
+                )
+              }
             />
             {/* Legacy: live and stored share one URL now. Redirect old /live/:id
                 links (bookmarks, copied URLs) to the unified session route. */}
@@ -147,7 +174,7 @@ export default function App() {
             <Route path="/private" element={protect(<PrivateSessionList />)} />
             <Route
               path="/private/:id"
-              element={protect(<PrivateSessionView />)}
+              element={needsLogin ? <SessionSignIn /> : <PrivateSessionView />}
             />
             <Route
               path="*"

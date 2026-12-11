@@ -6,6 +6,7 @@ import { LinearDocsCard } from "@/components/LinearDocsCard";
 import { readPrivatePrCache } from "@/lib/privatePrCache";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { renderWithProviders } from "@/test/utils";
+import type { Session } from "@/lib/types";
 import type {
   ChannelResult,
   PrivateChannel,
@@ -32,7 +33,11 @@ vi.mock("@/lib/privatePrCache", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
-  api: { setSharing: vi.fn(), searchUsers: vi.fn().mockResolvedValue([]) },
+  api: {
+    getSession: vi.fn().mockRejectedValue(new Error("Session not found")),
+    setSharing: vi.fn(),
+    searchUsers: vi.fn().mockResolvedValue([]),
+  },
 }));
 
 const { terminalProps } = vi.hoisted(() => ({
@@ -573,6 +578,10 @@ describe("private session view", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       /can't type into it until you trust their key/i,
     );
+    await user.click(screen.getByRole("button", { name: "Copy read-only link" }));
+    expect(await navigator.clipboard.readText()).toBe(
+      `${window.location.origin}/sessions/${SESSION}`,
+    );
     // Sharing read-only is not key access, and never the legacy central writer.
     expect(hostControl.addGrant).not.toHaveBeenCalled();
     expect(api.setSharing).not.toHaveBeenCalled();
@@ -957,6 +966,33 @@ describe("private session view", () => {
     );
   });
 });
+
+it.each([true, false])(
+  "opens an unpaired private link only if the viewer can read its publication (%s)",
+  async (published) => {
+    const pairingError = "That host is not paired with this browser.";
+    vi.mocked(hostControl.privateRead).mockRejectedValue(
+      new HostControlError(pairingError, "not_paired"),
+    );
+    if (published) {
+      vi.mocked(api.getSession).mockResolvedValueOnce({
+        publication: { state: "active", rev: 1 },
+      } as Session);
+    }
+    renderWithProviders(
+      <Routes>
+        <Route path="/private/:id" element={<PrivateSessionView />} />
+        <Route path="/sessions/:id" element={<p>Published session</p>} />
+      </Routes>,
+      { route: `/private/${SESSION}?host=unpaired&fullscreen=1` },
+    );
+    expect(
+      await screen.findByText(published ? "Published session" : pairingError),
+    ).toBeInTheDocument();
+    expect(api.getSession).toHaveBeenCalledWith(SESSION);
+    expect(screen.queryByTestId("live-terminal")).toBeNull();
+  },
+);
 
 it("offers an explicit unlock on a locked fullscreen private link", async () => {
   sessionRunning = true;

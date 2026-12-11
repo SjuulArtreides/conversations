@@ -256,6 +256,21 @@ export function SessionShareDialog({
 
   const state = status?.state ?? null;
   const unpublished = state === "private";
+
+  const copyReadOnlyLink = async () => {
+    const url = new URL(
+      `/sessions/${encodeURIComponent(sessionId)}`,
+      window.location.origin,
+    );
+    setProblem(null);
+    setNote(null);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      setNote("Read-only link copied.");
+    } catch {
+      setProblem("Could not copy the read-only link.");
+    }
+  };
   // Only a colleague's (agent) key can be trusted from here; the host refuses
   // owner keys over a channel. Your own devices are approved on the host.
   const agentOffers = (offers ?? []).filter((o) => o.kind === "agent");
@@ -682,6 +697,16 @@ export function SessionShareDialog({
           <p role="status" className="text-sm text-muted-foreground">
             {notice}
           </p>
+        )}
+
+        {(state === "shared" || state === "syncing") && !local.local && (
+          <Button
+            variant="outline"
+            className="self-start"
+            onClick={() => void copyReadOnlyLink()}
+          >
+            Copy read-only link
+          </Button>
         )}
 
         <DialogFooter className="items-center">

@@ -23,11 +23,14 @@ import { AllHostSessionTabs } from "@/components/LiveTabs";
 import * as React from "react";
 import {
   Link,
+  Navigate,
   useLocation,
   useParams,
   useSearchParams,
 } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import { useLocalHost } from "@/lib/localHost";
 import {
   PrivateSessionCard,
   privateSessionTitle,
@@ -65,9 +68,7 @@ import { ALL_AGENTS, type AgentKind, type Message } from "@/lib/types";
 const REFRESH_MS = 5_000;
 
 /**
- * Sessions read directly from your host over the private channel. Nothing here
- * comes from, or is sent to, the central server: if the channel cannot be
- * opened the page says so and shows nothing else.
+ * Private sessions read directly from your host over the private channel.
  */
 const NOT_PAIRED = new HostControlError(
   NOT_APPROVED_MESSAGE,
@@ -495,6 +496,21 @@ function PrivateSessionContent({
     refetch: refetchSessions,
   } = useHostSessions(hostId, id);
   const entry = sessions?.find((s) => s.id === id);
+  const local = useLocalHost();
+  const canCheckPublication =
+    !local.local &&
+    !entry &&
+    (!hostId ||
+      (sessionsError instanceof HostControlError &&
+        sessionsError.code === "not_paired"));
+  // A copied private URL can also name a published session. The server
+  // checks the signed-in viewer against the publication's current audience.
+  const publication = useQuery({
+    queryKey: ["session", id],
+    queryFn: () => api.getSession(id),
+    enabled: canCheckPublication && !!id,
+    retry: false,
+  });
   const entryProjectId = entry?.project_id ?? null;
   const entryProjectsQuery = useQuery({
     queryKey: ["private", hostId, "projects"],
@@ -676,6 +692,23 @@ function PrivateSessionContent({
           : migrationPending ? "Retry start" : "Reopen"}
     </Button>
   );
+
+  if (
+    canCheckPublication &&
+    publication.isFetchedAfterMount &&
+    publication.isSuccess &&
+    publication.data?.publication?.state === "active"
+  ) {
+    return <Navigate replace to={`/sessions/${encodeURIComponent(id)}`} />;
+  }
+
+  if (canCheckPublication && publication.isLoading) {
+    return fullscreen ? (
+      <FullscreenPending />
+    ) : (
+      <Spinner label="Checking for a shared session…" />
+    );
+  }
 
   if (fullscreenPending) {
     const locked =
