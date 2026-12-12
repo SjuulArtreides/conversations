@@ -331,11 +331,62 @@ pub struct ProjectCount {
 
 pub use conversations_core::{Project, ProjectColor};
 
-/// A project together with its member session summaries (newest first).
+/// Role of a user inside a shared server project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRole {
+    Owner,
+    Member,
+}
+
+impl ProjectRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "owner" => Some(Self::Owner),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+/// One member of a shared server project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMember {
+    pub email: String,
+    pub role: ProjectRole,
+    pub added_at: DateTime<Utc>,
+}
+
+/// Public routing pointer for a host contributing private sessions to a shared
+/// server project. Holds no session content and grants no authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHost {
+    pub host_id: String,
+    pub owner_email: String,
+    pub host_descriptor: String,
+    pub label: String,
+    pub linked_at: DateTime<Utc>,
+}
+
+/// A project together with its member session summaries (newest first),
+/// membership roster, linked contributor hosts, and the viewer's role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectDetail {
     pub project: Project,
     pub sessions: Vec<StoredSummary>,
+    #[serde(default)]
+    pub members: Vec<ProjectMember>,
+    #[serde(default)]
+    pub hosts: Vec<ProjectHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_role: Option<ProjectRole>,
 }
 
 /// The parent a chat thread attaches to: exactly one of a session or a project.
@@ -907,59 +958,150 @@ pub trait Repository:
         summary: &SessionSummary,
     ) -> Result<()>;
 
-    /// Create a new explicit project with a generated id. `owner_email` records
-    /// the creator (may be `None` when auth is off). `description` and `color`
-    /// are optional (stored as `NULL` when `None`).
+    /// Create a new explicit project with a generated id (organization-visible by default
+    /// for backward-compatible callers; see [`Repository::create_project_with_visibility`]).
     async fn create_project(
         &self,
         owner_email: Option<&str>,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
+    ) -> Result<Project> {
+        self.create_project_with_visibility(
+            owner_email,
+            name,
+            description,
+            color,
+            VISIBILITY_ORGANIZATION,
+        )
+        .await
+    }
+
+    /// Create a new explicit project with explicit visibility (`"restricted"` or
+    /// `"organization"`). When `owner_email` is `Some`, also inserts the creator as
+    /// an `'owner'` in `project_members` inside the same transaction.
+    async fn create_project_with_visibility(
+        &self,
+        owner_email: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+        visibility: &str,
     ) -> Result<Project>;
 
-    /// List explicit projects, newest first, each with its `session_count`.
-    ///
-    /// `session_count` honors the same visibility rules as
-    /// [`Repository::list_sessions`]: `viewer = None` counts everything (the
-    /// auth-off default); `viewer = Some(email)` counts only that viewer's
-    /// visible member sessions, so restricted/private members do not leak
-    /// through the aggregate.
+    /// List explicit projects visible to `viewer`, newest first, each with its `session_count`.
     async fn list_projects_detailed(&self, viewer: Option<&str>) -> Result<Vec<Project>>;
 
-    /// Fetch a project together with its member session summaries (newest
-    /// first), or `None` if the project does not exist.
-    ///
-    /// The project row itself is visible to any viewer (there is no
-    /// per-project visibility in v1), but the member session summaries — and
-    /// the `session_count` — honor the same visibility rules as
-    /// [`Repository::list_sessions`]: `viewer = None` returns everything (the
-    /// auth-off default); `viewer = Some(email)` returns only that viewer's
-    /// visible members, so restricted/private sessions do not leak through
-    /// the project detail view.
+    /// Fetch a project visible to `viewer` together with its member session summaries,
+    /// membership roster, linked contributor hosts, and viewer role, or `None` if
+    /// absent or not visible to `viewer`.
     async fn get_project(&self, viewer: Option<&str>, id: &str) -> Result<Option<ProjectDetail>>;
 
-    /// The project's `owner_email`, for authorization checks. Mirrors
-    /// [`Repository::get_session_owner`]: `Ok(None)` when no project with `id`
-    /// exists; `Ok(Some(None))` when it exists with no owner; `Ok(Some(Some(_)))`
-    /// otherwise.
+    /// The project's `owner_email`, for legacy authorization checks.
     async fn get_project_owner(&self, id: &str) -> Result<Option<Option<String>>>;
 
-    /// Rename a project (and set its `description` and `color`), bumping `updated_at`.
-    /// `NotFound` if absent. `description` and `color` are always set to the provided
-    /// values (so passing `None` clears them) — the edit form always sends all fields.
+    /// Check the viewer's role on a project:
+    /// - `Ok(None)`: project does not exist
+    /// - `Ok(Some(Some(role)))`: exists and viewer has `role`
+    /// - `Ok(Some(None))`: exists, viewer is not a member
+    async fn get_project_role(
+        &self,
+        project_id: &str,
+        email: &str,
+    ) -> Result<Option<Option<ProjectRole>>>;
+
+    /// Whether `viewer` may view/contribute to `project_id` (`None` = auth off).
+    /// Returns `Ok(None)` when the project does not exist, `Ok(Some(bool))` otherwise.
+    async fn can_view_project(
+        &self,
+        project_id: &str,
+        viewer: Option<&str>,
+    ) -> Result<Option<bool>>;
+
+    /// Rename a project (and set its `description` and `color`), preserving visibility.
     async fn update_project(
         &self,
         id: &str,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
+    ) -> Result<()> {
+        self.update_project_with_visibility(id, None, name, description, color, None)
+            .await
+    }
+
+    /// Update a project's metadata and optionally change its `visibility`.
+    /// When `actor` is `Some`, enforces project owner role inside the same transaction.
+    async fn update_project_with_visibility(
+        &self,
+        id: &str,
+        actor: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+        visibility: Option<&str>,
     ) -> Result<()>;
 
-    /// Delete a project. No-op if absent. Member sessions survive with their
-    /// `project_id` set to NULL (FK SET NULL); the project's project-chats and
-    /// their messages cascade away.
-    async fn delete_project(&self, id: &str) -> Result<()>;
+    /// Add (or upsert) a member to a project with `role`.
+    /// When `actor` is `Some`, enforces project owner role inside the same transaction.
+    async fn add_project_member(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+        role: ProjectRole,
+    ) -> Result<ProjectMember>;
+
+    /// Promote or demote an existing project member. Refuses demoting the last owner.
+    /// When `actor` is `Some`, enforces project owner role inside the same transaction.
+    async fn set_project_member_role(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+        role: ProjectRole,
+    ) -> Result<ProjectMember>;
+
+    /// Remove a member from a project (and unlink any contributor hosts they linked).
+    /// Refuses removing the last owner. When `actor` is `Some`, enforces owner role
+    /// or self-leave inside the same transaction.
+    async fn remove_project_member(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+    ) -> Result<()>;
+
+    /// Link a public contributor host descriptor to a project for `owner_email`.
+    /// Enforces project viewability and host-ownership atomically inside one transaction,
+    /// returning the actual stored `ProjectHost` row (preserving `linked_at` on update).
+    async fn link_project_host(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        host_id: &str,
+        owner_email: &str,
+        host_descriptor: &str,
+        label: &str,
+    ) -> Result<ProjectHost>;
+
+    /// Unlink a contributor host from a project. Enforces project viewability and
+    /// host-owner or project-owner authorization atomically inside one transaction.
+    async fn unlink_project_host(
+        &self,
+        project_id: &str,
+        host_id: &str,
+        requester: Option<&str>,
+    ) -> Result<()>;
+
+    /// Delete a project. No-op if absent when `actor` is `None`; when `actor` is
+    /// `Some`, enforces project owner role inside the same transaction.
+    async fn delete_project_as(&self, id: &str, actor: Option<&str>) -> Result<()>;
+
+    /// Delete a project (unauthenticated/internal helper).
+    async fn delete_project(&self, id: &str) -> Result<()> {
+        self.delete_project_as(id, None).await
+    }
 
     /// Assign (or, with `None`, clear) a session's project. `NotFound` if the
     /// session is absent; `BadRequest` if `Some(project_id)` does not exist.

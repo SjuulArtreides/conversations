@@ -123,6 +123,24 @@ describe("ProjectList create form", () => {
       expect(api.createProject).toHaveBeenCalledWith("Harkonnen", undefined),
     );
   });
+
+  it("sends organization visibility when toggled from default invite-only", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ProjectList />);
+
+    await user.type(screen.getByLabelText("New project name"), "Org Project");
+    await user.click(screen.getByRole("button", { name: "Organization" }));
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+
+    await waitFor(() =>
+      expect(api.createProject).toHaveBeenCalledWith(
+        "Org Project",
+        undefined,
+        null,
+        "organization",
+      ),
+    );
+  });
 });
 
 describe("ProjectList multi-host private projects", () => {

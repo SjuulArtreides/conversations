@@ -38,7 +38,10 @@ import type {
   Project,
   InlineCodeColors,
   ProjectDetail,
+  ProjectHost,
   ProjectInfo,
+  ProjectMember,
+  ProjectRole,
   RepoLink,
   RepoLinkInput,
   Session,
@@ -50,6 +53,7 @@ import type {
   Summary,
   UserInfo,
   UserSettings,
+  Visibility,
 } from "./types";
 
 export class ApiError extends Error {
@@ -238,6 +242,7 @@ export const api = {
     name: string,
     description?: string,
     color?: ProjectColor | null,
+    visibility?: Visibility,
   ) =>
     request<Project>("/api/projects", {
       method: "POST",
@@ -246,6 +251,7 @@ export const api = {
         name,
         description,
         ...(color !== undefined ? { color } : {}),
+        ...(visibility !== undefined ? { visibility } : {}),
       }),
     }),
 
@@ -254,7 +260,12 @@ export const api = {
 
   updateProject: (
     id: string,
-    patch: { name: string; description?: string; color?: ProjectColor | null },
+    patch: {
+      name: string;
+      description?: string;
+      color?: ProjectColor | null;
+      visibility?: Visibility;
+    },
   ) =>
     request<Project>(`/api/projects/${enc(id)}`, {
       method: "PUT",
@@ -263,6 +274,48 @@ export const api = {
     }),
 
   deleteProject: (id: string) => del(`/api/projects/${enc(id)}`),
+
+  addProjectMember: (
+    projectId: string,
+    email: string,
+    role: ProjectRole = "member",
+  ) =>
+    request<ProjectMember>(`/api/projects/${enc(projectId)}/members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, role }),
+    }),
+
+  setProjectMemberRole: (
+    projectId: string,
+    email: string,
+    role: ProjectRole,
+  ) =>
+    request<ProjectMember>(
+      `/api/projects/${enc(projectId)}/members/${enc(email)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role }),
+      },
+    ),
+
+  removeProjectMember: (projectId: string, email: string) =>
+    del(`/api/projects/${enc(projectId)}/members/${enc(email)}`),
+
+  linkProjectHost: (
+    projectId: string,
+    hostDescriptor: string,
+    label: string,
+  ) =>
+    request<ProjectHost>(`/api/projects/${enc(projectId)}/hosts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host_descriptor: hostDescriptor, label }),
+    }),
+
+  unlinkProjectHost: (projectId: string, hostId: string) =>
+    del(`/api/projects/${enc(projectId)}/hosts/${enc(hostId)}`),
 
   /** Assign (or clear, with `null`) the explicit project of a session. */
   setSessionProject: (id: string, projectId: string | null) =>

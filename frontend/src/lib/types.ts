@@ -445,6 +445,22 @@ export const PROJECT_COLORS = [
 
 export type ProjectColor = (typeof PROJECT_COLORS)[number];
 
+export type ProjectRole = "owner" | "member";
+
+export interface ProjectMember {
+  email: string;
+  role: ProjectRole;
+  added_at: string;
+}
+
+export interface ProjectHost {
+  host_id: string;
+  owner_email: string;
+  host_descriptor: string;
+  label: string;
+  linked_at: string;
+}
+
 /** An explicit, user-named project that groups sessions and carries chats. */
 export interface Project {
   id: string;
@@ -452,18 +468,23 @@ export interface Project {
   description: string | null;
   color?: ProjectColor | null;
   owner_email: string | null;
+  visibility?: Visibility;
+  host_count?: number;
   session_count: number;
   created_at: string;
   updated_at: string;
 }
 
-/** A single project plus its member sessions (reuses the list summary shape). */
+/** A single project plus its member sessions, members, linked hosts, and viewer role. */
 export interface ProjectDetail {
   project: Project;
   sessions: Pick<
     Summary,
     "id" | "title" | "git_branch" | "project_path" | "visibility"
   >[];
+  members?: ProjectMember[];
+  hosts?: ProjectHost[];
+  viewer_role?: ProjectRole | null;
 }
 
 /** A chat thread, attached to either a session or a project (never both). */

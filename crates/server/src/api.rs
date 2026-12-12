@@ -929,6 +929,31 @@ pub struct ProjectRequest {
     /// Optional palette token. Absent or explicit `null` ⇒ `None`.
     #[serde(default)]
     pub color: Option<crate::store::ProjectColor>,
+    /// Optional visibility (`"restricted"` or `"organization"`). On create,
+    /// defaults to `"restricted"` when authenticated (`"organization"` when auth is off).
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+/// Request body for adding a member to a shared project.
+#[derive(Debug, Deserialize)]
+pub struct AddProjectMemberRequest {
+    pub email: String,
+    #[serde(default)]
+    pub role: Option<crate::store::ProjectRole>,
+}
+
+/// Request body for promoting/demoting a project member.
+#[derive(Debug, Deserialize)]
+pub struct UpdateProjectMemberRoleRequest {
+    pub role: crate::store::ProjectRole,
+}
+
+/// Request body for linking a contributor host to a shared project.
+#[derive(Debug, Deserialize)]
+pub struct LinkProjectHostRequest {
+    pub host_descriptor: String,
+    pub label: String,
 }
 
 /// Request body for assigning (or, with `null`, clearing) a session's project.
@@ -1046,30 +1071,82 @@ async fn list_projects_detailed(
     Ok(Json(json!({ "projects": projects })))
 }
 
+async fn authorize_project_view(
+    state: &AppState,
+    viewer: Option<&str>,
+    project_id: &str,
+) -> Result<()> {
+    match state.repo.can_view_project(project_id, viewer).await? {
+        Some(true) => Ok(()),
+        _ => Err(AppError::NotFound),
+    }
+}
+
+/// Validate a public host descriptor (`chd1.<base64url(32-byte Ed25519 pubkey)>`)
+/// and derive its canonical `host_id` (`base64url(SHA-256(pubkey))`).
+fn parse_host_descriptor(descriptor: &str) -> Result<(String, String)> {
+    use base64::Engine;
+    let trimmed = descriptor.trim();
+    let raw = trimmed
+        .strip_prefix("chd1.")
+        .ok_or_else(|| AppError::BadRequest("host_descriptor must start with chd1.".into()))?;
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| AppError::BadRequest("host_descriptor is not valid base64url".into()))?;
+    if key.len() != 32 {
+        return Err(AppError::BadRequest(
+            "host_descriptor must encode a 32-byte Ed25519 public key".into(),
+        ));
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, &key);
+    let host_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref());
+    Ok((host_id, format!("chd1.{raw}")))
+}
+
+fn validate_member_email(email: &str) -> Result<String> {
+    let norm = email.trim().to_lowercase();
+    if norm.is_empty()
+        || norm.len() > 254
+        || norm.chars().any(char::is_whitespace)
+        || !norm.contains('@')
+    {
+        return Err(AppError::BadRequest("invalid email address".into()));
+    }
+    Ok(norm)
+}
+
 /// `POST /api/projects` — create a project owned by the current user (when auth
-/// is on). Returns 201 with the created project.
+/// is on). Defaults to `"restricted"` (invite-only) when authenticated, or
+/// `"organization"` when auth is off. Returns 201 with the created project.
 async fn create_project(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Json(req): Json<ProjectRequest>,
 ) -> Result<(StatusCode, Json<crate::store::Project>)> {
+    let visibility = match req.visibility.as_deref() {
+        Some(v) => {
+            crate::store::validate_visibility(v)?;
+            v
+        }
+        None if viewer.is_some() => crate::store::VISIBILITY_RESTRICTED,
+        None => crate::store::VISIBILITY_ORGANIZATION,
+    };
     let project = state
         .repo
-        .create_project(
+        .create_project_with_visibility(
             viewer.as_deref(),
             &req.name,
             req.description.as_deref(),
             req.color,
+            visibility,
         )
         .await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
 
-/// `GET /api/projects/{id}` — a project with its member session summaries.
-/// 404 when absent. The project row is visible to any viewer (no per-project
-/// visibility in v1), but the member summaries (and `session_count`) are
-/// visibility-filtered for an authenticated viewer, matching
-/// `GET /api/sessions`.
+/// `GET /api/projects/{id}` — a project visible to `viewer` with its member
+/// session summaries, membership roster, and linked contributor hosts.
+/// 404 when absent or restricted to other members.
 async fn get_project(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
@@ -1081,19 +1158,24 @@ async fn get_project(
     }
 }
 
-/// `PUT /api/projects/{id}` — rename a project. Owner-only when auth is on;
-/// 404 when absent.
+/// `PUT /api/projects/{id}` — rename/edit a project. Owner-only when auth is on
+/// (enforced atomically inside the mutation transaction); 404 when absent.
 async fn update_project(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
     Json(req): Json<ProjectRequest>,
 ) -> Result<impl IntoResponse> {
-    let owner = state.repo.get_project_owner(&id).await?;
-    authorize_owner(viewer.as_deref(), owner, "project")?;
     state
         .repo
-        .update_project(&id, &req.name, req.description.as_deref(), req.color)
+        .update_project_with_visibility(
+            &id,
+            viewer.as_deref(),
+            &req.name,
+            req.description.as_deref(),
+            req.color,
+            req.visibility.as_deref(),
+        )
         .await?;
     match state.repo.get_project(viewer.as_deref(), &id).await? {
         Some(detail) => Ok(Json(detail.project)),
@@ -1102,22 +1184,111 @@ async fn update_project(
 }
 
 /// `DELETE /api/projects/{id}` — delete a project (unassigns its sessions,
-/// cascades its project-chats). Owner-only when auth is on; 404 when absent.
-/// Returns 204.
+/// cascades its project-chats, members, and linked hosts). Owner-only when auth
+/// is on (enforced atomically inside the mutation transaction); 404 when absent.
 async fn delete_project(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let owner = state.repo.get_project_owner(&id).await?;
-    authorize_owner(viewer.as_deref(), owner, "project")?;
-    state.repo.delete_project(&id).await?;
+    state.repo.delete_project_as(&id, viewer.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/projects/{id}/members` — owner-only (checked in transaction): add a member or owner.
+async fn add_project_member(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<AddProjectMemberRequest>,
+) -> Result<(StatusCode, Json<crate::store::ProjectMember>)> {
+    let email = validate_member_email(&req.email)?;
+    let role = req.role.unwrap_or(crate::store::ProjectRole::Member);
+    let member = state
+        .repo
+        .add_project_member(&id, viewer.as_deref(), &email, role)
+        .await?;
+    Ok((StatusCode::CREATED, Json(member)))
+}
+
+/// `PUT /api/projects/{id}/members/{email}` — owner-only (checked in transaction): promote or demote.
+async fn set_project_member_role(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Path((id, email)): Path<(String, String)>,
+    Json(req): Json<UpdateProjectMemberRoleRequest>,
+) -> Result<Json<crate::store::ProjectMember>> {
+    let email = validate_member_email(&email)?;
+    let member = state
+        .repo
+        .set_project_member_role(&id, viewer.as_deref(), &email, req.role)
+        .await?;
+    Ok(Json(member))
+}
+
+/// `DELETE /api/projects/{id}/members/{email}` — owner removes any member, or a
+/// member removes themselves (self-leave). Enforced atomically in transaction
+/// along with the last-owner guard.
+async fn remove_project_member(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Path((id, email)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let target = validate_member_email(&email)?;
+    state
+        .repo
+        .remove_project_member(&id, viewer.as_deref(), &target)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/projects/{id}/hosts` — link a public contributor host descriptor
+/// to a project the caller can view. Holds no session content or authority.
+async fn link_project_host(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<LinkProjectHostRequest>,
+) -> Result<(StatusCode, Json<crate::store::ProjectHost>)> {
+    let (host_id, canonical_descriptor) = parse_host_descriptor(&req.host_descriptor)?;
+    let label = req.label.trim();
+    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "label must be 1-64 printable characters".into(),
+        ));
+    }
+    let owner = viewer.clone().unwrap_or_else(|| "local".to_string());
+    let host = state
+        .repo
+        .link_project_host(
+            &id,
+            viewer.as_deref(),
+            &host_id,
+            &owner,
+            &canonical_descriptor,
+            label,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(host)))
+}
+
+/// `DELETE /api/projects/{id}/hosts/{host_id}` — unlink a contributor host.
+/// Allowed for the host's owner or any project owner (checked in transaction).
+async fn unlink_project_host(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Path((id, host_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    state
+        .repo
+        .unlink_project_host(&id, &host_id, viewer.as_deref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /api/sessions/{id}/project` — assign (or, with `null`, clear) a
-/// session's project. The viewer must be able to view the session (404 else);
-/// the store surfaces 404 for an absent session and 400 for an unknown project.
+/// session's project. The viewer must be able to view both the session and any
+/// target project (404 else).
 async fn set_session_project(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
@@ -1125,6 +1296,13 @@ async fn set_session_project(
     Json(req): Json<SetProjectRequest>,
 ) -> Result<impl IntoResponse> {
     authorize_session_view(&state, viewer.as_deref(), &id).await?;
+    if let Some(pid) = req.project_id.as_deref() {
+        match state.repo.can_view_project(pid, viewer.as_deref()).await? {
+            Some(true) => {}
+            Some(false) => return Err(AppError::NotFound),
+            None => return Err(AppError::BadRequest(format!("unknown project {pid:?}"))),
+        }
+    }
     state
         .repo
         .set_session_project(&id, req.project_id.as_deref())
@@ -1170,15 +1348,13 @@ async fn create_session_chat(
 }
 
 /// `GET /api/projects/{id}/chats` — project chat threads visible to the viewer.
-/// The project must exist (404 else); projects are viewable by any viewer.
+/// The project must exist and be visible to `viewer` (404 else).
 async fn list_project_chats(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    if state.repo.get_project_owner(&id).await?.is_none() {
-        return Err(AppError::NotFound);
-    }
+    authorize_project_view(&state, viewer.as_deref(), &id).await?;
     let chats = state
         .repo
         .list_chats(&ChatParent::Project(id), viewer.as_deref())
@@ -1187,16 +1363,14 @@ async fn list_project_chats(
 }
 
 /// `POST /api/projects/{id}/chats` — create a project chat thread. The project
-/// must exist (404 else). Returns 201.
+/// must exist and be visible to `viewer` (404 else). Returns 201.
 async fn create_project_chat(
     State(state): State<AppState>,
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
     Json(req): Json<CreateChatRequest>,
 ) -> Result<(StatusCode, Json<crate::store::Chat>)> {
-    if state.repo.get_project_owner(&id).await?.is_none() {
-        return Err(AppError::NotFound);
-    }
+    authorize_project_view(&state, viewer.as_deref(), &id).await?;
     let chat = state
         .repo
         .create_chat(
@@ -1209,10 +1383,20 @@ async fn create_project_chat(
     Ok((StatusCode::CREATED, Json(chat)))
 }
 
-/// Can the `viewer` read this `chat`? Owner ⇒ yes. Otherwise the chat must be
-/// `shared` AND the viewer must be able to view its parent (a session via
-/// `get_session`; a project is viewable by any viewer in v1). Auth-off (viewer
-/// `None`) ⇒ yes. Returns 404 when not allowed, to avoid leaking existence.
+async fn authorize_chat_parent_project(
+    state: &AppState,
+    viewer: Option<&str>,
+    chat: &crate::store::Chat,
+) -> Result<()> {
+    if let (Some(viewer), Some(project_id)) = (viewer, chat.project_id.as_deref()) {
+        authorize_project_view(state, Some(viewer), project_id).await?;
+    }
+    Ok(())
+}
+
+/// Can the `viewer` read this `chat`? For project chats, the viewer must still
+/// be allowed to view the parent project (a removed member loses access even to
+/// chats they created). Otherwise owner ⇒ yes; else shared AND parent viewable.
 async fn authorize_chat_read(
     state: &AppState,
     viewer: Option<&str>,
@@ -1222,7 +1406,8 @@ async fn authorize_chat_read(
     let Some(viewer) = viewer else {
         return Ok(());
     };
-    // Owner may always read.
+    authorize_chat_parent_project(state, Some(viewer), chat).await?;
+    // Owner may read once parent project access is confirmed.
     if chat.owner_email.as_deref() == Some(viewer) {
         return Ok(());
     }
@@ -1234,10 +1419,7 @@ async fn authorize_chat_read(
                 .get_session(Some(viewer), session_id)
                 .await?
                 .is_some(),
-            // Projects are viewable by any viewer in v1.
             (None, Some(_)) => true,
-            // The CHECK guarantees exactly one parent; treat a malformed row as
-            // not viewable.
             (None, None) => false,
         };
         if can_view_parent {
@@ -1273,8 +1455,9 @@ async fn update_chat(
     Path(id): Path<String>,
     Json(req): Json<UpdateChatRequest>,
 ) -> Result<impl IntoResponse> {
-    let owner = state.repo.get_chat(&id).await?.map(|chat| chat.owner_email);
-    authorize_owner(viewer.as_deref(), owner, "chat")?;
+    let chat = state.repo.get_chat(&id).await?.ok_or(AppError::NotFound)?;
+    authorize_chat_parent_project(&state, viewer.as_deref(), &chat).await?;
+    authorize_owner(viewer.as_deref(), Some(chat.owner_email), "chat")?;
     state
         .repo
         .update_chat(&id, req.shared, req.title.as_deref())
@@ -1292,8 +1475,9 @@ async fn delete_chat(
     CurrentUser(viewer): CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let owner = state.repo.get_chat(&id).await?.map(|chat| chat.owner_email);
-    authorize_owner(viewer.as_deref(), owner, "chat")?;
+    let chat = state.repo.get_chat(&id).await?.ok_or(AppError::NotFound)?;
+    authorize_chat_parent_project(&state, viewer.as_deref(), &chat).await?;
+    authorize_owner(viewer.as_deref(), Some(chat.owner_email), "chat")?;
     state.repo.delete_chat(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2251,6 +2435,7 @@ async fn post_chat_message(
     // a non-owner (or a request for an absent chat) gets a 404/403 rather than
     // having the global LLM state leaked to them.
     let chat = state.repo.get_chat(&id).await?.ok_or(AppError::NotFound)?;
+    authorize_chat_parent_project(&state, viewer.as_deref(), &chat).await?;
     authorize_owner(viewer.as_deref(), Some(chat.owner_email.clone()), "chat")?;
 
     // The LLM must be configured to answer.
@@ -3146,6 +3331,16 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/projects/{id}",
             get(get_project).put(update_project).delete(delete_project),
+        )
+        .route("/api/projects/{id}/members", post(add_project_member))
+        .route(
+            "/api/projects/{id}/members/{email}",
+            put(set_project_member_role).delete(remove_project_member),
+        )
+        .route("/api/projects/{id}/hosts", post(link_project_host))
+        .route(
+            "/api/projects/{id}/hosts/{host_id}",
+            axum::routing::delete(unlink_project_host),
         )
         .route(
             "/api/projects/{id}/chats",
