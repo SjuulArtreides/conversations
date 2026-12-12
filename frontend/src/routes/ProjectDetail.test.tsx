@@ -58,6 +58,9 @@ vi.mock("@/lib/privateProjects", () => ({
   privateProjects: {
     list: vi.fn().mockResolvedValue([]),
     listShared: vi.fn().mockResolvedValue([]),
+    listPeers: vi.fn().mockResolvedValue({ agent_public_key: null, peers: [] }),
+    addPeer: vi.fn().mockResolvedValue(undefined),
+    removePeer: vi.fn().mockResolvedValue(undefined),
     create: vi.fn().mockResolvedValue({ id: "p1", name: "Atreides" }),
     assign: vi.fn().mockResolvedValue({ project_id: "p1" }),
   },
@@ -463,6 +466,99 @@ describe("ProjectDetail description", () => {
     await user.click(await screen.findByRole("button", { name: "Connect" }));
     await waitFor(() => {
       expect(saveSharedHost).not.toHaveBeenCalled();
+    });
+  });
+
+  it("toggles colleague MCP agent search using the saved host key and displays the verifiable 6-word agent safety code", async () => {
+    const user = userEvent.setup();
+    const { shareCode } = await import("@/lib/pairCode");
+    const agentPub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const expectedCode = await shareCode("sjuulkey", agentPub);
+
+    mockPairedHosts = [{ id: "host-mac", key: "mackey", label: "MacBook" }];
+    mockSharedHosts = [
+      {
+        id: "host-sjuul",
+        key: "sjuulkey",
+        label: "Sjuul Laptop",
+        ownerEmail: "sjuul@acme.dev",
+        authMode: "browser-key",
+        addedAt: 1,
+      },
+    ];
+    vi.mocked(api.getProject).mockResolvedValue({
+      project: { ...projectDetail.project, id: "p1", name: "Atreides" },
+      sessions: [],
+      hosts: [
+        {
+          host_id: "host-mac",
+          owner_email: "robert@acme.dev",
+          host_descriptor: "chd1.mackey",
+          label: "MacBook",
+          linked_at: "2026-12-12T00:00:00Z",
+        },
+        {
+          host_id: "host-sjuul",
+          owner_email: "sjuul@acme.dev",
+          host_descriptor: "chd1.spoofedkey",
+          label: "Sjuul Laptop",
+          linked_at: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(privateProjects.listShared).mockResolvedValue([
+      { ...projectDetail.project, id: "p1" },
+    ]);
+    let pinned = false;
+    vi.mocked(privateProjects.listPeers).mockImplementation(async () => ({
+      agent_public_key: agentPub,
+      peers: pinned
+        ? [
+            {
+              host_id: "host-sjuul",
+              label: "Sjuul Laptop",
+              fingerprint: "sjuul-fp",
+              added_at: 100,
+            },
+          ]
+        : [],
+    }));
+    vi.mocked(privateProjects.addPeer).mockImplementation(async () => {
+      pinned = true;
+    });
+    vi.mocked(privateProjects.removePeer).mockImplementation(async () => {
+      pinned = false;
+    });
+
+    renderDetail();
+    // Click Enable agent search: must pin the SAVED sharedHost key (`chd1.sjuulkey`),
+    // NOT the server-supplied `chd1.spoofedkey`.
+    await user.click(
+      await screen.findByRole("button", { name: "Enable agent search" }),
+    );
+    await waitFor(() => {
+      expect(privateProjects.addPeer).toHaveBeenCalledWith(
+        "host-mac",
+        "p1",
+        "chd1.sjuulkey",
+        "Sjuul Laptop",
+      );
+    });
+
+    // Verifiable 6-word safety code matching shareCode(savedHostKey, ownAgentPub) appears.
+    const codeBox = await screen.findByTestId("colleague-agent-code-host-sjuul");
+    expect(codeBox).toHaveTextContent(expectedCode);
+
+    // Disable agent search removes the peer pin.
+    await user.click(
+      await screen.findByRole("button", { name: "Disable agent search" }),
+    );
+    await waitFor(() => {
+      expect(privateProjects.removePeer).toHaveBeenCalledWith(
+        "host-mac",
+        "p1",
+        "host-sjuul",
+      );
     });
   });
 });

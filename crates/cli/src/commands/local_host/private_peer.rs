@@ -100,6 +100,19 @@ pub(super) async fn exchange_statement(
     }
 }
 
+/// Local authority guard checked atomically right before each write and reply
+/// acceptance on a [`PeerChannel`].
+#[derive(Clone, Copy)]
+pub(super) enum ChannelAuth<'a> {
+    PairedMachine {
+        source: &'a str,
+    },
+    ProjectPeer {
+        source: &'a str,
+        project_id: &'a str,
+    },
+}
+
 /// A reusable authenticated private channel to one pinned peer host, so a
 /// multi-operation read/search workflow pays the WebRTC handshake once instead
 /// of once per page or per session.
@@ -340,14 +353,14 @@ impl PeerChannel {
     }
 
     /// Send one signed operation on this open channel and return its verified
-    /// signed reply. When `paired_source` is `Some`, re-checks both caller
-    /// non-guest-writability and active pairing immediately before writing and
-    /// immediately before accepting the reply.
+    /// signed reply, re-checking caller non-guest-writability and active peer
+    /// trust immediately before writing and immediately before accepting the
+    /// reply.
     pub(super) async fn call(
         &mut self,
         dir: &Path,
         prepared: &Prepared,
-        paired_source: Option<&str>,
+        auth: ChannelAuth<'_>,
     ) -> Result<ReplyStatement> {
         ensure!(
             prepared.host_id == self.host_id
@@ -366,7 +379,7 @@ impl PeerChannel {
             s: B64.encode(&prepared.sig),
             k: prepared.kid.clone(),
         })?;
-        let mut write = || -> Result<()> {
+        let write = || -> Result<()> {
             let mut open = self.rtc.channel(self.channel).context("channel vanished")?;
             ensure!(
                 open.write(false, &request)
@@ -375,15 +388,24 @@ impl PeerChannel {
             );
             Ok(())
         };
-        if let Some(session) = paired_source {
-            super::authz::store::Store::open(dir)?.with_paired_source(
-                session,
-                &self.host_id,
-                &self.host_key,
-                write,
-            )?;
-        } else {
-            write()?;
+        match auth {
+            ChannelAuth::PairedMachine { source } => {
+                super::authz::store::Store::open(dir)?.with_paired_source(
+                    source,
+                    &self.host_id,
+                    &self.host_key,
+                    write,
+                )?;
+            }
+            ChannelAuth::ProjectPeer { source, project_id } => {
+                super::authz::store::Store::open(dir)?.with_project_peer_source(
+                    source,
+                    project_id,
+                    &self.host_id,
+                    &self.host_key,
+                    write,
+                )?;
+            }
         }
         let sent_at = Instant::now();
         loop {
@@ -405,13 +427,24 @@ impl PeerChannel {
                                 && data.data.len() <= MAX_REPLY_MESSAGE,
                             "unexpected data on the private channel"
                         );
-                        if let Some(session) = paired_source {
-                            super::authz::store::Store::open(dir)?.with_paired_source(
-                                session,
-                                &self.host_id,
-                                &self.host_key,
-                                || Ok(()),
-                            )?;
+                        match auth {
+                            ChannelAuth::PairedMachine { source } => {
+                                super::authz::store::Store::open(dir)?.with_paired_source(
+                                    source,
+                                    &self.host_id,
+                                    &self.host_key,
+                                    || Ok(()),
+                                )?;
+                            }
+                            ChannelAuth::ProjectPeer { source, project_id } => {
+                                super::authz::store::Store::open(dir)?.with_project_peer_source(
+                                    source,
+                                    project_id,
+                                    &self.host_id,
+                                    &self.host_key,
+                                    || Ok(()),
+                                )?;
+                            }
                         }
                         done = Some(verify_reply_for(
                             prepared,

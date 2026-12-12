@@ -204,6 +204,19 @@ pub enum Operation {
         recipient: String,
         caps: Vec<Cap>,
     },
+    ProjectPeerList {
+        project_id: String,
+    },
+    ProjectPeerAdd {
+        project_id: String,
+        host_id: String,
+        host_key: Vec<u8>,
+        label: String,
+    },
+    ProjectPeerRemove {
+        project_id: String,
+        host_id: String,
+    },
     SessionProjectGet {
         session: String,
     },
@@ -586,6 +599,9 @@ impl Operation {
             | Self::ProjectDelete { .. }
             | Self::ProjectGrantAdd { .. }
             | Self::ProjectGrantRemove { .. }
+            | Self::ProjectPeerList { .. }
+            | Self::ProjectPeerAdd { .. }
+            | Self::ProjectPeerRemove { .. }
             | Self::StartupFolder
             | Self::SettingsGet
             | Self::SettingsUpdate { .. }
@@ -611,6 +627,9 @@ impl Operation {
                 | Self::ProjectDelete { .. }
                 | Self::ProjectGrantAdd { .. }
                 | Self::ProjectGrantRemove { .. }
+                | Self::ProjectPeerList { .. }
+                | Self::ProjectPeerAdd { .. }
+                | Self::ProjectPeerRemove { .. }
                 | Self::AccessList { .. }
         )
     }
@@ -639,6 +658,9 @@ impl Operation {
             | Self::GrantRemove { .. }
             | Self::ProjectGrantAdd { .. }
             | Self::ProjectGrantRemove { .. }
+            | Self::ProjectPeerList { .. }
+            | Self::ProjectPeerAdd { .. }
+            | Self::ProjectPeerRemove { .. }
             | Self::PublicationShare { .. }
             | Self::PublicationUnshare { .. }
             | Self::PublicationStatus { .. } => Cap::SessionManageSharing,
@@ -1179,6 +1201,7 @@ pub fn private_only(op: &str) -> bool {
             | "access.list"
             | "projects.list"
             | "projects.shared.list"
+            | "project.peer.list"
             | "session.project.get"
             | "history.get"
             | "pr.cache.list"
@@ -1226,6 +1249,8 @@ pub fn channel_only(op: &str) -> bool {
             | "grant.remove"
             | "project.grant.add"
             | "project.grant.remove"
+            | "project.peer.add"
+            | "project.peer.remove"
             | "publication.share"
             | "publication.unshare"
             | "publication.status"
@@ -1285,6 +1310,29 @@ pub struct BrowserTrust {
     pub compared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPeerListArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPeerAddArgs {
+    project_id: String,
+    descriptor: String,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPeerRemoveArgs {
+    project_id: String,
+    host_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1875,6 +1923,61 @@ pub fn verify_as(
                         recipient: a.recipient,
                         caps,
                     }
+                }
+            }))
+        }
+        "project.peer.list" => {
+            let envelope: Envelope<ProjectPeerListArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.project_id) {
+                return Err(Reject::Malformed("project_id".into()));
+            }
+            Ok(verified(envelope, frame, |a| Operation::ProjectPeerList {
+                project_id: a.project_id,
+            }))
+        }
+        "project.peer.add" => {
+            let envelope: Envelope<ProjectPeerAddArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.project_id) {
+                return Err(Reject::Malformed("project_id".into()));
+            }
+            let label = envelope.args.label.trim().to_owned();
+            if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                return Err(Reject::Malformed("label".into()));
+            }
+            let Some(encoded) = envelope
+                .args
+                .descriptor
+                .strip_prefix(super::attest::DESCRIPTOR_PREFIX)
+            else {
+                return Err(Reject::Malformed("descriptor".into()));
+            };
+            let Ok(host_key) = B64.decode(encoded) else {
+                return Err(Reject::Malformed("descriptor".into()));
+            };
+            if host_key.len() != 32 {
+                return Err(Reject::Malformed("descriptor".into()));
+            }
+            let host_id = key_id(&host_key);
+            Ok(verified(envelope, frame, |a| Operation::ProjectPeerAdd {
+                project_id: a.project_id,
+                host_id,
+                host_key,
+                label,
+            }))
+        }
+        "project.peer.remove" => {
+            let envelope: Envelope<ProjectPeerRemoveArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.project_id) || !valid_key_id(&envelope.args.host_id)
+            {
+                return Err(Reject::Malformed("project_id or host_id".into()));
+            }
+            Ok(verified(envelope, frame, |a| {
+                Operation::ProjectPeerRemove {
+                    project_id: a.project_id,
+                    host_id: a.host_id,
                 }
             }))
         }

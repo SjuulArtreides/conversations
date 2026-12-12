@@ -1,6 +1,6 @@
 import { hostControl } from "./hostControl";
 import { HOST_SCOPE, type OperationName } from "./hostAuth";
-import { checkBody } from "./privateChannel";
+import { checkBody, type ProjectPeerEntry } from "./privateChannel";
 import type { Project, ProjectColor } from "./types";
 
 const WRITE_OPS = new Set<OperationName>([
@@ -8,6 +8,8 @@ const WRITE_OPS = new Set<OperationName>([
   "projects.update",
   "projects.delete",
   "session.project.set",
+  "project.peer.add",
+  "project.peer.remove",
 ]);
 
 async function operation(
@@ -169,6 +171,59 @@ export const privateProjects = {
   },
   async delete(hostId: string, id: string): Promise<void> {
     await operation(hostId, "projects.delete", HOST_SCOPE, { id });
+  },
+  async listPeers(
+    hostId: string,
+    projectId: string,
+  ): Promise<{ agent_public_key: string | null; peers: ProjectPeerEntry[] }> {
+    const result = await hostControl.privateRead(
+      hostId,
+      (channel) =>
+        channel.operation("project.peer.list", HOST_SCOPE, {
+          project_id: projectId,
+        }),
+      { allowUnlock: false },
+    );
+    if (
+      result.status === "refused" &&
+      result.detail === "unknown operation"
+    ) {
+      return { agent_public_key: null, peers: [] };
+    }
+    if (result.status !== "executed" && result.status !== "replayed") {
+      throw new Error(
+        result.detail ?? "The host could not list colleague project peers.",
+      );
+    }
+    if (result.body?.kind !== "project_peers") {
+      throw new Error("The host returned unreadable colleague project peers.");
+    }
+    return {
+      agent_public_key: result.body.agent_public_key,
+      peers: result.body.peers,
+    };
+  },
+  async addPeer(
+    hostId: string,
+    projectId: string,
+    descriptor: string,
+    label: string,
+  ): Promise<void> {
+    await operation(hostId, "project.peer.add", HOST_SCOPE, {
+      project_id: projectId,
+      descriptor,
+      label,
+    });
+  },
+  async removePeer(
+    hostId: string,
+    projectId: string,
+    peerHostId: string,
+  ): Promise<void> {
+    await operation(hostId, "project.peer.remove", HOST_SCOPE, {
+      project_id: projectId,
+      host_id: peerHostId,
+    });
   },
   async assign(hostId: string, session: string, project_id: string | null) {
     const result = await operation(hostId, "session.project.set", session, {

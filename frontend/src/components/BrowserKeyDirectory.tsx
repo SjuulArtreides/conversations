@@ -124,11 +124,18 @@ export function BrowserKeyDirectory({
             <p className="font-medium">{person.display_name || person.email}</p>
             <p className="text-sm text-muted-foreground">{person.email}</p>
             {person.keys.length === 0 && (
-              <p className="text-sm">No published browser keys.</p>
+              <p className="text-sm">No published keys.</p>
             )}
             {person.keys.map((published) => (
               <div key={published.kid} className="space-y-1">
-                <p className="text-sm">{published.label}</p>
+                <p className="text-sm">
+                  {published.label}
+                  {published.alg === "ed25519" && (
+                    <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      Coding agent · MCP
+                    </span>
+                  )}
+                </p>
                 <code className="block break-all select-all text-xs">
                   {published.kid}
                 </code>

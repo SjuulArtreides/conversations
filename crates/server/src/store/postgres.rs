@@ -599,13 +599,13 @@ impl Repository for PostgresRepo {
     }
 
     async fn browser_keys(&self, email: &str) -> Result<Vec<crate::user_keys::BrowserKey>> {
-        let rows = sqlx::query("SELECT kid, public_key, label, created_at FROM browser_keys WHERE user_email = $1 ORDER BY created_at, kid")
+        let rows = sqlx::query("SELECT kid, alg, public_key, label, created_at FROM browser_keys WHERE user_email = $1 ORDER BY created_at, kid")
             .bind(email).fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
             .map(|r| crate::user_keys::BrowserKey {
                 kid: r.get("kid"),
-                alg: "es256".into(),
+                alg: r.get("alg"),
                 public_key: r.get("public_key"),
                 label: r.get("label"),
                 created_at: r.get("created_at"),
@@ -615,11 +615,18 @@ impl Repository for PostgresRepo {
 
     async fn save_browser_key_challenge(&self, c: &crate::user_keys::Challenge) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM browser_key_challenges WHERE expires_at < $1 OR user_email = $2")
+        sqlx::query("DELETE FROM browser_key_challenges WHERE expires_at < $1")
             .bind(Utc::now().timestamp())
-            .bind(&c.user_email)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM browser_key_challenges WHERE user_email = $1 AND challenge NOT IN (
+                 SELECT challenge FROM browser_key_challenges WHERE user_email = $1 ORDER BY expires_at DESC LIMIT 7
+             )",
+        )
+        .bind(&c.user_email)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("INSERT INTO browser_key_challenges(challenge,user_email,payload,expires_at) VALUES($1,$2,$3,$4)")
             .bind(&c.challenge).bind(&c.user_email).bind(&c.payload).bind(c.expires_at).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -654,8 +661,8 @@ impl Repository for PostgresRepo {
         if removed != 1 {
             return Ok(false);
         }
-        sqlx::query("INSERT INTO browser_keys(user_email,kid,public_key,label,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label")
-            .bind(&c.user_email).bind(&key.kid).bind(&key.public_key).bind(&key.label).bind(key.created_at).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO browser_keys(user_email,kid,alg,public_key,label,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label")
+            .bind(&c.user_email).bind(&key.kid).bind(&key.alg).bind(&key.public_key).bind(&key.label).bind(key.created_at).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
     }

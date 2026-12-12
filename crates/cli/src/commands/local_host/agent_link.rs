@@ -57,6 +57,19 @@ pub fn agent_public(dir: &Path) -> Result<(String, String)> {
     Ok((STANDARD.encode(&public), key_id(&public)))
 }
 
+/// Sign a `/api/user-keys` publication statement with this host's Ed25519 agent
+/// key so teammates can discover and approve this machine's read-only agent key
+/// in the web Share dialog (publication never grants authority by itself).
+pub fn sign_user_key_publication(dir: &Path, payload: &str) -> Result<String> {
+    const USER_KEY_DOMAIN: &str = "conversations-browser-key/v1\n";
+    let (pkcs8, _) = open(dir)?.agent_key()?;
+    let pair = signature::Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| anyhow::anyhow!("corrupted agent key"))?;
+    let mut message = USER_KEY_DOMAIN.as_bytes().to_vec();
+    message.extend_from_slice(payload.as_bytes());
+    Ok(B64.encode(pair.sign(&message).as_ref()))
+}
+
 /// Pin a recipient: its host descriptor (`chd1.…`) and one of its sessions.
 pub fn pair_peer(dir: &Path, descriptor: &str, session: &str, label: &str) -> Result<String> {
     ensure!(

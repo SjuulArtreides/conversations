@@ -1,6 +1,6 @@
 export interface PublishedBrowserKey {
   kid: string;
-  alg: "es256";
+  alg: "es256" | "ed25519";
   public_key: string;
   label: string;
   created_at: string;

@@ -340,4 +340,71 @@ describe("ProjectShareDialog", () => {
       screen.queryByText(/Only you can view this project right now/i),
     ).not.toBeInTheDocument();
   });
+
+  it("approves a teammate's published Ed25519 machine agent key strictly as MCP read-only", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(hostControl, "listAccess").mockResolvedValue([
+      {
+        kid: "kid-existing-agent",
+        label: "carol@acme.dev: Carol Mac (agent)",
+        alg: "ed25519",
+        kind: "agent",
+        revoked: false,
+        grants: [{ cap: "history.read", session: `project:${PROJECT_ID}` }],
+      },
+    ]);
+    vi.spyOn(api, "userKeyDirectory").mockResolvedValue([
+      {
+        email: "bob@acme.dev",
+        display_name: "Bob",
+        keys: [
+          {
+            kid: "kid-bob-agent",
+            alg: "ed25519",
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            label: "Bob MacBook (agent)",
+            created_at: "2026-12-12T00:00:00Z",
+          },
+        ],
+      },
+    ]);
+    const trustSpy = vi
+      .spyOn(hostControl, "trustPublishedBrowser")
+      .mockResolvedValue({ kid: "kid-bob-agent" });
+
+    renderDialog();
+
+    // Existing ed25519 agent credential shows MCP read-only badge with no Can type toggle.
+    const accessList = await screen.findByTestId("project-access-list");
+    expect(accessList).toHaveTextContent("carol@acme.dev: Carol Mac (agent)");
+    expect(accessList).toHaveTextContent("MCP agent · Read-only");
+    expect(screen.queryByRole("button", { name: "Can type" })).not.toBeInTheDocument();
+
+    // Look up Bob and approve his published ed25519 machine agent key.
+    const input = await screen.findByLabelText("Add teammate");
+    await user.type(input, "bob@acme.dev");
+    await user.click(await screen.findByText("bob@acme.dev"));
+
+    await screen.findByTestId("project-share-code-bob@acme.dev");
+    expect(screen.queryByRole("button", { name: "Can type" })).not.toBeInTheDocument();
+
+    await user.click(
+      await screen.findByRole("checkbox", {
+        name: /confirm safety code for bob@acme\.dev/i,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+
+    await waitFor(() => {
+      expect(trustSpy).toHaveBeenCalledWith(HOST_ID, {
+        kid: "kid-bob-agent",
+        public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        label: "bob@acme.dev",
+        grants: [`history.read:project:${PROJECT_ID}`],
+        kind: "agent",
+        alg: "ed25519",
+        compared: true,
+      });
+    });
+  });
 });

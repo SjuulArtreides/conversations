@@ -152,6 +152,13 @@ export interface MigrationManifest {
   sha256: string;
 }
 
+export interface ProjectPeerEntry {
+  host_id: string;
+  label: string;
+  fingerprint: string;
+  added_at: number;
+}
+
 export type ReplyBody =
   | {
       kind: "migration";
@@ -175,6 +182,11 @@ export type ReplyBody =
   | { kind: "startup_folder"; folder: string }
   | { kind: "settings"; launch: HostLaunchSettings }
   | { kind: "projects"; projects: Project[] }
+  | {
+      kind: "project_peers";
+      agent_public_key: string;
+      peers: ProjectPeerEntry[];
+    }
   | { kind: "access"; credentials: AccessCredential[] }
   | { kind: "attention_recipients"; recipients: AttentionIdentity[] }
   | {
@@ -1752,6 +1764,25 @@ export function checkBody(body: unknown): ReplyBody | null {
         exactKeys(grant, ["cap", "session"]);
         if (typeof grant.cap !== "string" || typeof grant.session !== "string")
           throw bad();
+      }
+    }
+    return b as ReplyBody;
+  }
+  if (b.kind === "project_peers") {
+    exactKeys(b, ["kind", "agent_public_key", "peers"]);
+    if (typeof b.agent_public_key !== "string" || !Array.isArray(b.peers)) {
+      throw bad();
+    }
+    for (const raw of b.peers) {
+      const peer = record(raw);
+      exactKeys(peer, ["host_id", "label", "fingerprint", "added_at"]);
+      if (
+        typeof peer.host_id !== "string" ||
+        typeof peer.label !== "string" ||
+        typeof peer.fingerprint !== "string" ||
+        typeof peer.added_at !== "number"
+      ) {
+        throw bad();
       }
     }
     return b as ReplyBody;
