@@ -10,6 +10,7 @@ vi.mock("@/lib/api", () => ({
     setLiveSharing: vi.fn(),
     setSharing: vi.fn(),
     searchUsers: vi.fn().mockResolvedValue([]),
+    userKeyDirectory: vi.fn().mockResolvedValue([]),
   },
 }));
 
@@ -19,6 +20,7 @@ vi.mock("@/lib/hostControl", async (original) => ({
     sharePublication: vi.fn(),
     unsharePublication: vi.fn(),
     publicationStatus: vi.fn(),
+    listAccess: vi.fn().mockResolvedValue([]),
   },
 }));
 
@@ -158,10 +160,8 @@ describe("ShareDialog for a session its host publishes", () => {
     renderWithProviders(
       <ShareDialog session={managed} open onOpenChange={() => {}} />,
     );
-    // The unified dialog shows each reader twice: in the audience chips and
-    // in the per-person "who can type" list.
-    expect((await screen.findAllByText("carol@x.test")).length).toBe(2);
-    expect(screen.getAllByText("dave@x.test").length).toBe(2);
+    expect(await screen.findByText("carol@x.test")).toBeInTheDocument();
+    expect(screen.getByText("dave@x.test")).toBeInTheDocument();
     expect(
       screen.getByRole("radio", { name: /specific people/i }),
     ).toBeChecked();

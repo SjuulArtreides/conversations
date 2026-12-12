@@ -63,6 +63,7 @@ function PublishedShareDialog({
         title={session.title}
         open={open}
         onOpenChange={onOpenChange}
+        defaultOfflineExpanded
       />
     );
   }
