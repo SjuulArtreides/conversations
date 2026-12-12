@@ -57,16 +57,21 @@ pub fn decide(dir: &Path, frame: &SignedFrame, now: i64) -> Result<Decision> {
     };
     if verified.op.is_stream() {
         return Ok(match store.authorize_stream(&verified, now)? {
-            Ok(epoch) => {
-                verified.grant_epoch = epoch;
+            Ok(activation) => {
+                verified.grant_epoch = activation.epoch;
+                verified.membership_epoch = activation.membership_epoch;
                 Decision::Stream(verified)
             }
             Err(reason) => Decision::Refused(reason.into()),
         });
     }
     Ok(match store.admit(&mut verified, now)? {
-        Admission::New { epoch } => {
+        Admission::New {
+            epoch,
+            membership_epoch,
+        } => {
             verified.grant_epoch = epoch;
+            verified.membership_epoch = membership_epoch;
             Decision::Execute(verified)
         }
         Admission::Applied(detail) => Decision::Applied(detail),

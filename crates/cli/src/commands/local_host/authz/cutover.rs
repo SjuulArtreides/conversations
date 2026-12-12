@@ -38,12 +38,13 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use super::envelope::{Cap, Verified};
-use super::store::{current_grant, delegated_parent};
+use super::store::{current_grant, current_grant_activation, delegated_parent_activation};
 
 /// The authority one queued effect was admitted under: exactly the signing key,
 /// its delegation (if any), the session, the capability, the grant ACTIVATION
-/// (epoch) that gave it, and the signed expiry. A grant removed and granted
-/// again is a new activation, so queued work never revives on a re-grant.
+/// (epoch) that gave it, the project membership activation (when project-backed),
+/// and the signed expiry. A grant removed and granted again, or a session removed
+/// from a project and re-added, is a new activation, so queued work never revives.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Authority {
     pub kid: String,
@@ -54,6 +55,10 @@ pub struct Authority {
     /// Absent = unbound, and refused at every effect.
     #[serde(default)]
     pub epoch: Option<i64>,
+    /// Present when admitted via a project grant: binds the effect to the exact
+    /// `session_projects.membership_epoch` at admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_epoch: Option<i64>,
     /// Unix seconds after which the effect may no longer happen. `None` only
     /// for a standing record (a tracked pull request), bound by its epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +74,7 @@ impl Authority {
             session: op.op.session_id().to_owned(),
             cap: op.op.capability().as_str().into(),
             epoch: Some(op.grant_epoch),
+            membership_epoch: op.membership_epoch,
             exp: Some(op.exp),
         }
     }
@@ -82,6 +88,7 @@ impl Authority {
             session: session.into(),
             cap: Cap::SessionWrite.as_str().into(),
             epoch,
+            membership_epoch: None,
             exp,
         }
     }
@@ -187,23 +194,44 @@ fn check(
     let Some(cap) = Cap::parse(&authority.cap) else {
         return Ok(Err("unknown capability"));
     };
-    let parent = match &authority.dlg {
-        None => authority.kid.clone(),
+    let (parent, dlg_membership_epoch) = match &authority.dlg {
+        None => (authority.kid.clone(), None),
         Some(dlg) => {
-            match delegated_parent(conn, &authority.kid, cap, &authority.session, dlg, now)? {
-                Ok(parent) => parent,
+            match delegated_parent_activation(
+                conn,
+                &authority.kid,
+                cap,
+                &authority.session,
+                dlg,
+                now,
+            )? {
+                Ok(pair) => pair,
                 Err(reason) => return Ok(Err(reason)),
             }
         }
     };
-    current_grant(
+    let grant_membership_expected = match (authority.membership_epoch, dlg_membership_epoch) {
+        (Some(expected), Some(actual)) => {
+            if actual != expected {
+                return Ok(Err("project membership changed"));
+            }
+            // Membership epoch is already verified to equal `expected`; the parent
+            // credential may hold either a wildcard/direct grant or a project grant.
+            None
+        }
+        (expected, None) => expected,
+        (None, Some(_)) => None,
+    };
+    Ok(current_grant_activation(
         conn,
         &parent,
         cap,
         Some(&authority.session),
         authority.dlg.is_some(),
         epoch,
-    )
+        grant_membership_expected,
+    )?
+    .map(|activation| activation.epoch))
 }
 
 /// The effect-time check a wrapper (or any process sharing the host directory)

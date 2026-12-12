@@ -9,9 +9,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use conversations_core::{
     private_channel::{
-        LinearListArgs, LinearUnlinkArgs, ProjectCreateArgs, ProjectDeleteArgs, ProjectUpdateArgs,
-        ProjectsListArgs, SessionProjectArgs, SessionProjectSetArgs, SessionRenameArgs,
-        SessionsListArgs,
+        LinearListArgs, LinearUnlinkArgs, ProjectCreateArgs, ProjectDeleteArgs, ProjectGrantArgs,
+        ProjectUpdateArgs, ProjectsListArgs, SessionProjectArgs, SessionProjectSetArgs,
+        SessionRenameArgs, SessionsListArgs,
     },
     AgentKind, AgentLauncher, ProjectColor,
 };
@@ -176,7 +176,11 @@ pub enum Operation {
     ProjectsList {
         colors: bool,
     },
+    SharedProjectsList {
+        colors: bool,
+    },
     ProjectCreate {
+        id: Option<String>,
         name: String,
         description: Option<String>,
         color: Option<ProjectColor>,
@@ -189,6 +193,16 @@ pub enum Operation {
     },
     ProjectDelete {
         id: String,
+    },
+    ProjectGrantAdd {
+        project_id: String,
+        recipient: String,
+        caps: Vec<Cap>,
+    },
+    ProjectGrantRemove {
+        project_id: String,
+        recipient: String,
+        caps: Vec<Cap>,
     },
     SessionProjectGet {
         session: String,
@@ -566,9 +580,12 @@ impl Operation {
             | Self::NotificationsList { .. }
             | Self::AccessList { .. }
             | Self::ProjectsList { .. }
+            | Self::SharedProjectsList { .. }
             | Self::ProjectCreate { .. }
             | Self::ProjectUpdate { .. }
             | Self::ProjectDelete { .. }
+            | Self::ProjectGrantAdd { .. }
+            | Self::ProjectGrantRemove { .. }
             | Self::StartupFolder
             | Self::SettingsGet
             | Self::SettingsUpdate { .. }
@@ -592,6 +609,8 @@ impl Operation {
                 | Self::ProjectCreate { .. }
                 | Self::ProjectUpdate { .. }
                 | Self::ProjectDelete { .. }
+                | Self::ProjectGrantAdd { .. }
+                | Self::ProjectGrantRemove { .. }
                 | Self::AccessList { .. }
         )
     }
@@ -618,6 +637,8 @@ impl Operation {
             Self::SessionReopen { .. } => Cap::SessionReopen,
             Self::GrantAdd { .. }
             | Self::GrantRemove { .. }
+            | Self::ProjectGrantAdd { .. }
+            | Self::ProjectGrantRemove { .. }
             | Self::PublicationShare { .. }
             | Self::PublicationUnshare { .. }
             | Self::PublicationStatus { .. } => Cap::SessionManageSharing,
@@ -658,7 +679,8 @@ impl Operation {
             | Self::HistoryFragment { .. }
             | Self::HistorySearch { .. }
             | Self::TerminalSubscribe { .. }
-            | Self::SessionsList { .. } => Cap::HistoryRead,
+            | Self::SessionsList { .. }
+            | Self::SharedProjectsList { .. } => Cap::HistoryRead,
             Self::SettingsGet => Cap::SettingsRead,
             Self::SettingsUpdate { .. } => Cap::SettingsWrite,
             Self::PasskeyEnrollStart { .. }
@@ -821,6 +843,9 @@ pub struct Verified {
     /// The grant activation the host admitted this operation under. Set only
     /// by local admission (0 until then); never read from the envelope.
     pub grant_epoch: i64,
+    /// When admitted through a project grant, the session's `membership_epoch`
+    /// in `session_projects` at admission. Set only by local admission.
+    pub membership_epoch: Option<i64>,
     /// The authority rows the operation was admitted under, recorded inside the
     /// admission transaction (`Store::admit`); `None` until admitted.
     pub admitted_under: Option<String>,
@@ -839,7 +864,9 @@ impl Verified {
     pub fn is_listing(&self) -> bool {
         matches!(
             self.op,
-            Operation::SessionsList { .. } | Operation::NotificationsList { .. }
+            Operation::SessionsList { .. }
+                | Operation::NotificationsList { .. }
+                | Operation::SharedProjectsList { .. }
         )
     }
 }
@@ -1151,6 +1178,7 @@ pub fn private_only(op: &str) -> bool {
             | "linear.list"
             | "access.list"
             | "projects.list"
+            | "projects.shared.list"
             | "session.project.get"
             | "history.get"
             | "pr.cache.list"
@@ -1196,6 +1224,8 @@ pub fn channel_only(op: &str) -> bool {
             | "session.repaint"
             | "grant.add"
             | "grant.remove"
+            | "project.grant.add"
+            | "project.grant.remove"
             | "publication.share"
             | "publication.unshare"
             | "publication.status"
@@ -1392,6 +1422,23 @@ fn valid_jti(value: &str) -> bool {
 /// component, a process argument and a database key.
 pub fn valid_session_id(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value)
+}
+
+/// Prefix for project-scoped grant rows in `grants.session_id`.
+pub const PROJECT_GRANT_PREFIX: &str = "project:";
+
+pub fn project_grant_scope(project_id: &str) -> String {
+    format!("{PROJECT_GRANT_PREFIX}{project_id}")
+}
+
+pub fn parse_project_grant_scope(scope: &str) -> Option<&str> {
+    scope
+        .strip_prefix(PROJECT_GRANT_PREFIX)
+        .filter(|id| valid_session_id(id))
+}
+
+pub fn project_grantable_cap(cap: Cap) -> bool {
+    matches!(cap, Cap::HistoryRead | Cap::SessionWrite)
 }
 
 #[cfg(test)]
@@ -1754,13 +1801,27 @@ pub fn verify_as(
                 colors: args.colors,
             }))
         }
+        "projects.shared.list" => {
+            let envelope: Envelope<ProjectsListArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            Ok(verified(envelope, frame, |args| {
+                Operation::SharedProjectsList {
+                    colors: args.colors,
+                }
+            }))
+        }
         "projects.create" => {
             let envelope: Envelope<ProjectCreateArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
-            if super::super::history::validate_title(&envelope.args.name)
-                .ok()
-                .flatten()
-                .is_none()
+            if envelope
+                .args
+                .id
+                .as_ref()
+                .is_some_and(|id| !valid_session_id(id))
+                || super::super::history::validate_title(&envelope.args.name)
+                    .ok()
+                    .flatten()
+                    .is_none()
                 || envelope
                     .args
                     .description
@@ -1770,9 +1831,51 @@ pub fn verify_as(
                 return Err(Reject::Malformed("project".into()));
             }
             Ok(verified(envelope, frame, |a| Operation::ProjectCreate {
+                id: a.id,
                 name: a.name,
                 description: a.description,
                 color: a.color,
+            }))
+        }
+        "project.grant.add" | "project.grant.remove" => {
+            let remove = peek.op == "project.grant.remove";
+            let envelope: Envelope<ProjectGrantArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if !valid_session_id(&envelope.args.project_id) {
+                return Err(Reject::Malformed("project_id".into()));
+            }
+            if !valid_key_id(&envelope.args.recipient) {
+                return Err(Reject::BadIdentifier("recipient"));
+            }
+            if envelope.args.caps.is_empty() || envelope.args.caps.len() > MAX_GRANT_CAPS {
+                return Err(Reject::Malformed("caps".into()));
+            }
+            let mut caps = Vec::new();
+            for name in &envelope.args.caps {
+                let cap = Cap::parse(name).ok_or_else(|| Reject::Malformed("caps".into()))?;
+                if !project_grantable_cap(cap)
+                    || caps
+                        .last()
+                        .is_some_and(|last: &Cap| last.as_str() >= cap.as_str())
+                {
+                    return Err(Reject::Malformed("caps".into()));
+                }
+                caps.push(cap);
+            }
+            Ok(verified(envelope, frame, |a| {
+                if remove {
+                    Operation::ProjectGrantRemove {
+                        project_id: a.project_id,
+                        recipient: a.recipient,
+                        caps,
+                    }
+                } else {
+                    Operation::ProjectGrantAdd {
+                        project_id: a.project_id,
+                        recipient: a.recipient,
+                        caps,
+                    }
+                }
             }))
         }
         "projects.update" => {
@@ -2513,6 +2616,7 @@ fn verified<A>(
             .to_vec(),
         op: op(envelope.args),
         grant_epoch: 0,
+        membership_epoch: None,
         admitted_under: None,
     }
 }

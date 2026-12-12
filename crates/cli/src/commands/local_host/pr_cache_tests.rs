@@ -269,6 +269,7 @@ fn record_target(store: &mut Store, session: &str) {
         session: session.into(),
         cap: "session.write".into(),
         epoch: None,
+        membership_epoch: None,
         exp: None,
     };
     authority.epoch = store.current_epoch(&authority, now_secs()).unwrap();

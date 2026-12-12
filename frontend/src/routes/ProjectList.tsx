@@ -9,6 +9,7 @@ import {
 import { api } from "@/lib/api";
 import { useRedirectOnUnauthorized } from "@/lib/useAuth";
 import { isPinned, usePairedHosts } from "@/lib/hostPairing";
+import { useSharedHosts } from "@/lib/sharedHosts";
 import { useActiveHost } from "@/lib/useActiveHost";
 import { LOCAL_HOST_ID, useLocalHost } from "@/lib/localHost";
 import { privateProjects } from "@/lib/privateProjects";
@@ -34,6 +35,7 @@ export function ProjectList() {
   const { toast } = useToast();
   const local = useLocalHost();
   const { hosts } = usePairedHosts();
+  const allSharedHosts = useSharedHosts();
   const activeHostId = useActiveHost();
 
   const privateHosts: HostTarget[] = React.useMemo(() => {
@@ -44,6 +46,12 @@ export function ProjectList() {
       .filter(isPinned)
       .map((host) => ({ id: host.id, label: host.label }));
   }, [local.local, hosts]);
+
+  const colleagueSharedHosts = React.useMemo(() => {
+    if (local.local) return [];
+    const ownIds = new Set(hosts.filter(isPinned).map((h) => h.id));
+    return allSharedHosts.filter((h) => !ownIds.has(h.id));
+  }, [local.local, hosts, allSharedHosts]);
 
   const [privateName, setPrivateName] = React.useState("");
   const [privateDescription, setPrivateDescription] = React.useState("");
@@ -67,6 +75,14 @@ export function ProjectList() {
     queries: privateHosts.map((host) => ({
       queryKey: ["private", host.id, "projects"] as const,
       queryFn: () => privateProjects.list(host.id),
+      retry: false,
+    })),
+  });
+
+  const sharedHostProjectQueries = useQueries({
+    queries: colleagueSharedHosts.map((host) => ({
+      queryKey: ["shared-host", host.id, "projects"] as const,
+      queryFn: () => privateProjects.listShared(host.id),
       retry: false,
     })),
   });
@@ -174,6 +190,34 @@ export function ProjectList() {
     );
     return items;
   }, [privateHosts, privateProjectQueries]);
+
+  const combinedSharedWithMeProjects = React.useMemo(() => {
+    const items: Array<{
+      host: { id: string; label: string; ownerEmail?: string };
+      project: Project;
+    }> = [];
+    colleagueSharedHosts.forEach((host, idx) => {
+      const projects = sharedHostProjectQueries[idx]?.data ?? [];
+      for (const project of projects) {
+        items.push({ host, project });
+      }
+    });
+    items.sort(
+      (a, b) =>
+        (Date.parse(b.project.updated_at) || 0) -
+          (Date.parse(a.project.updated_at) || 0) ||
+        a.project.name.localeCompare(b.project.name),
+    );
+    return items;
+  }, [colleagueSharedHosts, sharedHostProjectQueries]);
+
+  const lockedSharedHosts = colleagueSharedHosts
+    .map((host, idx) => ({ host, query: sharedHostProjectQueries[idx] }))
+    .filter(
+      ({ query }) =>
+        query?.error instanceof HostControlError &&
+        query.error.code === "locked",
+    );
 
   const hostErrors = privateHosts
     .map((host, idx) => ({
@@ -410,6 +454,102 @@ export function ProjectList() {
           )}
         </section>
       )}
+
+      {!local.local &&
+        (combinedSharedWithMeProjects.length > 0 ||
+          lockedSharedHosts.length > 0) && (
+          <section
+            className="space-y-4"
+            data-testid="shared-with-me-projects-section"
+          >
+            <div>
+              <h2 className="text-base font-semibold tracking-tight">
+                Shared with me
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                Private projects teammates shared directly from their machines.
+              </p>
+            </div>
+
+            {lockedSharedHosts.map(({ host, query }) => (
+              <div
+                key={host.id}
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground"
+              >
+                <span>
+                  <strong className="text-foreground">
+                    {host.ownerEmail ?? host.label}:
+                  </strong>{" "}
+                  Passkey unlock expired.
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unlockingHost === host.id}
+                  onClick={() => {
+                    setUnlockingHost(host.id);
+                    void unlockAgain(host.id)
+                      .then(
+                        () => query.refetch(),
+                        (e: Error) => toast(e.message, "error"),
+                      )
+                      .finally(() => setUnlockingHost(null));
+                  }}
+                >
+                  {unlockingHost === host.id
+                    ? "Unlocking…"
+                    : "Unlock with passkey"}
+                </Button>
+              </div>
+            ))}
+
+            {combinedSharedWithMeProjects.length > 0 && (
+              <ul className="grid items-start gap-3 sm:grid-cols-2">
+                {combinedSharedWithMeProjects.map(({ host, project }) => (
+                  <li key={`${host.id}:${project.id}`}>
+                    <Link
+                      to={`/shared/project/${encodeURIComponent(project.id)}?host=${encodeURIComponent(host.id)}`}
+                      className="block rounded-xl border border-border bg-card p-4 transition-colors hover:bg-accent"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ProjectDot color={project.color} />
+                          <span className="truncate font-medium text-foreground">
+                            {project.name}
+                          </span>
+                          <Badge variant="outline" className="shrink-0">
+                            Shared
+                          </Badge>
+                          <Badge
+                            variant="outline"
+                            className="max-w-36 shrink-0 truncate"
+                            title={host.ownerEmail ?? host.label}
+                          >
+                            {host.ownerEmail ?? host.label}
+                          </Badge>
+                        </span>
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {project.session_count} session
+                          {project.session_count === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      {project.description && (
+                        <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
+                          {project.description}
+                        </p>
+                      )}
+                      <div className="mt-1.5 text-xs text-muted-foreground">
+                        updated {humanizeTime(project.updated_at)}
+                      </div>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
       {!local.local && (
         <section className="space-y-4" data-testid="shared-projects-section">

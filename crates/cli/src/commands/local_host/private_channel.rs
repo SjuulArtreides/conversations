@@ -1878,12 +1878,26 @@ fn answer_read(
             )?;
             let history = History::open(dir)?;
             let mut store = Store::open(dir)?;
-            let memberships =
-                if *projects && paired_source.is_none() && store.can_read_projects(op, now)? {
+            let memberships = if *projects && paired_source.is_none() {
+                if store.can_read_projects(op, now)? {
                     super::super::projects::Projects::open(dir)?.memberships()?
                 } else {
-                    std::collections::HashMap::new()
-                };
+                    let granted = store.granted_project_ids(op, now)?;
+                    if granted.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        super::super::projects::Projects::open_if_exists(dir)?
+                            .map(|p| p.memberships())
+                            .transpose()?
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|(_, pid)| granted.contains(pid))
+                            .collect()
+                    }
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
             let mut sessions = Vec::with_capacity(listed.len());
             for row in listed {
                 let summary = history.summary(&row.session_id)?;
@@ -2029,6 +2043,42 @@ fn answer_read(
         },
         Operation::ProjectsList { colors } => {
             let mut projects = super::super::projects::Projects::open(dir)?.list()?;
+            if !*colors {
+                for project in &mut projects {
+                    project.color = None;
+                }
+            }
+            ReplyBody::Projects { projects }
+        }
+        Operation::SharedProjectsList { colors } => {
+            let mut store = Store::open(dir)?;
+            let granted = store.granted_project_ids(op, now)?;
+            let mut projects = if granted.is_empty() {
+                Vec::new()
+            } else if let Some(store_projects) =
+                super::super::projects::Projects::open_if_exists(dir)?
+            {
+                let mut list = Vec::new();
+                for mut project in store_projects.list()? {
+                    if !granted.contains(&project.id) {
+                        continue;
+                    }
+                    let mut count = 0usize;
+                    for sid in store_projects.members(&project.id)? {
+                        if store.can_read_session(op, &sid, now)? {
+                            count += 1;
+                        }
+                    }
+                    project.session_count = count;
+                    if !*colors {
+                        project.color = None;
+                    }
+                    list.push(project);
+                }
+                list
+            } else {
+                Vec::new()
+            };
             if !*colors {
                 for project in &mut projects {
                     project.color = None;
@@ -4276,6 +4326,839 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn project_grants_dynamically_grant_and_cut_off_session_access_without_leaking() {
+        use crate::commands::local_host::projects;
+        let owner = Signer::new();
+        let dir = host(
+            &owner,
+            &["history.read", "session.write", "session.manage_sharing"],
+        );
+        let now = authz::store::now_secs();
+        let admit = |signer: &Signer, name: &str, target: &str, args: &str| {
+            let decision = authz::dispatch::decide(
+                dir.path(),
+                &op(dir.path(), signer, name, target, args, now),
+                now,
+            )
+            .unwrap();
+            match decision {
+                Decision::Execute(op) => op,
+                other => panic!("expected Execute for {name}, got {other:?}"),
+            }
+        };
+
+        // Create two projects: one with explicit UUID (PR 2 forward-compat) and one private unshared.
+        let explicit_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let create_shared = admit(
+            &owner,
+            "projects.create",
+            "host",
+            &serde_json::json!({
+                "id": explicit_id,
+                "name": "Shared Rollout",
+                "description": "Team project",
+                "color": "blue"
+            })
+            .to_string(),
+        );
+        let shared_project: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &create_shared).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &create_shared, &Ok(())).unwrap();
+        assert_eq!(shared_project.id, explicit_id);
+
+        let create_secret = admit(
+            &owner,
+            "projects.create",
+            "host",
+            r#"{"name":"Secret Project","description":null}"#,
+        );
+        let secret_project: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &create_secret).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &create_secret, &Ok(())).unwrap();
+
+        // Assign SESSION to shared_project and OTHER to secret_project.
+        for (sid, pid) in [(SESSION, &shared_project.id), (OTHER, &secret_project.id)] {
+            let assign = admit(
+                &owner,
+                "session.project.set",
+                sid,
+                &serde_json::json!({"session": sid, "project_id": pid}).to_string(),
+            );
+            projects::execute(dir.path(), &assign).unwrap();
+            authz::dispatch::finish(dir.path(), &assign, &Ok(())).unwrap();
+        }
+
+        // Enroll colleague browser key with project-scoped history.read and ceiling:session.write.
+        let colleague = Signer::new();
+        let (colleague_kid, _) = authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&colleague.public),
+            "alex@acme.dev: Chrome",
+            &[
+                format!("history.read:project:{}", shared_project.id),
+                "ceiling:session.write".to_string(),
+            ],
+        )
+        .unwrap();
+
+        // Colleague sees ONLY shared_project via `projects.shared.list` (never secret_project),
+        // and cannot call owner-only `projects.list`.
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(dir.path(), &colleague, "projects.list", "host", "{}", now),
+                now
+            )
+            .unwrap(),
+            Decision::Refused(_)
+        ));
+        let (_, _, Some((ReplyBody::Projects { projects }, _))) = read(
+            dir.path(),
+            &op(
+                dir.path(),
+                &colleague,
+                "projects.shared.list",
+                "host",
+                r#"{"colors":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected shared projects list");
+        };
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, shared_project.id);
+        assert_eq!(projects[0].session_count, 1);
+        assert_eq!(
+            projects[0].color,
+            Some(conversations_core::ProjectColor::Blue)
+        );
+
+        // Colleague sees SESSION (with project_id) via `sessions.list`, NOT OTHER.
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) = read(
+            dir.path(),
+            &op(
+                dir.path(),
+                &colleague,
+                "sessions.list",
+                "host",
+                r#"{"after":null,"limit":50,"projects":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected colleague sessions list");
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, SESSION);
+        assert_eq!(
+            sessions[0].project_id.as_deref(),
+            Some(shared_project.id.as_str())
+        );
+
+        // Colleague can read SESSION (via project grant), CANNOT write SESSION yet, CANNOT read OTHER.
+        let read_session_frame = op(
+            dir.path(),
+            &colleague,
+            "history.get",
+            SESSION,
+            &serde_json::json!({"session": SESSION, "after": 0, "limit": 10}).to_string(),
+            now,
+        );
+        let Decision::Execute(admitted_read) =
+            authz::dispatch::decide(dir.path(), &read_session_frame, now).unwrap()
+        else {
+            panic!("colleague should be able to read SESSION via project grant");
+        };
+        assert!(authz::store::Store::open(dir.path())
+            .unwrap()
+            .still_admitted(&admitted_read, now)
+            .unwrap());
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &colleague,
+                    "history.get",
+                    OTHER,
+                    &serde_json::json!({"session": OTHER, "after": 0, "limit": 10}).to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(_)
+        ));
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &colleague,
+                    "session.reply",
+                    SESSION,
+                    &serde_json::json!({"session": SESSION, "text": "hello"}).to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(_)
+        ));
+
+        // Grant `session.write` on the project via signed `project.grant.add`.
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &owner,
+                    "project.grant.add",
+                    "host",
+                    &serde_json::json!({
+                        "project_id": shared_project.id,
+                        "recipient": colleague_kid,
+                        "caps": ["session.write"]
+                    })
+                    .to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Applied("granted")
+        ));
+
+        // Now colleague can write SESSION, and moving OTHER into shared_project
+        // immediately grants colleague read + write on OTHER too!
+        let reply_s1 = admit(
+            &colleague,
+            "session.reply",
+            SESSION,
+            &serde_json::json!({"session": SESSION, "text": "hi"}).to_string(),
+        );
+        let move_other = admit(
+            &owner,
+            "session.project.set",
+            OTHER,
+            &serde_json::json!({"session": OTHER, "project_id": shared_project.id}).to_string(),
+        );
+        projects::execute(dir.path(), &move_other).unwrap();
+        authz::dispatch::finish(dir.path(), &move_other, &Ok(())).unwrap();
+
+        let (_, _, Some((ReplyBody::Sessions { sessions, .. }, _))) = read(
+            dir.path(),
+            &op(
+                dir.path(),
+                &colleague,
+                "sessions.list",
+                "host",
+                r#"{"after":null,"limit":50,"projects":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected updated sessions list");
+        };
+        assert_eq!(sessions.len(), 2);
+
+        // Removing a direct session grant while the project grant still covers SESSION is refused.
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &owner,
+                    "grant.remove",
+                    SESSION,
+                    &serde_json::json!({
+                        "session": SESSION,
+                        "recipient": colleague_kid,
+                        "caps": ["history.read"]
+                    })
+                    .to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(reason) if reason.contains("project grant")
+        ));
+
+        // Record the project-backed terminal write interaction and verify
+        // removing SESSION from shared_project BOTH invalidates queued cutover
+        // AND marks the interaction drain_pending so paired tools stay gated.
+        let reply_authority = authz::cutover::Authority::of(&reply_s1);
+        assert!(reply_authority.membership_epoch.is_some());
+        {
+            let store = authz::store::Store::open(dir.path()).unwrap();
+            store
+                .record_interaction(SESSION, &reply_authority, now)
+                .unwrap();
+        }
+        let unassign_s1 = admit(
+            &owner,
+            "session.project.set",
+            SESSION,
+            &serde_json::json!({"session": SESSION, "project_id": null}).to_string(),
+        );
+        projects::execute(dir.path(), &unassign_s1).unwrap();
+        authz::dispatch::finish(dir.path(), &unassign_s1, &Ok(())).unwrap();
+
+        let mut store = authz::store::Store::open(dir.path()).unwrap();
+        assert!(!store.still_admitted(&admitted_read, now).unwrap());
+        assert!(store
+            .authority_denial(&reply_authority, now)
+            .unwrap()
+            .is_some());
+        let draining: i64 = store
+            .connection()
+            .query_row(
+                "SELECT drain_pending FROM session_interactions WHERE session_id = ?1 AND kid = ?2",
+                rusqlite::params![SESSION, colleague_kid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            draining, 1,
+            "removing session from project must mark guest writes draining"
+        );
+        // Stored interaction retains its membership_epoch so interrupt_revoked catches it even after re-add.
+        let stored_interactions = store.interactions(SESSION).unwrap();
+        assert!(stored_interactions
+            .iter()
+            .any(|a| a.membership_epoch == reply_authority.membership_epoch));
+        drop(store);
+
+        // Even if SESSION is re-added to shared_project, NEITHER the earlier read
+        // NOR the earlier queued terminal write revives!
+        let reassign_s1 = admit(
+            &owner,
+            "session.project.set",
+            SESSION,
+            &serde_json::json!({"session": SESSION, "project_id": shared_project.id}).to_string(),
+        );
+        projects::execute(dir.path(), &reassign_s1).unwrap();
+        authz::dispatch::finish(dir.path(), &reassign_s1, &Ok(())).unwrap();
+        let mut store = authz::store::Store::open(dir.path()).unwrap();
+        assert!(!store.still_admitted(&admitted_read, now).unwrap());
+        assert!(
+            store
+                .authority_denial(&reply_authority, now)
+                .unwrap()
+                .is_some(),
+            "queued terminal write must never revive after remove + re-add"
+        );
+        drop(store);
+
+        // Removing `session.write` via `project.grant.remove` revokes write while keeping read.
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &owner,
+                    "project.grant.remove",
+                    "host",
+                    &serde_json::json!({
+                        "project_id": shared_project.id,
+                        "recipient": colleague_kid,
+                        "caps": ["session.write"]
+                    })
+                    .to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Applied("removed")
+        ));
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &colleague,
+                    "session.reply",
+                    OTHER,
+                    &serde_json::json!({"session": OTHER, "text": "blocked"}).to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(_)
+        ));
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &colleague,
+                    "history.get",
+                    OTHER,
+                    &serde_json::json!({"session": OTHER, "after": 0, "limit": 10}).to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Execute(_)
+        ));
+
+        // Deleting shared_project revokes all remaining project grants immediately.
+        let delete_shared = admit(
+            &owner,
+            "projects.delete",
+            "host",
+            &serde_json::json!({"id": shared_project.id}).to_string(),
+        );
+        projects::execute(dir.path(), &delete_shared).unwrap();
+        authz::dispatch::finish(dir.path(), &delete_shared, &Ok(())).unwrap();
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &colleague,
+                    "history.get",
+                    OTHER,
+                    &serde_json::json!({"session": OTHER, "after": 0, "limit": 10}).to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(_)
+        ));
+        let (_, _, Some((ReplyBody::Projects { projects }, _))) = read(
+            dir.path(),
+            &op(
+                dir.path(),
+                &colleague,
+                "projects.shared.list",
+                "host",
+                r#"{"colors":true}"#,
+                now,
+            ),
+        ) else {
+            panic!("expected empty shared projects list after delete");
+        };
+        assert!(projects.is_empty());
+    }
+
+    #[test]
+    fn revoking_project_grant_approver_revokes_queued_inbox_messages_and_never_revives() {
+        use crate::commands::local_host::projects;
+        let owner1 = Signer::new();
+        let owner2 = Signer::new();
+        let colleague = Signer::new();
+        let dir = host(
+            &owner1,
+            &["history.read", "session.write", "session.manage_sharing"],
+        );
+        let now = authz::store::now_secs();
+        let owner1_kid = owner1.kid.clone();
+        authz::enroll_from_cli(
+            dir.path(),
+            "owner",
+            "ed25519",
+            &STANDARD.encode(&owner2.public),
+            "owner2",
+            &[
+                "history.read".into(),
+                "session.write".into(),
+                "session.manage_sharing".into(),
+            ],
+        )
+        .unwrap();
+        let (colleague_kid, _) = authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&colleague.public),
+            "colleague",
+            &[
+                "ceiling:history.read".into(),
+                "ceiling:session.write".into(),
+            ],
+        )
+        .unwrap();
+
+        let Decision::Execute(create_op) = authz::dispatch::decide(
+            dir.path(),
+            &op(
+                dir.path(),
+                &owner2,
+                "projects.create",
+                "host",
+                r#"{"name":"Lineage Test","description":null}"#,
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("create refused");
+        };
+        let project: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &create_op).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &create_op, &Ok(())).unwrap();
+
+        let Decision::Execute(assign_op) = authz::dispatch::decide(
+            dir.path(),
+            &op(
+                dir.path(),
+                &owner2,
+                "session.project.set",
+                SESSION,
+                &serde_json::json!({"session": SESSION, "project_id": project.id}).to_string(),
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("assign refused");
+        };
+        projects::execute(dir.path(), &assign_op).unwrap();
+        authz::dispatch::finish(dir.path(), &assign_op, &Ok(())).unwrap();
+
+        // Owner 1 grants colleague project-scoped session.write.
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &owner1,
+                    "project.grant.add",
+                    "host",
+                    &serde_json::json!({
+                        "project_id": project.id,
+                        "recipient": colleague_kid,
+                        "caps": ["session.write"]
+                    })
+                    .to_string(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Applied("granted")
+        ));
+
+        // Colleague queues an agent message under Owner 1's project grant.
+        let msg_frame = op(
+            dir.path(),
+            &colleague,
+            "agent.message",
+            SESSION,
+            &serde_json::json!({
+                "session": SESSION,
+                "source": OTHER,
+                "source_host": authz::host_id(dir.path()).unwrap(),
+                "text": "hello via project grant",
+                "reply_to": null
+            })
+            .to_string(),
+            now,
+        );
+        let Decision::Execute(msg_op) =
+            authz::dispatch::decide(dir.path(), &msg_frame, now).unwrap()
+        else {
+            panic!("colleague agent.message should be admitted via project grant");
+        };
+        let mut store = authz::store::Store::open(dir.path()).unwrap();
+        let message_id = store
+            .inbox_admit(
+                &msg_op,
+                OTHER,
+                &authz::host_id(dir.path()).unwrap(),
+                "hello via project grant",
+                None,
+                now,
+            )
+            .unwrap();
+        assert!(store
+            .inbox_authority(SESSION, &message_id, now, now + 60)
+            .unwrap()
+            .is_some());
+
+        // Revoking Owner 1 must revoke the project-authorized inbox message immediately.
+        let rev = store.revoke_confirmed(&owner1_kid, now + 1, None).unwrap();
+        assert_eq!(rev.messages, 1);
+        let state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM agent_inbox WHERE message_id = ?1",
+                [&message_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "revoked");
+        drop(store);
+
+        // Even if Owner 2 later re-approves project write access for colleague,
+        // the old message's inbox_authority stays permanently denied (bound to old epoch).
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &owner2,
+                    "project.grant.add",
+                    "host",
+                    &serde_json::json!({
+                        "project_id": project.id,
+                        "recipient": colleague_kid,
+                        "caps": ["session.write"]
+                    })
+                    .to_string(),
+                    now + 2,
+                ),
+                now + 2,
+            )
+            .unwrap(),
+            Decision::Applied("granted")
+        ));
+        let store = authz::store::Store::open(dir.path()).unwrap();
+        assert!(
+            store
+                .inbox_authority(SESSION, &message_id, now + 2, now + 60)
+                .unwrap()
+                .is_none(),
+            "old message must never revive under a later project grant epoch"
+        );
+    }
+
+    #[test]
+    fn project_delegation_binds_membership_and_cross_project_move_blocks_inbox_delivery() {
+        use crate::commands::local_host::projects::{self, Projects};
+        let owner = Signer::new();
+        let colleague = Signer::new();
+        let dir = host(
+            &owner,
+            &["history.read", "session.write", "session.manage_sharing"],
+        );
+        let now = authz::store::now_secs();
+        let (colleague_kid, _) = authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&colleague.public),
+            "colleague",
+            &[
+                "ceiling:history.read".into(),
+                "ceiling:session.write".into(),
+            ],
+        )
+        .unwrap();
+
+        let admit_owner = |name: &str, target: &str, args: &str| {
+            let Decision::Execute(op) = authz::dispatch::decide(
+                dir.path(),
+                &op(dir.path(), &owner, name, target, args, now),
+                now,
+            )
+            .unwrap() else {
+                panic!("owner {name} refused");
+            };
+            op
+        };
+        let p_op = admit_owner(
+            "projects.create",
+            "host",
+            r#"{"name":"P","description":null}"#,
+        );
+        let proj_p: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &p_op).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &p_op, &Ok(())).unwrap();
+
+        let q_op = admit_owner(
+            "projects.create",
+            "host",
+            r#"{"name":"Q","description":null}"#,
+        );
+        let proj_q: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &q_op).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &q_op, &Ok(())).unwrap();
+
+        let assign_p = admit_owner(
+            "session.project.set",
+            SESSION,
+            &serde_json::json!({"session": SESSION, "project_id": proj_p.id}).to_string(),
+        );
+        projects::execute(dir.path(), &assign_p).unwrap();
+        authz::dispatch::finish(dir.path(), &assign_p, &Ok(())).unwrap();
+
+        // 1. Colleague holds write grants on BOTH P and Q, queues message while SESSION is in P.
+        for pid in [&proj_p.id, &proj_q.id] {
+            assert!(matches!(
+                authz::dispatch::decide(
+                    dir.path(),
+                    &op(
+                        dir.path(),
+                        &owner,
+                        "project.grant.add",
+                        "host",
+                        &serde_json::json!({
+                            "project_id": pid,
+                            "recipient": colleague_kid,
+                            "caps": ["session.write"]
+                        })
+                        .to_string(),
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap(),
+                Decision::Applied("granted")
+            ));
+        }
+        let Decision::Execute(msg_op) = authz::dispatch::decide(
+            dir.path(),
+            &op(
+                dir.path(),
+                &colleague,
+                "agent.message",
+                SESSION,
+                &serde_json::json!({
+                    "session": SESSION,
+                    "source": OTHER,
+                    "source_host": authz::host_id(dir.path()).unwrap(),
+                    "text": "queued under P",
+                    "reply_to": null
+                })
+                .to_string(),
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("colleague message under P should admit");
+        };
+        let message_id = authz::store::Store::open(dir.path())
+            .unwrap()
+            .inbox_admit(
+                &msg_op,
+                OTHER,
+                &authz::host_id(dir.path()).unwrap(),
+                "queued under P",
+                None,
+                now,
+            )
+            .unwrap();
+
+        // 2. Project-restricted delegation from host-wide owner binds membership_epoch and drains on move.
+        let dlg_browser = delegate_caps(
+            dir.path(),
+            &owner,
+            &format!("session.write:project:{}", proj_p.id),
+            now,
+        );
+        db(dir.path())
+            .execute(
+                "UPDATE credentials SET auth = 'raw_key' WHERE cred_id = ?1",
+                [&colleague_kid],
+            )
+            .unwrap();
+        let Decision::Execute(dlg_reply) = authz::dispatch::decide(
+            dir.path(),
+            &dlg_browser.op(
+                dir.path(),
+                "session.reply",
+                SESSION,
+                &serde_json::json!({"session": SESSION, "text": "via project delegation"})
+                    .to_string(),
+                now,
+            ),
+            now,
+        )
+        .unwrap() else {
+            panic!("project-scoped delegation should admit session.reply");
+        };
+        let dlg_auth = authz::cutover::Authority::of(&dlg_reply);
+        assert!(
+            dlg_auth.membership_epoch.is_some(),
+            "project-restricted delegation must bind membership_epoch"
+        );
+        {
+            let store = authz::store::Store::open(dir.path()).unwrap();
+            store.record_interaction(SESSION, &dlg_auth, now).unwrap();
+        }
+
+        // Move SESSION from P -> Q.
+        Projects::open(dir.path())
+            .unwrap()
+            .assign(SESSION, Some(&proj_q.id))
+            .unwrap();
+
+        let mut store = authz::store::Store::open(dir.path()).unwrap();
+        // Delegated write interaction MUST be marked drain_pending!
+        let draining: i64 = store
+            .connection()
+            .query_row(
+                "SELECT drain_pending FROM session_interactions WHERE session_id = ?1 AND dlg = ?2",
+                rusqlite::params![SESSION, DLG],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draining, 1);
+        // Even though colleague holds write grant on Q, inbox_deliverable and inbox_message
+        // MUST reject the message admitted under P!
+        assert!(store
+            .inbox_deliverable(SESSION, now, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .inbox_message(SESSION, &message_id, now)
+            .unwrap()
+            .is_none());
+        drop(store);
+
+        // Move SESSION back to P -> old delegated write STILL stays denied (membership_epoch changed)!
+        Projects::open(dir.path())
+            .unwrap()
+            .assign(SESSION, Some(&proj_p.id))
+            .unwrap();
+        assert!(
+            authz::store::Store::open(dir.path())
+                .unwrap()
+                .authority_denial(&dlg_auth, now)
+                .unwrap()
+                .is_some(),
+            "project-delegated write must never revive after remove + re-add"
+        );
+
+        // 3. Crash-outbox recovery: simulate crash after authz.db wrote pending unassign before projects.db updated.
+        {
+            let store = authz::store::Store::open(dir.path()).unwrap();
+            store
+                .connection()
+                .execute(
+                    "DELETE FROM session_projects WHERE session_id = ?1",
+                    [SESSION],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO project_sync_pending(kind, target_id, project_id) VALUES('assign', ?1, NULL)",
+                    [SESSION],
+                )
+                .unwrap();
+        }
+        let recovered = Projects::open(dir.path()).unwrap();
+        assert_eq!(recovered.membership(SESSION).unwrap(), None);
+        let pending_left: i64 = authz::store::Store::open(dir.path())
+            .unwrap()
+            .connection()
+            .query_row("SELECT COUNT(*) FROM project_sync_pending", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending_left, 0);
     }
 
     #[test]
