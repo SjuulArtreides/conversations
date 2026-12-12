@@ -52,6 +52,14 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ProjectColor>,
     pub owner_email: Option<String>,
+    /// Server-side visibility (`"restricted"` or `"organization"`). Omitted on
+    /// host-local private projects to stay wire-compatible with older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    /// Number of contributor hosts linked to a server shared project. Omitted
+    /// on host-local private projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_count: Option<usize>,
     pub session_count: usize,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

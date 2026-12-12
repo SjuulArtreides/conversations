@@ -132,6 +132,9 @@ export function ProjectList() {
   const [sharedColor, setSharedColor] = React.useState<ProjectColor | null>(
     null,
   );
+  const [sharedVisibility, setSharedVisibility] = React.useState<
+    "restricted" | "organization"
+  >("restricted");
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["projects-explicit"],
@@ -146,14 +149,23 @@ export function ProjectList() {
       name: string;
       description?: string;
       color?: ProjectColor | null;
+      visibility?: "restricted" | "organization";
     }) =>
-      input.color
-        ? api.createProject(input.name, input.description, input.color)
-        : api.createProject(input.name, input.description),
+      input.visibility === "organization"
+        ? api.createProject(
+            input.name,
+            input.description,
+            input.color ?? null,
+            input.visibility,
+          )
+        : input.color
+          ? api.createProject(input.name, input.description, input.color)
+          : api.createProject(input.name, input.description),
     onSuccess: () => {
       setName("");
       setDescription("");
       setSharedColor(null);
+      setSharedVisibility("restricted");
       queryClient.invalidateQueries({ queryKey: ["projects-explicit"] });
     },
     onError: (err: Error) =>
@@ -174,11 +186,52 @@ export function ProjectList() {
     return counts;
   }, [privateHosts, activeSessionQueries]);
 
+  const serverProjectIds = React.useMemo(
+    () => new Set((data ?? []).map((p) => p.id)),
+    [data],
+  );
+
+  // Dedupe: any local project on one of your paired hosts whose UUID matches a
+  // server shared project is already joined into that shared project card, so
+  // hide the duplicate local card and surface its machine badges + active count
+  // on the unified shared project card instead.
+  const linkedLocalByServerProject = React.useMemo(() => {
+    const map = new Map<
+      string,
+      { hosts: string[]; activeCount: number; localSessionCount: number }
+    >();
+    privateHosts.forEach((host, idx) => {
+      const projects = privateProjectQueries[idx]?.data ?? [];
+      for (const project of projects) {
+        if (!serverProjectIds.has(project.id)) continue;
+        const entry = map.get(project.id) ?? {
+          hosts: [],
+          activeCount: 0,
+          localSessionCount: 0,
+        };
+        if (!entry.hosts.includes(host.label)) {
+          entry.hosts.push(host.label);
+        }
+        entry.activeCount +=
+          activeCountsByHostAndProject.get(`${host.id}:${project.id}`) ?? 0;
+        entry.localSessionCount += project.session_count;
+        map.set(project.id, entry);
+      }
+    });
+    return map;
+  }, [
+    privateHosts,
+    privateProjectQueries,
+    serverProjectIds,
+    activeCountsByHostAndProject,
+  ]);
+
   const combinedPrivateProjects = React.useMemo(() => {
     const items: Array<{ host: HostTarget; project: Project }> = [];
     privateHosts.forEach((host, idx) => {
       const projects = privateProjectQueries[idx]?.data ?? [];
       for (const project of projects) {
+        if (!local.local && serverProjectIds.has(project.id)) continue;
         items.push({ host, project });
       }
     });
@@ -189,7 +242,7 @@ export function ProjectList() {
         a.project.name.localeCompare(b.project.name),
     );
     return items;
-  }, [privateHosts, privateProjectQueries]);
+  }, [privateHosts, privateProjectQueries, local.local, serverProjectIds]);
 
   const combinedSharedWithMeProjects = React.useMemo(() => {
     const items: Array<{
@@ -574,6 +627,7 @@ export function ProjectList() {
                   name: trimmed,
                   description: desc || undefined,
                   color: sharedColor,
+                  visibility: sharedVisibility,
                 });
               }
             }}
@@ -601,11 +655,43 @@ export function ProjectList() {
               rows={2}
               className="flex w-full rounded-md border border-input bg-card/60 px-3 py-2 text-sm shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50"
             />
-            <ProjectColorPicker
-              value={sharedColor}
-              onChange={setSharedColor}
-              disabled={createShared.isPending}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <ProjectColorPicker
+                value={sharedColor}
+                onChange={setSharedColor}
+                disabled={createShared.isPending}
+              />
+              <div
+                role="group"
+                aria-label="Project visibility"
+                className="inline-flex rounded-md border border-border p-0.5 text-xs"
+              >
+                <button
+                  type="button"
+                  aria-pressed={sharedVisibility === "restricted"}
+                  className={`rounded px-2.5 py-1 ${
+                    sharedVisibility === "restricted"
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  onClick={() => setSharedVisibility("restricted")}
+                >
+                  Invite-only
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={sharedVisibility === "organization"}
+                  className={`rounded px-2.5 py-1 ${
+                    sharedVisibility === "organization"
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  onClick={() => setSharedVisibility("organization")}
+                >
+                  Organization
+                </button>
+              </div>
+            </div>
           </form>
 
           {isLoading ? (
@@ -622,35 +708,75 @@ export function ProjectList() {
             />
           ) : (
             <ul className="grid items-start gap-3 sm:grid-cols-2">
-              {data!.map((p) => (
-                <li key={p.id}>
-                  <Link
-                    to={`/projects/${encodeURIComponent(p.id)}`}
-                    className="block rounded-xl border border-border bg-card p-4 transition-colors hover:bg-accent"
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="flex min-w-0 items-center gap-2">
-                        {p.color && <ProjectDot color={p.color} />}
-                        <span className="truncate font-medium text-foreground">
-                          {p.name}
+              {data!.map((p) => {
+                const linkedLocal = linkedLocalByServerProject.get(p.id);
+                const totalSessions =
+                  p.session_count + (linkedLocal?.localSessionCount ?? 0);
+                return (
+                  <li key={p.id}>
+                    <Link
+                      to={`/projects/${encodeURIComponent(p.id)}`}
+                      className="block rounded-xl border border-border bg-card p-4 transition-colors hover:bg-accent"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          {p.color && <ProjectDot color={p.color} />}
+                          <span className="truncate font-medium text-foreground">
+                            {p.name}
+                          </span>
+                          {p.visibility && (
+                            <Badge variant="outline" className="shrink-0">
+                              {p.visibility === "restricted"
+                                ? "Invite-only"
+                                : "Org"}
+                            </Badge>
+                          )}
+                          {linkedLocal?.hosts.map((label) => (
+                            <Badge
+                              key={label}
+                              variant="outline"
+                              className="max-w-28 shrink-0 truncate"
+                              title={label}
+                            >
+                              {label}
+                            </Badge>
+                          ))}
                         </span>
-                      </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {p.session_count} session
-                        {p.session_count === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                    {p.description && (
-                      <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
-                        {p.description}
-                      </p>
-                    )}
-                    <div className="mt-1.5 text-xs text-muted-foreground">
-                      updated {humanizeTime(p.updated_at)}
-                    </div>
-                  </Link>
-                </li>
-              ))}
+                        <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                          {linkedLocal && linkedLocal.activeCount > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-400">
+                              <span
+                                aria-hidden
+                                className="size-1.5 rounded-full bg-emerald-400"
+                              />
+                              {linkedLocal.activeCount} active
+                            </span>
+                          )}
+                          {typeof p.host_count === "number" &&
+                            p.host_count > 0 && (
+                              <span>
+                                {p.host_count} machine
+                                {p.host_count === 1 ? "" : "s"}
+                              </span>
+                            )}
+                          <span>
+                            {totalSessions} session
+                            {totalSessions === 1 ? "" : "s"}
+                          </span>
+                        </span>
+                      </div>
+                      {p.description && (
+                        <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
+                          {p.description}
+                        </p>
+                      )}
+                      <div className="mt-1.5 text-xs text-muted-foreground">
+                        updated {humanizeTime(p.updated_at)}
+                      </div>
+                    </Link>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>

@@ -123,6 +123,24 @@ describe("ProjectList create form", () => {
       expect(api.createProject).toHaveBeenCalledWith("Harkonnen", undefined),
     );
   });
+
+  it("sends organization visibility when toggled from default invite-only", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ProjectList />);
+
+    await user.type(screen.getByLabelText("New project name"), "Org Project");
+    await user.click(screen.getByRole("button", { name: "Organization" }));
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+
+    await waitFor(() =>
+      expect(api.createProject).toHaveBeenCalledWith(
+        "Org Project",
+        undefined,
+        null,
+        "organization",
+      ),
+    );
+  });
 });
 
 describe("ProjectList multi-host private projects", () => {
@@ -283,5 +301,60 @@ describe("ProjectList multi-host private projects", () => {
       "href",
       "/shared/project/p-shared-1?host=host-colleague",
     );
+  });
+
+  it("deduplicates local host projects linked to a server shared project and joins their badges and active counts", async () => {
+    pairedHosts = [
+      { id: "host-laptop", label: "MacBook", key: "pk-laptop" },
+      { id: "host-coder", label: "Coder", key: "pk-coder" },
+    ];
+    vi.mocked(api.projects).mockResolvedValue([
+      {
+        id: "shared-uuid-1",
+        name: "Platform Rollout",
+        description: "Joined across devices",
+        color: "emerald",
+        owner_email: "robert@acme.dev",
+        visibility: "restricted",
+        host_count: 2,
+        session_count: 0,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-12T00:00:00Z",
+      },
+    ]);
+    vi.mocked(privateProjects.list).mockImplementation(async (hostId) => [
+      {
+        id: "shared-uuid-1",
+        name: "Platform Rollout",
+        description: null,
+        color: "emerald",
+        owner_email: null,
+        session_count: hostId === "host-laptop" ? 2 : 1,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-12T00:00:00Z",
+      },
+    ]);
+    vi.mocked(hostControl.privateRead).mockResolvedValue([
+      {
+        id: "sess-1",
+        running: true,
+        project_id: "shared-uuid-1",
+      },
+    ] as never);
+
+    renderWithProviders(<ProjectList />);
+
+    await screen.findByText("Platform Rollout");
+    const sharedSection = screen.getByTestId("shared-projects-section");
+    await waitFor(() => {
+      expect(sharedSection).toHaveTextContent("MacBook");
+      expect(sharedSection).toHaveTextContent("Coder");
+      expect(sharedSection).toHaveTextContent("2 active");
+      expect(sharedSection).toHaveTextContent("3 sessions");
+    });
+
+    // Duplicate local copies are hidden from the Private projects section.
+    const privateSection = screen.getByTestId("private-projects-section");
+    expect(privateSection).not.toHaveTextContent("Platform Rollout");
   });
 });
