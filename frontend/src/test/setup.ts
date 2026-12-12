@@ -26,3 +26,9 @@ if (!("ResizeObserver" in globalThis)) {
     disconnect() {}
   };
 }
+
+// jsdom logs "Not implemented: HTMLCanvasElement's getContext() method" when
+// xterm probes canvas support during component tests.
+if (typeof HTMLCanvasElement !== "undefined") {
+  HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
+}

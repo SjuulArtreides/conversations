@@ -31,7 +31,10 @@ export function useNotifications() {
     : paired.active;
   const central = useQuery({
     queryKey: ["notifications", user?.email],
-    queryFn: api.notifications,
+    queryFn: () =>
+      typeof api.notifications === "function"
+        ? api.notifications()
+        : Promise.resolve([]),
     enabled: Boolean(user) && !local.local,
     refetchInterval: 5000,
   });

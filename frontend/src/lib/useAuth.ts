@@ -17,7 +17,10 @@ export function useAuth() {
   const host = useLocalHost();
   const query = useQuery<AuthConfig | null>({
     queryKey: AUTH_QUERY_KEY,
-    queryFn: api.authConfig,
+    queryFn: () =>
+      typeof api.authConfig === "function"
+        ? api.authConfig()
+        : Promise.resolve(null),
     enabled: !host.local,
     staleTime: 60_000,
     retry: false,
