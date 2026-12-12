@@ -98,6 +98,32 @@ export function SharedProjectHosts({
     null,
   );
   const [manageHostId, setManageHostId] = React.useState<string | null>(null);
+  const [pendingAdopt, setPendingAdopt] = React.useState<{
+    host: { id: string; key: string; label: string };
+    localName: string;
+  } | null>(null);
+
+  // Query each linked own host's real local project name so Manage host access
+  // always displays the host's own title rather than an untrusted server title.
+  const ownProjectQueries = useQueries({
+    queries: linkedOwnHosts.map((h) => ({
+      queryKey: ["private", h.host_id, "projects"] as const,
+      queryFn: () => privateProjects.list(h.host_id),
+      retry: false,
+      staleTime: 30_000,
+    })),
+  });
+
+  const localProjectNameByHostId = React.useMemo(() => {
+    const map = new Map<string, string>();
+    linkedOwnHosts.forEach((h, idx) => {
+      const found = ownProjectQueries[idx]?.data?.find(
+        (p) => p.id === project.id,
+      );
+      if (found?.name) map.set(h.host_id, found.name);
+    });
+    return map;
+  }, [linkedOwnHosts, ownProjectQueries, project.id]);
 
   // Query live/recent private sessions from each linked own host.
   const ownSessionQueries = useQueries({
@@ -259,16 +285,13 @@ export function SharedProjectHosts({
     onSessionsChange,
   ]);
 
-  const handleLinkOwnHost = async (host: {
-    id: string;
-    key: string;
-    label: string;
-  }) => {
+  const finishLinkOwnHost = async (
+    host: { id: string; key: string; label: string },
+    createLocally: boolean,
+  ) => {
     setLinkingHostId(host.id);
     try {
-      // Ensure a local project with the exact same UUID exists on this host.
-      const existing = await privateProjects.list(host.id);
-      if (!existing.some((p) => p.id === project.id)) {
+      if (createLocally) {
         await privateProjects.create(host.id, {
           id: project.id,
           name: project.name,
@@ -281,6 +304,7 @@ export function SharedProjectHosts({
         `${DESCRIPTOR_PREFIX}${host.key}`,
         host.label,
       );
+      setPendingAdopt(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["project", project.id] }),
         queryClient.invalidateQueries({ queryKey: ["projects-explicit"] }),
@@ -295,6 +319,33 @@ export function SharedProjectHosts({
     } finally {
       setLinkingHostId(null);
     }
+  };
+
+  const handleLinkOwnHost = async (host: {
+    id: string;
+    key: string;
+    label: string;
+  }) => {
+    setLinkingHostId(host.id);
+    try {
+      const existing = await privateProjects.list(host.id);
+      const match = existing.find((p) => p.id === project.id);
+      if (match) {
+        // Never adopt a pre-existing local project silently: show its real
+        // local name from the host and ask the owner to confirm explicitly.
+        setPendingAdopt({ host, localName: match.name });
+        setLinkingHostId(null);
+        return;
+      }
+    } catch (err) {
+      toast(
+        `Could not check ${host.label}: ${(err as Error).message}`,
+        "error",
+      );
+      setLinkingHostId(null);
+      return;
+    }
+    await finishLinkOwnHost(host, true);
   };
 
   const handleUnlinkHost = async (hostId: string, label: string) => {
@@ -319,6 +370,14 @@ export function SharedProjectHosts({
   const handleConnectColleagueHost = async (host: ProjectHost) => {
     setConnectingHostId(host.host_id);
     try {
+      // Verify the host_id derived from the descriptor matches the server's
+      // claimed host_id so a compromised server cannot substitute a mismatched ID.
+      const parsed = await parseDescriptor(host.host_descriptor);
+      if (parsed.id !== host.host_id) {
+        throw new Error(
+          "Host descriptor does not match the advertised host ID.",
+        );
+      }
       await saveSharedHost(host.host_descriptor, {
         ownerEmail: host.owner_email,
         authMode: "browser-key",
@@ -410,6 +469,43 @@ export function SharedProjectHosts({
           </div>
         )}
       </div>
+
+      {pendingAdopt && (
+        <div
+          role="alert"
+          data-testid="confirm-adopt-local-project"
+          className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-foreground"
+        >
+          <p>
+            A local project named{" "}
+            <strong className="font-semibold">“{pendingAdopt.localName}”</strong>{" "}
+            already exists with this ID on{" "}
+            <strong className="font-semibold">{pendingAdopt.host.label}</strong>.
+            Linking will connect that existing local project (and any grants
+            already on it) to this shared project.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={linkingHostId === pendingAdopt.host.id}
+              onClick={() => void finishLinkOwnHost(pendingAdopt.host, false)}
+            >
+              {linkingHostId === pendingAdopt.host.id
+                ? "Linking…"
+                : "Confirm & link"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setPendingAdopt(null)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
 
       {needsBrowserKey && registration.data === false && (
         <BrowserKeyPrompt inline />
@@ -575,7 +671,9 @@ export function SharedProjectHosts({
         <ProjectShareDialog
           hostId={manageHostId}
           projectId={project.id}
-          projectName={project.name}
+          projectName={
+            localProjectNameByHostId.get(manageHostId) ?? project.name
+          }
           open={true}
           onOpenChange={(open) => {
             if (!open) setManageHostId(null);
