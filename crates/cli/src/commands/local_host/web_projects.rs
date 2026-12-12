@@ -79,14 +79,10 @@ pub(super) async fn create(
     }
     blocking(move || {
         let valid = input.validated()?;
+        let mut projects = Projects::open(&state.dir)?;
         Ok((
             StatusCode::CREATED,
-            Json(Projects::open(&state.dir)?.create_with_id(
-                valid.id,
-                valid.name,
-                valid.description,
-                valid.color,
-            )?),
+            Json(projects.create_with_id(valid.id, valid.name, valid.description, valid.color)?),
         )
             .into_response())
     })

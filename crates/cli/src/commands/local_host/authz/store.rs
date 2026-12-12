@@ -2221,6 +2221,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::check_project_grants_exist(&tx, &self.dir, grants)?;
         let cred_id = if kind == Kind::Owner && alg == Alg::Es256 {
             match super::vouch::approve_independently(&tx, public_key, label, grants, now_secs())? {
                 Some(kid) => kid,
@@ -2238,6 +2239,33 @@ impl Store {
         super::vouch::queue_grants(&tx, Some(&cred_id), None, now_secs())?;
         tx.commit()?;
         Ok(cred_id)
+    }
+
+    /// Ensure every `project:<uuid>` grant refers to an existing local project that
+    /// is not pending deletion, preventing dangling grants from activating if that
+    /// UUID is later created.
+    pub(super) fn check_project_grants_exist(
+        tx: &rusqlite::Transaction<'_>,
+        dir: &Path,
+        grants: &[Grant],
+    ) -> Result<()> {
+        for grant in grants {
+            if let Some(project_id) = grant
+                .session
+                .as_deref()
+                .and_then(super::envelope::parse_project_grant_scope)
+            {
+                let pending_delete: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_sync_pending WHERE kind = 'delete' AND target_id = ?1)",
+                    [project_id],
+                    |r| r.get(0),
+                )?;
+                let exists = !pending_delete
+                    && super::super::projects::Projects::project_exists_raw(dir, project_id)?;
+                ensure!(exists, "unknown local project");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn approval_source(tx: &Connection, op: &Verified) -> Result<String> {

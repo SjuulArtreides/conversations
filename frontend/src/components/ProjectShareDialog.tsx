@@ -976,6 +976,13 @@ export function ProjectShareDialog({
                             </button>
                           </div>
                         </div>
+                        {level === "write" && (
+                          <p className="text-xs text-muted-foreground">
+                            Can type lets {email} type into any current or
+                            future session in this project (including triggering
+                            agent commands).
+                          </p>
+                        )}
 
                         <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
                           <input

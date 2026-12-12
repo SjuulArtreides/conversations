@@ -4391,6 +4391,19 @@ mod tests {
             authz::dispatch::finish(dir.path(), &assign, &Ok(())).unwrap();
         }
 
+        // Enrolling a colleague key for a non-existent project UUID is refused.
+        let unknown_pid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let unknown_colleague = Signer::new();
+        assert!(authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&unknown_colleague.public),
+            "unknown-project-colleague",
+            &[format!("history.read:project:{unknown_pid}")],
+        )
+        .is_err());
+
         // Enroll colleague browser key with project-scoped history.read and ceiling:session.write.
         let colleague = Signer::new();
         let (colleague_kid, _) = authz::enroll_from_cli(
@@ -4405,6 +4418,64 @@ mod tests {
             ],
         )
         .unwrap();
+
+        // A project-scoped colleague key can NEVER start/reopen sessions, mutate
+        // projects, assign sessions, or manage project grants.
+        for (op_name, target, args) in [
+            (
+                "session.start",
+                "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                r#"{"session":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","agent":"claude"}"#.to_string(),
+            ),
+            (
+                "session.reopen",
+                SESSION,
+                serde_json::json!({"session": SESSION}).to_string(),
+            ),
+            (
+                "projects.create",
+                "host",
+                r#"{"name":"Injected","description":null}"#.to_string(),
+            ),
+            (
+                "projects.update",
+                "host",
+                serde_json::json!({"id": shared_project.id, "name": "Hijack", "description": null, "color": null}).to_string(),
+            ),
+            (
+                "projects.delete",
+                "host",
+                serde_json::json!({"id": shared_project.id}).to_string(),
+            ),
+            (
+                "session.project.set",
+                OTHER,
+                serde_json::json!({"session": OTHER, "project_id": shared_project.id}).to_string(),
+            ),
+            (
+                "project.grant.add",
+                "host",
+                serde_json::json!({"project_id": shared_project.id, "recipient": colleague_kid, "caps": ["session.write"]}).to_string(),
+            ),
+            (
+                "project.grant.remove",
+                "host",
+                serde_json::json!({"project_id": shared_project.id, "recipient": colleague_kid, "caps": ["history.read"]}).to_string(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    authz::dispatch::decide(
+                        dir.path(),
+                        &op(dir.path(), &colleague, op_name, target, &args, now),
+                        now,
+                    )
+                    .unwrap(),
+                    Decision::Refused(_)
+                ),
+                "colleague project key must be refused on {op_name}"
+            );
+        }
 
         // Colleague sees ONLY shared_project via `projects.shared.list` (never secret_project),
         // and cannot call owner-only `projects.list`.

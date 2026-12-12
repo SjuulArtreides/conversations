@@ -168,7 +168,7 @@ impl Projects {
     }
     #[cfg(test)]
     pub(super) fn create(
-        &self,
+        &mut self,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
@@ -176,7 +176,7 @@ impl Projects {
         self.create_with_id(None, name, description, color)
     }
     pub(super) fn create_with_id(
-        &self,
+        &mut self,
         explicit_id: Option<&str>,
         name: &str,
         description: Option<&str>,
@@ -195,8 +195,30 @@ impl Projects {
             }
             None => uuid::Uuid::new_v4().to_string(),
         };
+        let authz_path = self.dir.join("authz.db");
+        let _lock = if authz_path.is_file() {
+            let lock = lock_projects(&self.dir)?;
+            self.replay_pending_locked()?;
+            Some(lock)
+        } else {
+            None
+        };
         let now = chrono::Utc::now().to_rfc3339();
         self.conn.execute("INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,name,description,color.map(ProjectColor::as_str),now])?;
+        if authz_path.is_file() {
+            // Revoke any stray pre-existing grants for this UUID so a newly created
+            // project always starts with zero colleague grants.
+            let scope = super::authz::envelope::project_grant_scope(&id);
+            let mut authz = super::authz::store::Store::open(&self.dir)?;
+            let tx = authz
+                .connection_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE grants SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+                params![scope, super::authz::store::now_secs()],
+            )?;
+            tx.commit()?;
+        }
         self.get(&id)?.context("created project disappeared")
     }
     pub(super) fn update(
