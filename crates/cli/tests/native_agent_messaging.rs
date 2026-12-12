@@ -3438,7 +3438,7 @@ async fn project_tools_expose_same_project_roster_and_history_with_strict_isolat
         .await
         .unwrap_err();
     assert!(
-        cross_project.contains("not in this session's local project"),
+        cross_project.contains("not in this session's project"),
         "{cross_project}"
     );
     let unknown = mcp_s
@@ -3477,7 +3477,7 @@ async fn project_tools_expose_same_project_roster_and_history_with_strict_isolat
         .await
         .unwrap_err();
     assert!(
-        cross_search.contains("not in this session's local project"),
+        cross_search.contains("not in this session's project"),
         "{cross_search}"
     );
 
@@ -3807,6 +3807,459 @@ async fn sessions_handoff_project_inheritance_is_opt_in_and_strictly_validated()
         .await
         .unwrap_err();
     assert!(guest_err.contains("Other people can type"), "{guest_err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_machine_mcp_project_discovery_read_and_search() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut a = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut b = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    a.start().await;
+    b.start().await;
+    a.start_session(S).await;
+    b.start_session(T).await;
+    b.start_session(U).await;
+
+    let remote_stopped = "33333333-4444-4555-8666-777777777777";
+    b.authz_sql(&format!(
+        "INSERT INTO sessions(session_id,agent,cwd,resume_id,launcher,adk_statusline,origin,created_at,updated_at)
+         VALUES('{remote_stopped}','claude','/tmp/remote-alpha-stopped','{remote_stopped}','opencode',0,'signed_start',100,100);"
+    ));
+
+    let a_id = a.id();
+    let b_id = b.id();
+    a.cli(&["machine", "pair", &b_id]);
+    b.cli(&["machine", "pair", &a_id]);
+
+    let p1 = "cccccccc-1111-4111-8111-111111111111";
+    let p2 = "dddddddd-2222-4222-8222-222222222222";
+
+    let init_projects = |dir: &std::path::Path, memberships: &[(&str, &str)]| {
+        let path = dir.join("projects.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT,color TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+             CREATE TABLE project_sessions(session_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE);
+             CREATE INDEX project_members ON project_sessions(project_id,session_id);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Shared Alpha','Cross-device project','emerald','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z')",
+            [p1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Private Beta','Other project','rose','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z')",
+            [p2],
+        )
+        .unwrap();
+        for (sid, pid) in memberships {
+            conn.execute(
+                "INSERT INTO project_sessions(session_id,project_id) VALUES(?1,?2)",
+                [sid, pid],
+            )
+            .unwrap();
+        }
+    };
+    init_projects(&a.runtime, &[(S, p1)]);
+    init_projects(&b.runtime, &[(T, p1), (remote_stopped, p1), (U, p2)]);
+
+    let seed_history = |dir: &std::path::Path,
+                        rows: &[(&str, &str, i64, &str, &str, Value, i64)],
+                        titles: &[(&str, &str)]| {
+        let path = dir.join("history.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS imported_sessions(session_id TEXT PRIMARY KEY, title TEXT, remote_cwd TEXT);
+             CREATE TABLE IF NOT EXISTS local_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL, uuid TEXT NOT NULL, seq INTEGER NOT NULL, message_json TEXT NOT NULL, sha256 BLOB NOT NULL, agent TEXT NOT NULL, native_id TEXT NOT NULL, source TEXT NOT NULL, first_ingested INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_id, uuid));
+             CREATE TABLE IF NOT EXISTS linear_refs(session_id TEXT NOT NULL, url TEXT NOT NULL, workspace TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, unlinked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id,url));
+             CREATE TABLE IF NOT EXISTS linear_backfilled(session_id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS terminal_prs(session_id TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(session_id, url));
+             CREATE TABLE IF NOT EXISTS host_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, seq);
+             CREATE INDEX IF NOT EXISTS messages_activity ON messages(session_id, updated_at);
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, session_id UNINDEXED, uuid UNINDEXED, tokenize = 'unicode61');
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        for (sid, uuid, seq, role, text, blocks, ts) in rows {
+            let msg = json!({
+                "uuid": uuid,
+                "parent_uuid": null,
+                "is_sidechain": false,
+                "role": role,
+                "kind": "mixed",
+                "timestamp": "2026-12-12T10:00:00Z",
+                "model": null,
+                "text": text,
+                "blocks": blocks,
+                "usage": null,
+                "raw": {},
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO messages(session_id,uuid,seq,message_json,sha256,agent,native_id,source,first_ingested,updated_at)
+                 VALUES(?1,?2,?3,?4,x'00','claude',?1,'fixture',?5,?5)",
+                rusqlite::params![sid, uuid, seq, msg, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages_fts(text, session_id, uuid) VALUES(?1, ?2, ?3)",
+                rusqlite::params![text, sid, uuid],
+            )
+            .unwrap();
+        }
+        for (sid, title) in titles {
+            conn.execute(
+                "INSERT INTO host_titles(session_id, title, updated_at) VALUES(?1, ?2, 3000)
+                 ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+                rusqlite::params![sid, title],
+            )
+            .unwrap();
+        }
+    };
+
+    seed_history(
+        &a.runtime,
+        &[(
+            S,
+            "a-s-1",
+            1001,
+            "user",
+            "Local laptop cobaltpairedplan notes",
+            json!([{"type": "text", "text": "Local laptop cobaltpairedplan notes"}]),
+            2000,
+        )],
+        &[(S, "Laptop coordinator")],
+    );
+    seed_history(
+        &b.runtime,
+        &[
+            (
+                T,
+                "b-t-1",
+                1001,
+                "user",
+                "Coder remote cobaltpairedplan kickoff",
+                json!([{"type": "text", "text": "Coder remote cobaltpairedplan kickoff"}]),
+                2001,
+            ),
+            (
+                T,
+                "b-t-2",
+                1002,
+                "assistant",
+                "Remote reply secrettoolinput secrettooloutput",
+                json!([
+                    {"type": "thinking", "thinking": "hidden remote reasoning"},
+                    {"type": "text", "text": "Checked remote module."},
+                    {"type": "tool_use", "id": "tu-remote", "name": "Read", "input": {"path": "secrettoolinput.rs"}},
+                    {"type": "tool_result", "tool_use_id": "tu-remote", "content": "secrettooloutput", "is_error": false}
+                ]),
+                2002,
+            ),
+            (
+                remote_stopped,
+                "b-rs-1",
+                1001,
+                "assistant",
+                "Archived coder cobaltpairedplan summary",
+                json!([{"type": "text", "text": "Archived coder cobaltpairedplan summary"}]),
+                1500,
+            ),
+            (
+                U,
+                "b-u-1",
+                1001,
+                "user",
+                "Private beta secretbetatoken",
+                json!([{"type": "text", "text": "Private beta secretbetatoken"}]),
+                2005,
+            ),
+        ],
+        &[
+            (T, "Coder active worker"),
+            (remote_stopped, "Remote archived plan"),
+        ],
+    );
+
+    let mut mcp_a = a.mcp(S, false, &[]).await;
+
+    // 1. project_sessions combines local S with paired Host B's Alpha sessions (active + stopped), never Beta U.
+    let roster = mcp_a.tool("project_sessions", json!({})).await.unwrap();
+    assert_eq!(roster["project"]["id"], p1);
+    assert_eq!(roster["reachable_machines"].as_array().unwrap().len(), 1);
+    assert_eq!(roster["unreachable_machines"], json!([]));
+    let b_machine = roster["reachable_machines"][0].clone();
+    let sessions = roster["sessions"].as_array().unwrap();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{roster}");
+    assert!(ids.contains(&S));
+    assert!(ids.contains(&T));
+    assert!(ids.contains(&remote_stopped));
+    assert!(!ids.contains(&U));
+    let row_s = sessions.iter().find(|r| r["session_id"] == S).unwrap();
+    assert_eq!(row_s["local"], true);
+    let row_t = sessions.iter().find(|r| r["session_id"] == T).unwrap();
+    assert_eq!(row_t["local"], false);
+    assert_eq!(row_t["running"], true);
+    assert_eq!(row_t["title"], "Coder active worker");
+    assert_eq!(row_t["machine"], b_machine);
+    let row_rs = sessions
+        .iter()
+        .find(|r| r["session_id"] == remote_stopped)
+        .unwrap();
+    assert_eq!(row_rs["local"], false);
+    assert_eq!(row_rs["running"], false);
+    assert_eq!(row_rs["title"], "Remote archived plan");
+    assert_eq!(row_rs["machine"], b_machine);
+
+    let running_only = mcp_a
+        .tool("project_sessions", json!({"include_stopped": false}))
+        .await
+        .unwrap();
+    let running_ids: Vec<&str> = running_only["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(running_ids.len(), 2, "{running_only}");
+    assert!(running_ids.contains(&S));
+    assert!(running_ids.contains(&T));
+
+    // 2. project_session_read reads active T and stopped remote_stopped on Host B,
+    //    summarizes tools by default, exposes details on opt-in, supports after_seq, and refuses Beta U.
+    let read_t = mcp_a
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .unwrap();
+    assert_eq!(read_t["untrusted_peer_content"], true);
+    assert_eq!(read_t["local"], false);
+    assert_eq!(read_t["machine"], b_machine);
+    assert_eq!(read_t["title"], "Coder active worker");
+    assert!(read_t["total_messages"].as_u64().unwrap() >= 2);
+    let msg_t2 = read_t["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["seq"] == 1002)
+        .expect("remote message seq 1002");
+    let text_t2 = msg_t2["text"].as_str().unwrap();
+    assert!(text_t2.contains("Checked remote module."), "{text_t2}");
+    assert!(text_t2.contains("[tool: Read]"), "{text_t2}");
+    assert!(!text_t2.contains("hidden remote reasoning"), "{text_t2}");
+    assert!(!text_t2.contains("secrettoolinput"), "{text_t2}");
+    assert!(!text_t2.contains("secrettooloutput"), "{text_t2}");
+
+    let read_t_details = mcp_a
+        .tool(
+            "project_session_read",
+            json!({"session_id": T, "after_seq": 1001, "limit": 1, "include_tool_details": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_t_details["has_earlier"], true);
+    let detail_msg = &read_t_details["messages"].as_array().unwrap()[0];
+    assert_eq!(detail_msg["seq"], 1002);
+    let detail_text = detail_msg["text"].as_str().unwrap();
+    assert!(detail_text.contains("secrettoolinput"), "{detail_text}");
+    assert!(detail_text.contains("secrettooloutput"), "{detail_text}");
+    assert!(
+        !detail_text.contains("hidden remote reasoning"),
+        "{detail_text}"
+    );
+
+    let read_stopped = mcp_a
+        .tool(
+            "project_session_read",
+            json!({"session_id": remote_stopped}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_stopped["running"], false);
+    assert_eq!(read_stopped["local"], false);
+    assert!(read_stopped["messages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Archived coder cobaltpairedplan summary"));
+
+    let read_beta_err = mcp_a
+        .tool("project_session_read", json!({"session_id": U}))
+        .await
+        .unwrap_err();
+    assert!(
+        read_beta_err.contains("not in this session's project"),
+        "{read_beta_err}"
+    );
+
+    // 3. project_session_search searches across Host A + Host B Alpha sessions, never Beta U.
+    let search = mcp_a
+        .tool(
+            "project_session_search",
+            json!({"query": "cobaltpairedplan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search["reachable_machines"], json!([b_machine]));
+    assert_eq!(search["unreachable_machines"], json!([]));
+    let hit_sids: Vec<&str> = search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["session_id"].as_str().unwrap())
+        .collect();
+    assert!(hit_sids.contains(&S), "{search}");
+    assert!(hit_sids.contains(&T), "{search}");
+    assert!(hit_sids.contains(&remote_stopped), "{search}");
+    assert!(!hit_sids.contains(&U), "{search}");
+
+    let narrowed = mcp_a
+        .tool(
+            "project_session_search",
+            json!({"query": "cobaltpairedplan", "session_id": T}),
+        )
+        .await
+        .unwrap();
+    let narrowed_hits = narrowed["hits"].as_array().unwrap();
+    assert_eq!(narrowed_hits.len(), 1, "{narrowed}");
+    assert_eq!(narrowed_hits[0]["session_id"], T);
+    assert_eq!(narrowed_hits[0]["local"], false);
+    assert_eq!(narrowed_hits[0]["machine"], b_machine);
+
+    assert!(mcp_a
+        .tool(
+            "project_session_search",
+            json!({"query": "secretbetatoken", "session_id": U}),
+        )
+        .await
+        .is_err());
+    let beta_search = mcp_a
+        .tool(
+            "project_session_search",
+            json!({"query": "secretbetatoken"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(beta_search["hits"], json!([]));
+
+    // Over-long search queries fail validation up front instead of blaming paired machines.
+    let too_long = "word ".repeat(60);
+    let long_err = mcp_a
+        .tool("project_session_search", json!({"query": too_long}))
+        .await
+        .unwrap_err();
+    assert!(long_err.contains("maximum length"), "{long_err}");
+
+    // Chunked remote history read works when limit > MAX_HISTORY_PAGE (32).
+    {
+        let conn = rusqlite::Connection::open(b.runtime.join("history.db")).unwrap();
+        for i in 1..=36i64 {
+            let seq = 2000 + i;
+            let uuid = format!("b-chunk-{i}");
+            let text = format!("chunk message {i}");
+            let msg = json!({
+                "uuid": uuid,
+                "parent_uuid": null,
+                "is_sidechain": false,
+                "role": "assistant",
+                "kind": "text",
+                "timestamp": "2026-12-12T10:05:00Z",
+                "model": null,
+                "text": text,
+                "blocks": [{"type": "text", "text": text}],
+                "usage": null,
+                "raw": {},
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO messages(session_id,uuid,seq,message_json,sha256,agent,native_id,source,first_ingested,updated_at)
+                 VALUES(?1,?2,?3,?4,x'00','claude',?1,'fixture',2100,2100)",
+                rusqlite::params![remote_stopped, uuid, seq, msg],
+            )
+            .unwrap();
+        }
+    }
+    let chunked = mcp_a
+        .tool(
+            "project_session_read",
+            json!({"session_id": remote_stopped, "after_seq": 2000, "limit": 40}),
+        )
+        .await
+        .unwrap();
+    let chunk_msgs = chunked["messages"].as_array().unwrap();
+    assert_eq!(chunk_msgs.len(), 36, "{chunked}");
+    assert_eq!(chunk_msgs.first().unwrap()["seq"], 2001);
+    assert_eq!(chunk_msgs.last().unwrap()["seq"], 2036);
+    assert_eq!(chunked["has_earlier"], true);
+    assert_eq!(chunked["has_more"], false);
+
+    // 4. Guest-writable caller on Host A is still refused across all three tools.
+    a.authz_sql(&format!(
+        "INSERT INTO credentials(cred_id,kind,alg,public_key,label,ceiling,approved_at,auth) VALUES('guestcred','agent','ed25519',x'deadbeef','guest','session.write',0,'raw_key');
+         INSERT INTO grants(cred_id,session_id,cap,granted_at,approver) VALUES('guestcred','{S}','session.write',0,NULL);"
+    ));
+    for (tool, args) in [
+        ("project_sessions", json!({})),
+        ("project_session_read", json!({"session_id": T})),
+        (
+            "project_session_search",
+            json!({"query": "cobaltpairedplan"}),
+        ),
+    ] {
+        let err = mcp_a.tool(tool, args).await.unwrap_err();
+        assert!(err.contains("Other people can type"), "{tool}: {err}");
+    }
+    a.authz_sql("DELETE FROM grants WHERE cred_id='guestcred'; DELETE FROM credentials WHERE cred_id='guestcred';");
+
+    // 5. Offline paired machine degrades gracefully for list/search and reports unreachable.
+    drop(b);
+    let offline_roster = mcp_a.tool("project_sessions", json!({})).await.unwrap();
+    assert_eq!(offline_roster["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(offline_roster["sessions"][0]["session_id"], S);
+    assert_eq!(
+        offline_roster["unreachable_machines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let offline_search = mcp_a
+        .tool(
+            "project_session_search",
+            json!({"query": "cobaltpairedplan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(offline_search["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(offline_search["hits"][0]["session_id"], S);
+    assert_eq!(
+        offline_search["unreachable_machines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let offline_read_err = mcp_a
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .unwrap_err();
+    assert!(
+        offline_read_err.contains("unreachable paired machines"),
+        "{offline_read_err}"
+    );
 }
 
 // ------------------------------------------------------------------- turn --

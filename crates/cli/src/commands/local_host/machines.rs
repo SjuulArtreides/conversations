@@ -534,6 +534,423 @@ pub(crate) async fn discover_sessions(
     }
 }
 
+/// Shared context for querying a paired machine's sessions within one project.
+pub(crate) struct PairedProjectContext<'a> {
+    pub(crate) relay: &'a super::private_peer::Relay<'a>,
+    pub(crate) dir: &'a Path,
+    pub(crate) machine: &'a PairedMachine,
+    pub(crate) source: &'a str,
+    pub(crate) project_id: &'a str,
+}
+
+/// Discover sessions belonging to `ctx.project_id` on an already-open private
+/// channel to a paired machine.
+async fn discover_project_sessions_on_channel(
+    channel: &mut super::private_peer::PeerChannel,
+    ctx: &PairedProjectContext<'_>,
+) -> Result<Vec<conversations_core::private_channel::SessionEntry>> {
+    use conversations_core::private_channel::{ReplyBody, MAX_SESSION_PAGE};
+    use serde_json::json;
+
+    const MAX_PAGES: usize = 40;
+    let mut after: Option<String> = None;
+    let mut matched = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let prepared = super::agent_link::prepare_op(
+            ctx.dir,
+            &ctx.machine.host_key,
+            HOST_SCOPE,
+            "sessions.list",
+            json!({ "after": after, "limit": MAX_SESSION_PAGE, "projects": true }),
+            30,
+        )?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            channel.call(ctx.dir, &prepared, Some(ctx.source)),
+        )
+        .await
+        .context("paired machine did not answer within 10 seconds")??;
+        ensure!(
+            reply.status == "executed",
+            "paired machine refused project session listing"
+        );
+        let Some(ReplyBody::Sessions { sessions, next }) = reply.body else {
+            bail!("paired machine did not return a session list");
+        };
+        for session in sessions.into_iter().take(MAX_SESSION_PAGE as usize) {
+            if session.project_id.as_deref() == Some(ctx.project_id) {
+                matched.push(session);
+            }
+        }
+        match next {
+            Some(cursor) => {
+                ensure!(
+                    after.as_ref() != Some(&cursor),
+                    "paired machine repeated a session list cursor"
+                );
+                after = Some(cursor);
+            }
+            None => return Ok(matched),
+        }
+    }
+    Ok(matched)
+}
+
+/// Discover sessions belonging to `ctx.project_id` on a paired machine over one
+/// encrypted private channel, enforcing active pairing and caller safety.
+pub(crate) async fn discover_project_sessions(
+    ctx: &PairedProjectContext<'_>,
+) -> Result<Vec<conversations_core::private_channel::SessionEntry>> {
+    let transport = super::settings::Settings::load(ctx.dir)?.transport;
+    let mut channel = super::private_peer::PeerChannel::open(
+        ctx.relay,
+        ctx.dir,
+        &ctx.machine.host_id,
+        &ctx.machine.host_key,
+        &transport,
+    )
+    .await?;
+    let outcome = discover_project_sessions_on_channel(&mut channel, ctx).await;
+    channel.close().await;
+    outcome
+}
+
+/// Read bounded transcript messages from `session_id` on a paired machine over
+/// one encrypted private channel, verifying first that `session_id` belongs to
+/// `ctx.project_id` on that host.
+pub(crate) async fn read_paired_project_session(
+    ctx: &PairedProjectContext<'_>,
+    session_id: &str,
+    after_seq: Option<u64>,
+    limit: usize,
+) -> Result<
+    Option<(
+        conversations_core::private_channel::SessionEntry,
+        super::history::MessagesSlice,
+    )>,
+> {
+    use conversations_core::private_channel::{ReplyBody, MAX_DIGEST_PAGE, MAX_HISTORY_PAGE};
+    use serde_json::json;
+
+    let transport = super::settings::Settings::load(ctx.dir)?.transport;
+    let mut channel = super::private_peer::PeerChannel::open(
+        ctx.relay,
+        ctx.dir,
+        &ctx.machine.host_id,
+        &ctx.machine.host_key,
+        &transport,
+    )
+    .await?;
+    let outcome = async {
+        let project_sessions = discover_project_sessions_on_channel(&mut channel, ctx).await?;
+        let Some(entry) = project_sessions.into_iter().find(|s| s.id == session_id) else {
+            return Ok(None);
+        };
+        let target_limit = limit.clamp(1, 50);
+
+        let (mut fetch_after, has_earlier, total_messages) = match after_seq {
+            Some(a) => {
+                // Forward read: one lightweight 1-item digest checks whether any
+                // message exists at or before `a` without walking the full history.
+                let has_earlier = if a == 0 || entry.messages == 0 {
+                    false
+                } else {
+                    let prepared = super::agent_link::prepare_op(
+                        ctx.dir,
+                        &ctx.machine.host_key,
+                        session_id,
+                        "history.get",
+                        json!({
+                            "session": session_id,
+                            "after": 0,
+                            "limit": 1,
+                            "digest": true
+                        }),
+                        30,
+                    )?;
+                    let reply = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                    )
+                    .await
+                    .context("paired machine did not answer within 10 seconds")??;
+                    ensure!(
+                        reply.status == "executed",
+                        "paired machine refused history read"
+                    );
+                    let Some(ReplyBody::History { items, .. }) = reply.body else {
+                        bail!("paired machine did not return history items");
+                    };
+                    items.first().is_some_and(|item| item.seq <= a)
+                };
+                (a, has_earlier, entry.messages)
+            }
+            None => {
+                // Tail read: walk lightweight digest pages under an overall deadline
+                // to find the exact starting sequence number for the latest messages.
+                const MAX_DIGEST_PAGES: usize = 400;
+                let digest_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let mut seqs: Vec<u64> = Vec::new();
+                let mut digest_after: u64 = 0;
+                let mut hit_cap = false;
+                for page in 0..MAX_DIGEST_PAGES {
+                    ensure!(
+                        std::time::Instant::now() < digest_deadline,
+                        "paired session history took too long to scan for tail read; pass after_seq to page forward"
+                    );
+                    let prepared = super::agent_link::prepare_op(
+                        ctx.dir,
+                        &ctx.machine.host_key,
+                        session_id,
+                        "history.get",
+                        json!({
+                            "session": session_id,
+                            "after": digest_after,
+                            "limit": MAX_DIGEST_PAGE,
+                            "digest": true
+                        }),
+                        30,
+                    )?;
+                    let reply = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                    )
+                    .await
+                    .context("paired machine did not answer within 10 seconds")??;
+                    ensure!(
+                        reply.status == "executed",
+                        "paired machine refused history read"
+                    );
+                    let Some(ReplyBody::History { items, next }) = reply.body else {
+                        bail!("paired machine did not return history items");
+                    };
+                    for item in items.into_iter().take(MAX_DIGEST_PAGE as usize) {
+                        seqs.push(item.seq);
+                    }
+                    match next {
+                        Some(cursor) if cursor > digest_after => {
+                            if page + 1 == MAX_DIGEST_PAGES {
+                                hit_cap = true;
+                                break;
+                            }
+                            digest_after = cursor;
+                        }
+                        _ => break,
+                    }
+                }
+                ensure!(
+                    !hit_cap,
+                    "paired session history is too large for a tail read; pass after_seq to page forward"
+                );
+                let total = (seqs.len() as u64).max(entry.messages);
+                if seqs.len() > target_limit {
+                    let before_tail = seqs[seqs.len() - target_limit - 1];
+                    (before_tail, true, total)
+                } else {
+                    (0, false, total)
+                }
+            }
+        };
+
+        let mut messages = Vec::with_capacity(target_limit);
+        let mut has_more = false;
+        while messages.len() < target_limit {
+            let chunk =
+                u32::try_from((target_limit - messages.len()).min(MAX_HISTORY_PAGE as usize))
+                    .unwrap_or(MAX_HISTORY_PAGE);
+            let prepared = super::agent_link::prepare_op(
+                ctx.dir,
+                &ctx.machine.host_key,
+                session_id,
+                "history.get",
+                json!({
+                    "session": session_id,
+                    "after": fetch_after,
+                    "limit": chunk,
+                    "digest": false
+                }),
+                30,
+            )?;
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                channel.call(ctx.dir, &prepared, Some(ctx.source)),
+            )
+            .await
+            .context("paired machine did not answer within 10 seconds")??;
+            ensure!(
+                reply.status == "executed",
+                "paired machine refused history read"
+            );
+            let Some(ReplyBody::History { items, next }) = reply.body else {
+                bail!("paired machine did not return history items");
+            };
+            if items.is_empty() {
+                has_more = false;
+                break;
+            }
+            let remaining = target_limit.saturating_sub(messages.len());
+            let extra_in_page = items.len() > remaining;
+            for item in items.into_iter().take(remaining) {
+                let seq = item.seq;
+                let placeholder = |uuid: String, note: &str| conversations_core::Message {
+                    uuid,
+                    parent_uuid: None,
+                    role: conversations_core::Role::Assistant,
+                    kind: conversations_core::MessageKind::Text,
+                    model: None,
+                    is_sidechain: false,
+                    timestamp: None,
+                    blocks: vec![conversations_core::ContentBlock::Text {
+                        text: note.into(),
+                    }],
+                    text: note.into(),
+                    raw: serde_json::Value::Null,
+                    usage: None,
+                };
+                let msg = match item.message {
+                    Some(val) => serde_json::from_value::<conversations_core::Message>(val)
+                        .unwrap_or_else(|_| {
+                            placeholder(item.uuid, "[message could not be decoded]")
+                        }),
+                    None => placeholder(item.uuid, "[message exceeded inline transfer size]"),
+                };
+                messages.push((seq, msg));
+            }
+            if extra_in_page {
+                has_more = true;
+                break;
+            }
+            match next {
+                Some(cursor) if cursor > fetch_after => {
+                    fetch_after = cursor;
+                    has_more = true;
+                }
+                _ => {
+                    has_more = false;
+                    break;
+                }
+            }
+        }
+        Ok(Some((
+            entry,
+            super::history::MessagesSlice {
+                total_messages,
+                items: messages,
+                has_more,
+                has_earlier,
+            },
+        )))
+    }
+    .await;
+    channel.close().await;
+    outcome
+}
+
+/// Full-text search sessions belonging to `ctx.project_id` on a paired machine
+/// over one encrypted private channel. Returns `(filter_matched, hits, truncated)`.
+pub(crate) async fn search_paired_project_sessions(
+    ctx: &PairedProjectContext<'_>,
+    query: &str,
+    filter_session: Option<&str>,
+    limit: usize,
+) -> Result<(
+    bool,
+    Vec<(
+        conversations_core::private_channel::SessionEntry,
+        conversations_core::private_channel::SearchHit,
+    )>,
+    bool,
+)> {
+    use conversations_core::private_channel::{ReplyBody, MAX_SEARCH_HITS, MAX_SEARCH_QUERY};
+    use serde_json::json;
+
+    const MAX_SEARCHED_SESSIONS: usize = 50;
+    const SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+    ensure!(
+        query.len() <= MAX_SEARCH_QUERY,
+        "search query exceeds maximum length ({MAX_SEARCH_QUERY} bytes)"
+    );
+    let transport = super::settings::Settings::load(ctx.dir)?.transport;
+    let mut channel = super::private_peer::PeerChannel::open(
+        ctx.relay,
+        ctx.dir,
+        &ctx.machine.host_id,
+        &ctx.machine.host_key,
+        &transport,
+    )
+    .await?;
+    let outcome = async {
+        let deadline = std::time::Instant::now() + SEARCH_DEADLINE;
+        let project_sessions = discover_project_sessions_on_channel(&mut channel, ctx).await?;
+        let mut remote_truncated = false;
+        let targets: Vec<_> = match filter_session {
+            Some(sid) => project_sessions
+                .into_iter()
+                .filter(|s| s.id == sid)
+                .collect(),
+            None => {
+                if project_sessions.len() > MAX_SEARCHED_SESSIONS {
+                    remote_truncated = true;
+                }
+                project_sessions
+                    .into_iter()
+                    .take(MAX_SEARCHED_SESSIONS)
+                    .collect()
+            }
+        };
+        let found_filter = filter_session.is_none() || !targets.is_empty();
+        if targets.is_empty() {
+            return Ok((found_filter, Vec::new(), remote_truncated));
+        }
+        let per_session_limit =
+            u32::try_from(limit.clamp(1, MAX_SEARCH_HITS as usize)).unwrap_or(MAX_SEARCH_HITS);
+        let mut hits = Vec::new();
+        for entry in targets {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                remote_truncated = true;
+                break;
+            };
+            let step_timeout = remaining.min(std::time::Duration::from_secs(10));
+            let prepared = super::agent_link::prepare_op(
+                ctx.dir,
+                &ctx.machine.host_key,
+                &entry.id,
+                "history.search",
+                json!({ "session": entry.id, "query": query, "limit": per_session_limit }),
+                30,
+            )?;
+            let reply = tokio::time::timeout(
+                step_timeout,
+                channel.call(ctx.dir, &prepared, Some(ctx.source)),
+            )
+            .await
+            .context("paired machine search timed out")??;
+            ensure!(
+                reply.status == "executed",
+                "paired machine refused project history search"
+            );
+            let Some(ReplyBody::Search { hits: session_hits }) = reply.body else {
+                bail!("paired machine did not return search hits");
+            };
+            let cap = per_session_limit as usize;
+            if session_hits.len() > cap {
+                remote_truncated = true;
+            }
+            for hit in session_hits.into_iter().take(cap) {
+                hits.push((entry.clone(), hit));
+            }
+            if hits.len() >= limit {
+                remote_truncated = true;
+                break;
+            }
+        }
+        Ok((found_filter, hits, remote_truncated))
+    }
+    .await;
+    channel.close().await;
+    outcome
+}
+
 /// What unpairing did here and on the other machine.
 #[derive(Debug)]
 pub struct Unpaired {

@@ -100,6 +100,397 @@ pub(super) async fn exchange_statement(
     }
 }
 
+/// A reusable authenticated private channel to one pinned peer host, so a
+/// multi-operation read/search workflow pays the WebRTC handshake once instead
+/// of once per page or per session.
+pub(super) struct PeerChannel {
+    host_id: String,
+    host_key: Vec<u8>,
+    kid: String,
+    challenge: String,
+    rtc: Rtc,
+    channel: str0m::channel::ChannelId,
+    io: Io,
+    packets: mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+    owned: Owned,
+    next_id: u32,
+}
+
+impl PeerChannel {
+    pub(super) async fn open(
+        relay: &Relay<'_>,
+        dir: &Path,
+        host_id: &str,
+        host_key: &[u8],
+        transport: &TransportSettings,
+    ) -> Result<Self> {
+        let (turn, relay_only) = transport.native_ice()?;
+        let mut owned = Owned::default();
+        let opened = tokio::time::timeout(
+            CONNECT_DEADLINE + Duration::from_secs(10),
+            Self::open_inner(relay, dir, host_id, host_key, &turn, relay_only, &mut owned),
+        )
+        .await;
+        match opened {
+            Ok(Ok(mut ch)) => {
+                ch.owned = owned;
+                Ok(ch)
+            }
+            Ok(Err(err)) => {
+                owned.close().await;
+                Err(err)
+            }
+            Err(_) => {
+                owned.close().await;
+                bail!("the private connection to the recipient host timed out")
+            }
+        }
+    }
+
+    async fn open_inner(
+        relay: &Relay<'_>,
+        dir: &Path,
+        host_id: &str,
+        host_key: &[u8],
+        turn: &[TurnServer],
+        relay_only: bool,
+        owned: &mut Owned,
+    ) -> Result<Self> {
+        static CRYPTO: std::sync::Once = std::sync::Once::new();
+        CRYPTO.call_once(|| str0m::crypto::from_feature_flags().install_process_default());
+
+        let nonce = random_hex()?;
+        let challenge = match signal(
+            relay,
+            host_id,
+            &RelayRequest::PeerChallenge {
+                nonce: nonce.clone(),
+            },
+        )
+        .await?
+        {
+            RelayReply::PeerChallenge { statement } => {
+                verify_challenge_for(host_id, host_key, &statement, &nonce)?
+            }
+            other => bail!(
+                "the recipient host refused a private connection{}",
+                refusal(&other)
+            ),
+        };
+
+        let mut rtc = Rtc::builder()
+            .set_sctp_max_message_size(MAX_REPLY_MESSAGE as u32)
+            .build(Instant::now());
+        let (packets_tx, mut packets) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
+        let mut io = Io::default();
+        if !turn.is_empty() {
+            match allocate(turn, owned).await {
+                Ok((conn, relayed, local)) => {
+                    rtc.add_local_candidate(
+                        Candidate::relayed(relayed, local, "udp").context("relayed candidate")?,
+                    );
+                    owned
+                        .readers
+                        .push(read_relay(conn.clone(), relayed, packets_tx.clone()));
+                    io.relay = Some((relayed, conn));
+                }
+                Err(error) if relay_only => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let mut api = rtc.sdp_api();
+        let channel = api.add_channel(CHANNEL_LABEL.into());
+        let (offer, pending) = api.apply().context("no offer could be made")?;
+        let sdp = offer.to_sdp_string();
+        ensure!(
+            sdp.len() <= MAX_SDP_BYTES,
+            "the connection offer is too large"
+        );
+        let fingerprint = rtc.direct_api().local_dtls_fingerprint().to_string();
+        ensure!(
+            sdp_fingerprint(&sdp).as_deref() == Some(fingerprint.as_str()),
+            "the offer does not carry the local fingerprint"
+        );
+
+        let (kid, payload, sig) = agent_link::sign_peer_offer(
+            dir,
+            host_id,
+            serde_json::json!({
+                "challenge": challenge,
+                "sdp_sha256": sha256_b64(sdp.as_bytes()),
+                "fingerprint": fingerprint,
+            }),
+        )?;
+        let offer_request = RelayRequest::PeerOffer {
+            p: B64.encode(&payload),
+            s: B64.encode(&sig),
+            k: kid.clone(),
+            sdp,
+        };
+        let (answer, remote_fingerprint) = match signal(relay, host_id, &offer_request).await? {
+            RelayReply::PeerAnswer { sdp, statement } => {
+                let fingerprint = verify_answer_for(
+                    host_id, host_key, &kid, &statement, &challenge, &payload, &sdp,
+                )?;
+                (sdp, fingerprint)
+            }
+            other => bail!(
+                "the recipient host refused the private connection{}",
+                refusal(&other)
+            ),
+        };
+        rtc.direct_api().set_remote_fingerprint(
+            remote_fingerprint
+                .parse()
+                .map_err(|_| anyhow::anyhow!("unreadable signed fingerprint"))?,
+        );
+        accept(&mut rtc, pending, &answer)?;
+
+        if !relay_only {
+            for local in routes_to(&answer) {
+                let socket = Arc::new(UdpSocket::bind(SocketAddr::new(local, 0)).await?);
+                let address = socket.local_addr()?;
+                rtc.add_local_candidate(Candidate::host(address, "udp").context("host candidate")?);
+                owned
+                    .readers
+                    .push(read_socket(socket.clone(), packets_tx.clone()));
+                io.sockets.push((address, socket));
+            }
+        }
+        ensure!(
+            !io.sockets.is_empty() || io.relay.is_some(),
+            "no route to the recipient host and no TURN server configured"
+        );
+        drop(packets_tx);
+
+        let start = Instant::now();
+        let mut connected = false;
+        let mut open = false;
+        while !open {
+            let Drive { timeout, events } = drive(&mut rtc, &mut io).await?;
+            for event in events {
+                match event {
+                    Event::Connected => {
+                        let seen = rtc
+                            .direct_api()
+                            .remote_dtls_fingerprint()
+                            .map(|f| f.to_string());
+                        ensure!(
+                            seen.as_deref() == Some(remote_fingerprint.as_str()),
+                            "the recipient's certificate is not the signed one"
+                        );
+                        connected = true;
+                    }
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        bail!("the private connection dropped")
+                    }
+                    Event::ChannelOpen(id, label) => {
+                        ensure!(
+                            connected && id == channel && label == CHANNEL_LABEL,
+                            "unexpected data channel"
+                        );
+                        open = true;
+                    }
+                    Event::ChannelClose(_) => bail!("the recipient host closed the channel"),
+                    _ => {}
+                }
+            }
+            if open {
+                break;
+            }
+            let now = Instant::now();
+            ensure!(
+                now - start < CONNECT_DEADLINE,
+                "the private connection did not open in time"
+            );
+            let wait = timeout
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            tokio::select! {
+                Some((local, source, data)) = packets.recv() => {
+                    if is_dtls(&data) {
+                        io.dtls_in = Some((local, source));
+                    }
+                    let Ok(contents) = data.as_slice().try_into() else { continue };
+                    rtc.handle_input(Input::Receive(now, Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: local,
+                        contents,
+                    }))
+                    .context("private connection input")?;
+                }
+                _ = tokio::time::sleep(wait) => {
+                    rtc.handle_input(Input::Timeout(Instant::now())).context("private connection timer")?;
+                }
+            }
+        }
+        Ok(Self {
+            host_id: host_id.to_owned(),
+            host_key: host_key.to_vec(),
+            kid,
+            challenge,
+            rtc,
+            channel,
+            io,
+            packets,
+            owned: Owned::default(),
+            next_id: 1,
+        })
+    }
+
+    /// Send one signed operation on this open channel and return its verified
+    /// signed reply. When `paired_source` is `Some`, re-checks both caller
+    /// non-guest-writability and active pairing immediately before writing and
+    /// immediately before accepting the reply.
+    pub(super) async fn call(
+        &mut self,
+        dir: &Path,
+        prepared: &Prepared,
+        paired_source: Option<&str>,
+    ) -> Result<ReplyStatement> {
+        ensure!(
+            prepared.host_id == self.host_id
+                && prepared.host_key == self.host_key
+                && prepared.kid == self.kid,
+            "signed operation does not match this channel"
+        );
+        let req_id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .context("too many requests on one channel")?;
+        let request = serde_json::to_vec(&ChannelRequest::Op {
+            id: req_id,
+            p: B64.encode(&prepared.payload),
+            s: B64.encode(&prepared.sig),
+            k: prepared.kid.clone(),
+        })?;
+        let mut write = || -> Result<()> {
+            let mut open = self.rtc.channel(self.channel).context("channel vanished")?;
+            ensure!(
+                open.write(false, &request)
+                    .context("could not send the operation")?,
+                "private channel could not queue the operation"
+            );
+            Ok(())
+        };
+        if let Some(session) = paired_source {
+            super::authz::store::Store::open(dir)?.with_paired_source(
+                session,
+                &self.host_id,
+                &self.host_key,
+                write,
+            )?;
+        } else {
+            write()?;
+        }
+        let sent_at = Instant::now();
+        loop {
+            let Drive { timeout, events } = drive(&mut self.rtc, &mut self.io).await?;
+            let mut done = None;
+            let mut closed_reason: Option<&'static str> = None;
+            for event in events {
+                match event {
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        closed_reason = Some("the private connection dropped");
+                    }
+                    Event::ChannelClose(_) => {
+                        closed_reason = Some("the recipient host closed the channel");
+                    }
+                    Event::ChannelData(data) => {
+                        ensure!(
+                            data.id == self.channel
+                                && !data.binary
+                                && data.data.len() <= MAX_REPLY_MESSAGE,
+                            "unexpected data on the private channel"
+                        );
+                        if let Some(session) = paired_source {
+                            super::authz::store::Store::open(dir)?.with_paired_source(
+                                session,
+                                &self.host_id,
+                                &self.host_key,
+                                || Ok(()),
+                            )?;
+                        }
+                        done = Some(verify_reply_for(
+                            prepared,
+                            &self.challenge,
+                            req_id,
+                            &data.data,
+                        )?);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(reply) = done {
+                return Ok(reply);
+            }
+            if let Some(reason) = closed_reason {
+                bail!("{reason}");
+            }
+            let now = Instant::now();
+            ensure!(
+                now - sent_at < REPLY_DEADLINE,
+                "no reply on the private connection in time"
+            );
+            let wait = timeout
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            tokio::select! {
+                Some((local, source, data)) = self.packets.recv() => {
+                    if is_dtls(&data) {
+                        self.io.dtls_in = Some((local, source));
+                    }
+                    let Ok(contents) = data.as_slice().try_into() else { continue };
+                    self.rtc.handle_input(Input::Receive(now, Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: local,
+                        contents,
+                    }))
+                    .context("private connection input")?;
+                }
+                _ = tokio::time::sleep(wait) => {
+                    self.rtc.handle_input(Input::Timeout(Instant::now())).context("private connection timer")?;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn close(mut self) {
+        if self.rtc.close().is_ok() {
+            let _ = drive(&mut self.rtc, &mut self.io).await;
+        }
+        self.rtc.disconnect();
+        self.owned.close().await;
+    }
+}
+
+impl Drop for PeerChannel {
+    fn drop(&mut self) {
+        if self.rtc.is_alive() {
+            if self.rtc.close().is_ok() {
+                while let Ok(output) = self.rtc.poll_output() {
+                    match output {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(transmit) => {
+                            if let Some((_, socket)) =
+                                self.io.sockets.iter().find(|(a, _)| *a == transmit.source)
+                            {
+                                let _ =
+                                    socket.try_send_to(&transmit.contents, transmit.destination);
+                            }
+                        }
+                        Output::Event(_) => {}
+                    }
+                }
+            }
+            self.rtc.disconnect();
+        }
+    }
+}
+
 /// Closing what an exchange started.
 const CLEANUP_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -691,6 +1082,10 @@ fn refusal(reply: &RelayReply) -> String {
 
 /// The statement's payload, if the PINNED recipient host key signed it.
 fn signed_by_pinned(prepared: &Prepared, statement: &Signed) -> Result<Vec<u8>> {
+    signed_by_pinned_key(&prepared.host_key, statement)
+}
+
+fn signed_by_pinned_key(host_key: &[u8], statement: &Signed) -> Result<Vec<u8>> {
     ensure!(
         statement.p.len() <= MAX_SIGNED_PAYLOAD_B64 && statement.s.len() == ED25519_SIG_B64,
         "malformed signed statement"
@@ -703,7 +1098,7 @@ fn signed_by_pinned(prepared: &Prepared, statement: &Signed) -> Result<Vec<u8>> 
         .context("signature is not base64url")?;
     let mut message = HOST_DOMAIN.to_vec();
     message.extend_from_slice(&payload);
-    signature::UnparsedPublicKey::new(&signature::ED25519, &prepared.host_key)
+    signature::UnparsedPublicKey::new(&signature::ED25519, host_key)
         .verify(&message, &sig)
         .map_err(|_| anyhow::anyhow!("not signed by the paired recipient host"))?;
     Ok(payload)
@@ -721,13 +1116,22 @@ struct ChallengeStatement {
 }
 
 fn verify_challenge(prepared: &Prepared, statement: &Signed, nonce: &str) -> Result<String> {
-    let payload = signed_by_pinned(prepared, statement)?;
+    verify_challenge_for(&prepared.host_id, &prepared.host_key, statement, nonce)
+}
+
+fn verify_challenge_for(
+    host_id: &str,
+    host_key: &[u8],
+    statement: &Signed,
+    nonce: &str,
+) -> Result<String> {
+    let payload = signed_by_pinned_key(host_key, statement)?;
     let value: ChallengeStatement =
         serde_json::from_slice(&payload).context("unexpected challenge statement")?;
     ensure!(
         value.v == 1
             && value.typ == "peer_challenge"
-            && value.host == prepared.host_id
+            && value.host == host_id
             && value.nonce == nonce
             && value.challenge.len() == 32
             && value
@@ -762,15 +1166,35 @@ fn verify_answer(
     offer_payload: &[u8],
     sdp: &str,
 ) -> Result<String> {
+    verify_answer_for(
+        &prepared.host_id,
+        &prepared.host_key,
+        &prepared.kid,
+        statement,
+        challenge,
+        offer_payload,
+        sdp,
+    )
+}
+
+fn verify_answer_for(
+    host_id: &str,
+    host_key: &[u8],
+    kid: &str,
+    statement: &Signed,
+    challenge: &str,
+    offer_payload: &[u8],
+    sdp: &str,
+) -> Result<String> {
     ensure!(sdp.len() <= MAX_SDP_BYTES, "the answer is too large");
-    let payload = signed_by_pinned(prepared, statement)?;
+    let payload = signed_by_pinned_key(host_key, statement)?;
     let value: AnswerStatement =
         serde_json::from_slice(&payload).context("unexpected answer statement")?;
     ensure!(
         value.v == 1
             && value.typ == "peer_answer"
-            && value.host == prepared.host_id
-            && value.kid == prepared.kid
+            && value.host == host_id
+            && value.kid == kid
             && value.dlg.is_none()
             && value.challenge == challenge
             && value.offer == sha256_b64(offer_payload),
@@ -792,12 +1216,21 @@ fn verify_answer(
 
 /// The signed outcome of exactly our request on exactly this channel.
 fn verify_reply(prepared: &Prepared, challenge: &str, data: &[u8]) -> Result<ReplyStatement> {
+    verify_reply_for(prepared, challenge, REQUEST_ID, data)
+}
+
+fn verify_reply_for(
+    prepared: &Prepared,
+    challenge: &str,
+    expected_id: u32,
+    data: &[u8],
+) -> Result<ReplyStatement> {
     let ChannelReply::Reply { id, statement } =
         serde_json::from_slice(data).context("unreadable reply")?
     else {
         bail!("unexpected message on the private channel");
     };
-    ensure!(id == REQUEST_ID, "a reply for another request");
+    ensure!(id == expected_id, "a reply for another request");
     let payload = signed_by_pinned(prepared, &statement)?;
     let value: ReplyStatement = serde_json::from_slice(&payload).context("unexpected reply")?;
     ensure!(
@@ -1145,6 +1578,52 @@ mod tests {
         assert!(status
             .unavailable
             .is_some_and(|reason| reason.contains("not for this request")));
+    }
+
+    #[test]
+    fn multi_op_channel_verifies_exact_request_id() {
+        let mut host = HostKey::new();
+        let first = prepared(&mut host, b"op 1");
+        let second = prepared(&mut host, b"op 2");
+        let stmt1 = host.sign(&statement(
+            &first,
+            CHALLENGE,
+            &first.payload,
+            "executed",
+            "",
+        ));
+        let stmt2 = host.sign(&statement(
+            &second,
+            CHALLENGE,
+            &second.payload,
+            "executed",
+            "",
+        ));
+        let wire1 = serde_json::to_vec(&ChannelReply::Reply {
+            id: 1,
+            statement: stmt1,
+        })
+        .unwrap();
+        let wire2 = serde_json::to_vec(&ChannelReply::Reply {
+            id: 2,
+            statement: stmt2,
+        })
+        .unwrap();
+        assert_eq!(
+            verify_reply_for(&first, CHALLENGE, 1, &wire1)
+                .unwrap()
+                .status,
+            "executed"
+        );
+        assert_eq!(
+            verify_reply_for(&second, CHALLENGE, 2, &wire2)
+                .unwrap()
+                .status,
+            "executed"
+        );
+        // Stale reply id=1 cannot satisfy request id=2, and vice versa.
+        assert!(verify_reply_for(&first, CHALLENGE, 2, &wire1).is_err());
+        assert!(verify_reply_for(&second, CHALLENGE, 1, &wire2).is_err());
     }
 
     struct SendRowFixture;
