@@ -16,6 +16,7 @@ export const INITIAL_SESSION_RESTART: SessionRestart = {
 export function useSessionRestart(id: string): SessionRestart {
   const { data } = useQuery<SessionRestart>({
     queryKey: sessionRestartKey(id),
+    queryFn: () => INITIAL_SESSION_RESTART,
     enabled: false,
     initialData: INITIAL_SESSION_RESTART,
     staleTime: Infinity,

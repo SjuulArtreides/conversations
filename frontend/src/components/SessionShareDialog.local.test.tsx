@@ -138,8 +138,14 @@ it("derives the 6-word safety code from local /api/status, trusts locally as age
       },
     ),
   );
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    /Trusted sjuul@arrakis\.tech/i,
+  );
 
   await user.click(screen.getByRole("button", { name: "Copy share link" }));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    /Share link copied/i,
+  );
   expect(await navigator.clipboard.readText()).toBe(
     buildSharedLink(
       "https://conversations.arrakis.dev",

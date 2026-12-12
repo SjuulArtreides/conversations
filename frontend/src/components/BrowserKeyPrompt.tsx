@@ -46,6 +46,9 @@ const SUPPRESSED_PREFIXES = [
   "/host-link",
   "/settings",
   "/shared/",
+  "/private/",
+  "/sessions/",
+  "/live/",
 ];
 
 export function BrowserKeyPrompt({

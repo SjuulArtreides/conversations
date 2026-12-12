@@ -86,10 +86,17 @@ describe("BrowserKeyPrompt", () => {
     ).toBe("robert@arrakis.tech:browser-kid-1");
   });
 
-  it("suppresses the shell banner on /settings and /shared/* routes", () => {
-    renderWithProviders(<BrowserKeyPrompt />, {
-      route: "/shared/sess-1",
-    });
-    expect(screen.queryByTestId("browser-key-prompt")).toBeNull();
+  it("suppresses the shell banner on /settings, /shared/*, and active session routes", () => {
+    for (const route of [
+      "/settings",
+      "/shared/sess-1",
+      "/private/sess-1",
+      "/sessions/sess-1",
+      "/live/sess-1",
+    ]) {
+      const { unmount } = renderWithProviders(<BrowserKeyPrompt />, { route });
+      expect(screen.queryByTestId("browser-key-prompt")).toBeNull();
+      unmount();
+    }
   });
 });
