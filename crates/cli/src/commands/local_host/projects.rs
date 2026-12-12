@@ -450,6 +450,8 @@ fn project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
             .as_deref()
             .and_then(ProjectColor::parse),
         owner_email: None,
+        visibility: None,
+        host_count: None,
         session_count: row.get::<_, i64>(6)? as usize,
         created_at: time(4)?,
         updated_at: time(5)?,

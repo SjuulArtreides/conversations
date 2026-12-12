@@ -2674,6 +2674,338 @@ async fn project_mutations_owner_only_auth_on() {
 }
 
 #[tokio::test]
+async fn shared_project_visibility_roles_and_contributor_hosts_auth_on() {
+    use base64::Engine;
+    let (state, _tmp) = test_state_password_auth().await;
+    let app = build_router_with_auth(state)
+        .await
+        .expect("build auth router");
+
+    let register = |email: &str| {
+        let body =
+            serde_json::to_vec(&json!({ "email": email, "password": "hunter2pass" })).unwrap();
+        Request::builder()
+            .method("POST")
+            .uri("/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let alice = session_cookie(
+        &app.clone()
+            .oneshot(register("alice@example.com"))
+            .await
+            .unwrap(),
+    );
+    let bob = session_cookie(
+        &app.clone()
+            .oneshot(register("bob@example.com"))
+            .await
+            .unwrap(),
+    );
+    let eve = session_cookie(
+        &app.clone()
+            .oneshot(register("eve@example.com"))
+            .await
+            .unwrap(),
+    );
+
+    let authed_json = |method: &str, uri: &str, cookie: &str, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("cookie", cookie)
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+    let authed_empty = |method: &str, uri: &str, cookie: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // 1. New authenticated project defaults to invite-only (`restricted`).
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            "/api/projects",
+            &alice,
+            json!({ "name": "Rollout" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = body_json(resp).await;
+    let pid = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["visibility"], "restricted");
+
+    // Non-members (bob, eve) cannot see or view the invite-only project.
+    let resp = app
+        .clone()
+        .oneshot(authed_empty("GET", &format!("/api/projects/{pid}"), &eve))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = app
+        .clone()
+        .oneshot(authed_empty("GET", "/api/projects", &eve))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(resp).await["projects"].as_array().unwrap().len(),
+        0
+    );
+
+    // 2. Owner adds bob as a member; bob can view & link his own host, but cannot edit/delete.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/members"),
+            &alice,
+            json!({ "email": "bob@example.com", "role": "member" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let bob_desc = format!(
+        "chd1.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32])
+    );
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/hosts"),
+            &bob,
+            json!({ "host_descriptor": bob_desc, "label": "Bob Laptop" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bob_host = body_json(resp).await;
+    let bob_host_id = bob_host["host_id"].as_str().unwrap().to_string();
+
+    // Bad descriptor is rejected with 400.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/hosts"),
+            &bob,
+            json!({ "host_descriptor": "not-a-descriptor", "label": "Bad" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Another user cannot hijack bob's host_id entry.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/hosts"),
+            &alice,
+            json!({ "host_descriptor": bob_desc, "label": "Hijack" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Member bob cannot rename project -> 403.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "PUT",
+            &format!("/api/projects/{pid}"),
+            &bob,
+            json!({ "name": "Nope" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Bob creates a project chat, then gets removed from the restricted project ->
+    // Bob immediately loses access to GET/PUT/DELETE that chat (404).
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/chats"),
+            &bob,
+            json!({ "title": "Bob's private notes" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let chat_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+
+    // Relinking Bob's host preserves stored linked_at timestamp.
+    let relink_resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/hosts"),
+            &bob,
+            json!({ "host_descriptor": bob_desc, "label": "Bob Laptop Renamed" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(relink_resp.status(), StatusCode::CREATED);
+    assert_eq!(
+        body_json(relink_resp).await["linked_at"],
+        bob_host["linked_at"]
+    );
+
+    // Remove Bob from the restricted project -> Bob's chat endpoints all return 404.
+    let resp = app
+        .clone()
+        .oneshot(authed_empty(
+            "DELETE",
+            &format!("/api/projects/{pid}/members/bob@example.com"),
+            &alice,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    for (method, uri, body) in [
+        ("GET", format!("/api/chats/{chat_id}"), None),
+        (
+            "PUT",
+            format!("/api/chats/{chat_id}"),
+            Some(json!({ "shared": true, "title": "Still mine" })),
+        ),
+        ("DELETE", format!("/api/chats/{chat_id}"), None),
+    ] {
+        let req = match body {
+            Some(b) => authed_json(method, &uri, &bob, b),
+            None => authed_empty(method, &uri, &bob),
+        };
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    // Re-add Bob and continue role promotion/demotion tests.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/members"),
+            &alice,
+            json!({ "email": "bob@example.com", "role": "member" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "POST",
+            &format!("/api/projects/{pid}/hosts"),
+            &bob,
+            json!({ "host_descriptor": bob_desc, "label": "Bob Laptop" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 3. Last-owner guard: alice cannot demote or remove herself while she is the only owner.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "PUT",
+            &format!("/api/projects/{pid}/members/alice@example.com"),
+            &alice,
+            json!({ "role": "member" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = app
+        .clone()
+        .oneshot(authed_empty(
+            "DELETE",
+            &format!("/api/projects/{pid}/members/alice@example.com"),
+            &alice,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Promote bob to owner -> bob can rename & switch visibility to organization, and demote alice.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "PUT",
+            &format!("/api/projects/{pid}/members/bob@example.com"),
+            &alice,
+            json!({ "role": "owner" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "PUT",
+            &format!("/api/projects/{pid}"),
+            &bob,
+            json!({ "name": "Rollout v2", "visibility": "organization" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Now eve can view the organization-visible project.
+    let resp = app
+        .clone()
+        .oneshot(authed_empty("GET", &format!("/api/projects/{pid}"), &eve))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Demote alice to member, then alice self-leaves -> 204.
+    let resp = app
+        .clone()
+        .oneshot(authed_json(
+            "PUT",
+            &format!("/api/projects/{pid}/members/alice@example.com"),
+            &bob,
+            json!({ "role": "member" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(authed_empty(
+            "DELETE",
+            &format!("/api/projects/{pid}/members/alice@example.com"),
+            &alice,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Bob unlinks his own host -> 204.
+    let resp = app
+        .clone()
+        .oneshot(authed_empty(
+            "DELETE",
+            &format!("/api/projects/{pid}/hosts/{bob_host_id}"),
+            &bob,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn delete_session_owner_only_when_auth_on() {
     let (state, _tmp) = test_state_password_auth().await;
     let app = build_router_with_auth(state)

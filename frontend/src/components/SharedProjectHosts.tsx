@@ -1,0 +1,721 @@
+import * as React from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import { hostControl, HostControlError, unlockAgain } from "@/lib/hostControl";
+import { isPinned, usePairedHosts } from "@/lib/hostPairing";
+import { saveSharedHost, useSharedHosts } from "@/lib/sharedHosts";
+import { DESCRIPTOR_PREFIX, parseDescriptor } from "@/lib/hostStatements";
+import { privateProjects } from "@/lib/privateProjects";
+import { listSessions, type SessionEntry } from "@/lib/privateChannel";
+import { toBase64 } from "@/lib/hostAuth";
+import { shareCode } from "@/lib/pairCode";
+import { useBrowserPublication } from "@/lib/browserPublication";
+import { useLocalHost } from "@/lib/localHost";
+import { defaultSettingsQuery, waitForLive } from "./HostActions";
+import { BrowserKeyPrompt } from "./BrowserKeyPrompt";
+import { ProjectShareDialog } from "./ProjectShareDialog";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { useToast } from "./ui/toast";
+import type { Project, ProjectHost } from "@/lib/types";
+
+export interface LinkedHostSession {
+  hostId: string;
+  hostLabel: string;
+  ownerEmail: string | null;
+  ownHost: boolean;
+  session: SessionEntry;
+}
+
+interface SharedProjectHostsProps {
+  project: Project;
+  hosts: ProjectHost[];
+  isOwner: boolean;
+  onSessionsChange: (sessions: LinkedHostSession[]) => void;
+  onOpenSession: (sessionId: string, hostId: string) => void;
+}
+
+/**
+ * Manages linked machines (both your own paired hosts like MacBook + Coder,
+ * and teammates' contributor hosts) on a shared server project, and fetches
+ * their live private sessions directly host-to-browser with zero server
+ * authority.
+ */
+export function SharedProjectHosts({
+  project,
+  hosts,
+  isOwner,
+  onSessionsChange,
+  onOpenSession,
+}: SharedProjectHostsProps) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const local = useLocalHost();
+  const { hosts: pairedHosts } = usePairedHosts();
+  const sharedHosts = useSharedHosts();
+
+  const pinnedHosts = React.useMemo(
+    () => (local.local ? [] : pairedHosts.filter(isPinned)),
+    [local.local, pairedHosts],
+  );
+  const pinnedById = React.useMemo(
+    () => new Map(pinnedHosts.map((h) => [h.id, h])),
+    [pinnedHosts],
+  );
+  const sharedById = React.useMemo(
+    () => new Map(sharedHosts.map((h) => [h.id, h])),
+    [sharedHosts],
+  );
+
+  const linkedIds = React.useMemo(
+    () => new Set(hosts.map((h) => h.host_id)),
+    [hosts],
+  );
+  const unlinkedOwnHosts = React.useMemo(
+    () => pinnedHosts.filter((h) => !linkedIds.has(h.id)),
+    [pinnedHosts, linkedIds],
+  );
+  const linkedOwnHosts = React.useMemo(
+    () => hosts.filter((h) => pinnedById.has(h.host_id)),
+    [hosts, pinnedById],
+  );
+  const colleagueHosts = React.useMemo(
+    () => hosts.filter((h) => !pinnedById.has(h.host_id)),
+    [hosts, pinnedById],
+  );
+
+  const [linkingHostId, setLinkingHostId] = React.useState<string | null>(null);
+  const [unlinkingHostId, setUnlinkingHostId] = React.useState<string | null>(
+    null,
+  );
+  const [connectingHostId, setConnectingHostId] = React.useState<string | null>(
+    null,
+  );
+  const [startingHostId, setStartingHostId] = React.useState<string | null>(
+    null,
+  );
+  const [unlockingHostId, setUnlockingHostId] = React.useState<string | null>(
+    null,
+  );
+  const [manageHostId, setManageHostId] = React.useState<string | null>(null);
+
+  // Query live/recent private sessions from each linked own host.
+  const ownSessionQueries = useQueries({
+    queries: linkedOwnHosts.map((h) => ({
+      queryKey: ["shared-project", project.id, "own-host", h.host_id] as const,
+      queryFn: () =>
+        hostControl.privateRead(
+          h.host_id,
+          (channel) => listSessions(channel),
+          { allowUnlock: false },
+        ),
+      retry: false,
+      staleTime: 10_000,
+      refetchInterval: 10_000,
+    })),
+  });
+
+  // For each connected colleague host (saved in sharedHosts), probe project
+  // access via `projects.shared.list` and read member sessions directly.
+  const connectedColleagueHosts = React.useMemo(
+    () => colleagueHosts.filter((h) => sharedById.has(h.host_id)),
+    [colleagueHosts, sharedById],
+  );
+
+  const colleagueProjectQueries = useQueries({
+    queries: connectedColleagueHosts.map((h) => ({
+      queryKey: [
+        "shared-project",
+        project.id,
+        "colleague-probe",
+        h.host_id,
+      ] as const,
+      queryFn: () => privateProjects.listShared(h.host_id),
+      retry: false,
+      refetchInterval: 10_000,
+    })),
+  });
+
+  const colleagueSessionQueries = useQueries({
+    queries: connectedColleagueHosts.map((h, idx) => {
+      const granted =
+        colleagueProjectQueries[idx]?.data?.some((p) => p.id === project.id) ??
+        false;
+      return {
+        queryKey: [
+          "shared-project",
+          project.id,
+          "colleague-sessions",
+          h.host_id,
+        ] as const,
+        queryFn: () =>
+          hostControl.privateRead(
+            h.host_id,
+            (channel) => listSessions(channel),
+            { allowUnlock: false },
+          ),
+        enabled: granted,
+        retry: false,
+        refetchInterval: 10_000,
+      };
+    }),
+  });
+
+  const needsBrowserKey = connectedColleagueHosts.some(
+    (_, idx) =>
+      colleagueProjectQueries[idx]?.isFetched &&
+      !(
+        colleagueProjectQueries[idx]?.data?.some((p) => p.id === project.id) ??
+        false
+      ),
+  );
+  const { key: browserKeyQuery, registration } = useBrowserPublication(
+    !local.local && connectedColleagueHosts.length > 0,
+  );
+
+  const lastSessionsKeyRef = React.useRef<string | null>(null);
+
+  // Evict cached colleague sessions as soon as the host stops listing this project.
+  React.useEffect(() => {
+    connectedColleagueHosts.forEach((h, idx) => {
+      const probe = colleagueProjectQueries[idx];
+      const granted =
+        probe?.data?.some((p) => p.id === project.id) ?? false;
+      if (probe?.isFetched && !granted) {
+        queryClient.removeQueries({
+          queryKey: [
+            "shared-project",
+            project.id,
+            "colleague-sessions",
+            h.host_id,
+          ],
+          exact: true,
+        });
+      }
+    });
+  }, [
+    project.id,
+    connectedColleagueHosts,
+    colleagueProjectQueries,
+    queryClient,
+  ]);
+
+  // Merge sessions from all linked own hosts + currently-granted colleague hosts.
+  // Only notify parent when the merged session list actually changes so
+  // fresh `useQueries` array references never cause a render loop.
+  React.useEffect(() => {
+    const merged: LinkedHostSession[] = [];
+    linkedOwnHosts.forEach((h, idx) => {
+      const list = ownSessionQueries[idx]?.data ?? [];
+      const hostLabel = pinnedById.get(h.host_id)?.label ?? h.label;
+      for (const session of list) {
+        if (session.project_id === project.id) {
+          merged.push({
+            hostId: h.host_id,
+            hostLabel,
+            ownerEmail: h.owner_email,
+            ownHost: true,
+            session,
+          });
+        }
+      }
+    });
+    connectedColleagueHosts.forEach((h, idx) => {
+      const granted =
+        colleagueProjectQueries[idx]?.data?.some((p) => p.id === project.id) ??
+        false;
+      if (!granted) return;
+      const list = colleagueSessionQueries[idx]?.data ?? [];
+      for (const session of list) {
+        if (session.project_id === project.id) {
+          merged.push({
+            hostId: h.host_id,
+            hostLabel: h.label,
+            ownerEmail: h.owner_email,
+            ownHost: false,
+            session,
+          });
+        }
+      }
+    });
+    const nextKey = merged
+      .map(
+        (m) =>
+          `${m.hostId}:${m.session.id}:${m.session.running ? 1 : 0}:${m.session.title ?? ""}:${m.session.last_activity ?? ""}`,
+      )
+      .join("|");
+    if (nextKey !== lastSessionsKeyRef.current) {
+      lastSessionsKeyRef.current = nextKey;
+      onSessionsChange(merged);
+    }
+  }, [
+    project.id,
+    linkedOwnHosts,
+    ownSessionQueries,
+    connectedColleagueHosts,
+    colleagueProjectQueries,
+    colleagueSessionQueries,
+    pinnedById,
+    onSessionsChange,
+  ]);
+
+  const handleLinkOwnHost = async (host: {
+    id: string;
+    key: string;
+    label: string;
+  }) => {
+    setLinkingHostId(host.id);
+    try {
+      // Ensure a local project with the exact same UUID exists on this host.
+      const existing = await privateProjects.list(host.id);
+      if (!existing.some((p) => p.id === project.id)) {
+        await privateProjects.create(host.id, {
+          id: project.id,
+          name: project.name,
+          description: project.description,
+          color: project.color ?? null,
+        });
+      }
+      await api.linkProjectHost(
+        project.id,
+        `${DESCRIPTOR_PREFIX}${host.key}`,
+        host.label,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["project", project.id] }),
+        queryClient.invalidateQueries({ queryKey: ["projects-explicit"] }),
+        queryClient.invalidateQueries({ queryKey: ["private", host.id] }),
+      ]);
+      toast(`Linked ${host.label} to ${project.name}.`, "default");
+    } catch (err) {
+      toast(
+        `Could not link ${host.label}: ${(err as Error).message}`,
+        "error",
+      );
+    } finally {
+      setLinkingHostId(null);
+    }
+  };
+
+  const handleUnlinkHost = async (hostId: string, label: string) => {
+    setUnlinkingHostId(hostId);
+    try {
+      await api.unlinkProjectHost(project.id, hostId);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["project", project.id] }),
+        queryClient.invalidateQueries({ queryKey: ["projects-explicit"] }),
+      ]);
+      toast(`Unlinked ${label}.`, "default");
+    } catch (err) {
+      toast(
+        `Could not unlink ${label}: ${(err as Error).message}`,
+        "error",
+      );
+    } finally {
+      setUnlinkingHostId(null);
+    }
+  };
+
+  const handleConnectColleagueHost = async (host: ProjectHost) => {
+    setConnectingHostId(host.host_id);
+    try {
+      await saveSharedHost(host.host_descriptor, {
+        ownerEmail: host.owner_email,
+        authMode: "browser-key",
+      });
+      toast(`Saved connection to ${host.label}.`, "default");
+    } catch (err) {
+      toast(
+        `Could not connect to ${host.label}: ${(err as Error).message}`,
+        "error",
+      );
+    } finally {
+      setConnectingHostId(null);
+    }
+  };
+
+  const handleStartSession = async (hostId: string) => {
+    if (startingHostId) return;
+    setStartingHostId(hostId);
+    try {
+      const settings = await queryClient.fetchQuery(defaultSettingsQuery());
+      const agent = settings.default_agent ?? "claude";
+      const { sessionId } = await hostControl.startSession(
+        agent,
+        undefined,
+        hostId,
+      );
+      const fresh = await waitForLive(
+        queryClient,
+        hostId,
+        (candidate) => candidate === sessionId,
+      );
+      try {
+        await privateProjects.assign(hostId, sessionId, project.id);
+        await queryClient.invalidateQueries({
+          queryKey: ["shared-project", project.id, "own-host", hostId],
+        });
+      } catch (assignErr) {
+        toast(
+          `Session started, but could not assign to project: ${(assignErr as Error).message}`,
+          "error",
+        );
+      }
+      if (fresh) {
+        onOpenSession(fresh, hostId);
+      } else {
+        toast("New session requested on your machine.", "default");
+      }
+    } catch (err) {
+      toast((err as Error).message || "Could not start session.", "error");
+    } finally {
+      setStartingHostId(null);
+    }
+  };
+
+  if (local.local) return null;
+
+  return (
+    <div
+      className="space-y-4 rounded-xl border border-border bg-card p-5"
+      data-testid="shared-project-hosts"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold text-foreground">
+            Connected machines
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            Link your machines (like a laptop and Coder workspace) to bring
+            their private sessions together here. Teammates connect directly to
+            each machine after you approve them on that host.
+          </p>
+        </div>
+        {unlinkedOwnHosts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {unlinkedOwnHosts.map((host) => (
+              <Button
+                key={host.id}
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={linkingHostId === host.id}
+                onClick={() => void handleLinkOwnHost(host)}
+              >
+                {linkingHostId === host.id
+                  ? `Linking ${host.label}…`
+                  : `Link ${host.label}`}
+              </Button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {needsBrowserKey && registration.data === false && (
+        <BrowserKeyPrompt inline />
+      )}
+
+      {hosts.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No machines linked yet.
+          {unlinkedOwnHosts.length > 0
+            ? " Click a machine button above to contribute private sessions from your host."
+            : " Pair a machine under Settings to link private sessions to this project."}
+        </p>
+      ) : (
+        <ul className="space-y-2.5">
+          {linkedOwnHosts.map((host, idx) => {
+            const own = pinnedById.get(host.host_id);
+            const q = ownSessionQueries[idx];
+            const locked =
+              q?.error instanceof HostControlError &&
+              q.error.code === "locked";
+            const label = own?.label ?? host.label;
+            return (
+              <li
+                key={host.host_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/40 px-3 py-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-sm font-medium text-foreground">
+                      {label}
+                    </span>
+                    <Badge variant="outline">Your machine</Badge>
+                    {q?.isError && !locked && (
+                      <Badge variant="outline" className="text-destructive">
+                        Offline
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Sessions you assign to this project on {label} appear below
+                    automatically.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {locked ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={unlockingHostId === host.host_id}
+                      onClick={() => {
+                        setUnlockingHostId(host.host_id);
+                        void unlockAgain(host.host_id)
+                          .then(
+                            () => q?.refetch(),
+                            (e: Error) => toast(e.message, "error"),
+                          )
+                          .finally(() => setUnlockingHostId(null));
+                      }}
+                    >
+                      {unlockingHostId === host.host_id
+                        ? "Unlocking…"
+                        : "Unlock"}
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={startingHostId === host.host_id}
+                        onClick={() => void handleStartSession(host.host_id)}
+                      >
+                        {startingHostId === host.host_id
+                          ? "Starting…"
+                          : "New session"}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setManageHostId(host.host_id)}
+                      >
+                        Manage host access
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={unlinkingHostId === host.host_id}
+                    onClick={() => void handleUnlinkHost(host.host_id, label)}
+                  >
+                    Unlink
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+
+          {colleagueHosts.map((host) => {
+            const connected = sharedById.has(host.host_id);
+            const connIdx = connectedColleagueHosts.findIndex(
+              (h) => h.host_id === host.host_id,
+            );
+            const probeQ =
+              connIdx >= 0 ? colleagueProjectQueries[connIdx] : undefined;
+            const sessQ =
+              connIdx >= 0 ? colleagueSessionQueries[connIdx] : undefined;
+            const granted =
+              probeQ?.data?.some((p) => p.id === project.id) ?? false;
+            const err = probeQ?.error ?? sessQ?.error;
+            const locked =
+              err instanceof HostControlError && err.code === "locked";
+            const offline =
+              err instanceof HostControlError &&
+              (err.code === "offline" ||
+                (err.code === "transport" &&
+                  /offline|not connected|unavailable \(503\)/i.test(
+                    err.message,
+                  )));
+
+            return (
+              <ColleagueHostRow
+                key={host.host_id}
+                host={host}
+                connected={connected}
+                granted={granted}
+                isLoading={!!probeQ?.isLoading}
+                locked={locked}
+                offline={offline}
+                errorMessage={
+                  err instanceof Error && !locked && !offline
+                    ? err.message
+                    : null
+                }
+                browserPubRaw={browserKeyQuery.data?.publicRaw ?? null}
+                canUnlink={isOwner}
+                connecting={connectingHostId === host.host_id}
+                unlinking={unlinkingHostId === host.host_id}
+                unlocking={unlockingHostId === host.host_id}
+                onConnect={() => void handleConnectColleagueHost(host)}
+                onUnlock={() => {
+                  setUnlockingHostId(host.host_id);
+                  void unlockAgain(host.host_id)
+                    .then(
+                      () => Promise.all([probeQ?.refetch(), sessQ?.refetch()]),
+                      (e: Error) => toast(e.message, "error"),
+                    )
+                    .finally(() => setUnlockingHostId(null));
+                }}
+                onRetry={() =>
+                  void Promise.all([probeQ?.refetch(), sessQ?.refetch()])
+                }
+                onUnlink={() => void handleUnlinkHost(host.host_id, host.label)}
+              />
+            );
+          })}
+        </ul>
+      )}
+
+      {manageHostId && (
+        <ProjectShareDialog
+          hostId={manageHostId}
+          projectId={project.id}
+          projectName={project.name}
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) setManageHostId(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ColleagueHostRow({
+  host,
+  connected,
+  granted,
+  isLoading,
+  locked,
+  offline,
+  errorMessage,
+  browserPubRaw,
+  canUnlink,
+  connecting,
+  unlinking,
+  unlocking,
+  onConnect,
+  onUnlock,
+  onRetry,
+  onUnlink,
+}: {
+  host: ProjectHost;
+  connected: boolean;
+  granted: boolean;
+  isLoading: boolean;
+  locked: boolean;
+  offline: boolean;
+  errorMessage: string | null;
+  browserPubRaw: Uint8Array | null;
+  canUnlink: boolean;
+  connecting: boolean;
+  unlinking: boolean;
+  unlocking: boolean;
+  onConnect: () => void;
+  onUnlock: () => void;
+  onRetry: () => void;
+  onUnlink: () => void;
+}) {
+  const codeQuery = useQuery({
+    queryKey: [
+      "shared-project-host-code",
+      host.host_descriptor,
+      browserPubRaw ? toBase64(browserPubRaw) : null,
+    ],
+    queryFn: async () => {
+      const parsed = await parseDescriptor(host.host_descriptor);
+      return shareCode(parsed.key, toBase64(browserPubRaw!));
+    },
+    enabled: connected && !granted && !offline && !locked && !!browserPubRaw,
+    staleTime: Infinity,
+  });
+
+  return (
+    <li className="space-y-2 rounded-lg border border-border/70 bg-background/40 px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-sm font-medium text-foreground">
+              {host.label}
+            </span>
+            <Badge variant="outline">linked by {host.owner_email}</Badge>
+            {connected && granted && (
+              <Badge variant="outline" className="text-emerald-400">
+                Connected
+              </Badge>
+            )}
+            {connected && offline && <Badge variant="outline">Offline</Badge>}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!connected ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={connecting}
+              onClick={onConnect}
+            >
+              {connecting ? "Connecting…" : "Connect"}
+            </Button>
+          ) : locked ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={unlocking}
+              onClick={onUnlock}
+            >
+              {unlocking ? "Unlocking…" : "Unlock with passkey"}
+            </Button>
+          ) : offline || errorMessage ? (
+            <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+              Retry
+            </Button>
+          ) : null}
+          {canUnlink && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={unlinking}
+              onClick={onUnlink}
+            >
+              Unlink
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {connected && !isLoading && !granted && !offline && !locked && (
+        <div className="rounded-md border border-border/60 bg-background/60 px-2.5 py-2 text-xs text-muted-foreground">
+          {errorMessage ? (
+            <p className="text-destructive">{errorMessage}</p>
+          ) : (
+            <>
+              <p>
+                Waiting for the host owner to approve your browser on{" "}
+                <span className="font-medium text-foreground">
+                  {host.label}
+                </span>
+                . First time sharing on this browser? Match this 6-word safety
+                code:
+              </p>
+              <div
+                className="mt-1 font-mono text-xs font-semibold text-foreground"
+                data-testid={`colleague-host-code-${host.host_id}`}
+              >
+                {codeQuery.data ?? "Computing code…"}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}

@@ -132,6 +132,9 @@ export function ProjectList() {
   const [sharedColor, setSharedColor] = React.useState<ProjectColor | null>(
     null,
   );
+  const [sharedVisibility, setSharedVisibility] = React.useState<
+    "restricted" | "organization"
+  >("restricted");
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["projects-explicit"],
@@ -146,14 +149,23 @@ export function ProjectList() {
       name: string;
       description?: string;
       color?: ProjectColor | null;
+      visibility?: "restricted" | "organization";
     }) =>
-      input.color
-        ? api.createProject(input.name, input.description, input.color)
-        : api.createProject(input.name, input.description),
+      input.visibility === "organization"
+        ? api.createProject(
+            input.name,
+            input.description,
+            input.color ?? null,
+            input.visibility,
+          )
+        : input.color
+          ? api.createProject(input.name, input.description, input.color)
+          : api.createProject(input.name, input.description),
     onSuccess: () => {
       setName("");
       setDescription("");
       setSharedColor(null);
+      setSharedVisibility("restricted");
       queryClient.invalidateQueries({ queryKey: ["projects-explicit"] });
     },
     onError: (err: Error) =>
@@ -574,6 +586,7 @@ export function ProjectList() {
                   name: trimmed,
                   description: desc || undefined,
                   color: sharedColor,
+                  visibility: sharedVisibility,
                 });
               }
             }}
@@ -601,11 +614,43 @@ export function ProjectList() {
               rows={2}
               className="flex w-full rounded-md border border-input bg-card/60 px-3 py-2 text-sm shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50"
             />
-            <ProjectColorPicker
-              value={sharedColor}
-              onChange={setSharedColor}
-              disabled={createShared.isPending}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <ProjectColorPicker
+                value={sharedColor}
+                onChange={setSharedColor}
+                disabled={createShared.isPending}
+              />
+              <div
+                role="group"
+                aria-label="Project visibility"
+                className="inline-flex rounded-md border border-border p-0.5 text-xs"
+              >
+                <button
+                  type="button"
+                  aria-pressed={sharedVisibility === "restricted"}
+                  className={`rounded px-2.5 py-1 ${
+                    sharedVisibility === "restricted"
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  onClick={() => setSharedVisibility("restricted")}
+                >
+                  Invite-only
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={sharedVisibility === "organization"}
+                  className={`rounded px-2.5 py-1 ${
+                    sharedVisibility === "organization"
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  onClick={() => setSharedVisibility("organization")}
+                >
+                  Organization
+                </button>
+              </div>
+            </div>
           </form>
 
           {isLoading ? (
@@ -634,10 +679,26 @@ export function ProjectList() {
                         <span className="truncate font-medium text-foreground">
                           {p.name}
                         </span>
+                        {p.visibility && (
+                          <Badge variant="outline" className="shrink-0">
+                            {p.visibility === "restricted"
+                              ? "Invite-only"
+                              : "Org"}
+                          </Badge>
+                        )}
                       </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {p.session_count} session
-                        {p.session_count === 1 ? "" : "s"}
+                      <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                        {typeof p.host_count === "number" &&
+                          p.host_count > 0 && (
+                            <span>
+                              {p.host_count} machine
+                              {p.host_count === 1 ? "" : "s"}
+                            </span>
+                          )}
+                        <span>
+                          {p.session_count} session
+                          {p.session_count === 1 ? "" : "s"}
+                        </span>
                       </span>
                     </div>
                     {p.description && (

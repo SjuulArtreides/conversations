@@ -23,10 +23,11 @@ use super::session::SessionBackend;
 use super::{
     validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, LiveSession, LiveShare,
     LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectColor,
-    ProjectCount, ProjectDetail, RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr,
-    SessionPrWithStatus, SessionSummary, StoredPrComment, StoredRepoLink, StoredSession,
-    StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED, LIVE_STATUS_GRADUATED,
-    LIVE_STATUS_LIVE, USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION, VISIBILITY_RESTRICTED,
+    ProjectCount, ProjectDetail, ProjectHost, ProjectMember, ProjectRole, RepoLinkInput, RepoPath,
+    Repository, SessionLinearDoc, SessionPr, SessionPrWithStatus, SessionSummary, StoredPrComment,
+    StoredRepoLink, StoredSession, StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED,
+    LIVE_STATUS_GRADUATED, LIVE_STATUS_LIVE, USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION,
+    VISIBILITY_RESTRICTED,
 };
 use uuid::Uuid;
 
@@ -1354,38 +1355,62 @@ impl Repository for SqliteRepo {
         Ok(())
     }
 
-    async fn create_project(
+    async fn create_project_with_visibility(
         &self,
         owner_email: Option<&str>,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
+        visibility: &str,
     ) -> Result<Project> {
+        validate_visibility(visibility)?;
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let norm_owner = owner_email
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty());
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
-            INSERT INTO projects (id, name, description, color, owner_email, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO projects (id, name, description, color, owner_email, visibility, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
         .bind(name)
         .bind(description)
         .bind(color.map(ProjectColor::as_str))
-        .bind(owner_email)
+        .bind(norm_owner.as_deref())
+        .bind(visibility)
         .bind(&now_str)
         .bind(&now_str)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        if let Some(email) = norm_owner.as_deref() {
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO project_members (project_id, email, role, added_at)
+                VALUES (?, ?, 'owner', ?)
+                "#,
+            )
+            .bind(&id)
+            .bind(email)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
 
         Ok(Project {
             id,
             name: name.to_string(),
             description: description.map(str::to_string),
             color,
-            owner_email: owner_email.map(str::to_string),
+            owner_email: norm_owner,
+            visibility: Some(visibility.to_string()),
+            host_count: Some(0),
             session_count: 0,
             created_at: now,
             updated_at: now,
@@ -1393,8 +1418,6 @@ impl Repository for SqliteRepo {
     }
 
     async fn list_projects_detailed(&self, viewer: Option<&str>) -> Result<Vec<Project>> {
-        // Count only sessions this viewer may see (auth off ⇒ all members).
-        // Same predicate as `list_sessions`, scoped to the `s` alias.
         let mut binds: Vec<String> = Vec::new();
         let count_filter = match viewer {
             Some(email) => {
@@ -1408,12 +1431,23 @@ impl Repository for SqliteRepo {
             }
             None => String::new(),
         };
+        let project_filter = match viewer {
+            Some(email) => {
+                let norm = email.trim().to_lowercase();
+                binds.push(norm.clone());
+                binds.push(norm);
+                " WHERE (p.visibility = 'organization' OR LOWER(p.owner_email) = ? \
+                  OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.email = ?))"
+            }
+            None => "",
+        };
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.visibility, p.created_at, p.updated_at,
+                   (SELECT COUNT(*) FROM project_hosts ph WHERE ph.project_id = p.id) AS host_count,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
-            FROM projects p
+            FROM projects p{project_filter}
             ORDER BY p.created_at DESC, p.id DESC
             "#
         );
@@ -1426,8 +1460,7 @@ impl Repository for SqliteRepo {
     }
 
     async fn get_project(&self, viewer: Option<&str>, id: &str) -> Result<Option<ProjectDetail>> {
-        // session_count: visibility-filtered for a known viewer (same predicate
-        // as `list_sessions`, scoped to the `s` alias), all members otherwise.
+        let norm_viewer = viewer.map(|e| e.trim().to_lowercase());
         let mut count_binds: Vec<String> = Vec::new();
         let count_filter = match viewer {
             Some(email) => {
@@ -1441,28 +1474,36 @@ impl Repository for SqliteRepo {
             }
             None => String::new(),
         };
+        let mut where_clause = " WHERE p.id = ?".to_string();
+        count_binds.push(id.to_string());
+        if let Some(email) = &norm_viewer {
+            where_clause.push_str(
+                " AND (p.visibility = 'organization' OR LOWER(p.owner_email) = ? \
+                 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.email = ?))",
+            );
+            count_binds.push(email.clone());
+            count_binds.push(email.clone());
+        }
         let count_sql = format!(
             r#"
-            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.created_at, p.updated_at,
+            SELECT p.id, p.name, p.description, p.color, p.owner_email, p.visibility, p.created_at, p.updated_at,
+                   (SELECT COUNT(*) FROM project_hosts ph WHERE ph.project_id = p.id) AS host_count,
                    (SELECT COUNT(*) FROM sessions s
                        WHERE s.project_id = p.id{count_filter}) AS session_count
-            FROM projects p WHERE p.id = ?
+            FROM projects p{where_clause}
             "#
         );
         let mut count_query = sqlx::query(&count_sql);
         for bind in count_binds {
             count_query = count_query.bind(bind);
         }
-        let row = count_query.bind(id).fetch_optional(&self.pool).await?;
+        let row = count_query.fetch_optional(&self.pool).await?;
 
         let Some(row) = row else {
             return Ok(None);
         };
         let project = project_from_row(&row);
 
-        // Member summaries: same visibility filter as `list_sessions` (the
-        // session list must not leak restricted sessions through the project
-        // detail view either).
         let mut member_binds = vec![id.to_string()];
         let member_sql = match viewer {
             Some(email) => {
@@ -1507,7 +1548,65 @@ impl Repository for SqliteRepo {
             }
         }
 
-        Ok(Some(ProjectDetail { project, sessions }))
+        let member_rows = sqlx::query(
+            "SELECT email, role, added_at FROM project_members WHERE project_id = ? \
+             ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, added_at ASC, email ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let members: Vec<ProjectMember> = member_rows
+            .iter()
+            .filter_map(|r| {
+                let role_str: String = r.get("role");
+                Some(ProjectMember {
+                    email: r.get("email"),
+                    role: ProjectRole::parse(&role_str)?,
+                    added_at: str_to_ts(r.get("added_at")).unwrap_or_else(Utc::now),
+                })
+            })
+            .collect();
+
+        let host_rows = sqlx::query(
+            "SELECT host_id, owner_email, host_descriptor, label, linked_at \
+             FROM project_hosts WHERE project_id = ? ORDER BY linked_at ASC, host_id ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let hosts: Vec<ProjectHost> = host_rows
+            .iter()
+            .map(|r| ProjectHost {
+                host_id: r.get("host_id"),
+                owner_email: r.get("owner_email"),
+                host_descriptor: r.get("host_descriptor"),
+                label: r.get("label"),
+                linked_at: str_to_ts(r.get("linked_at")).unwrap_or_else(Utc::now),
+            })
+            .collect();
+
+        let viewer_role = match &norm_viewer {
+            None => Some(ProjectRole::Owner),
+            Some(email) => members
+                .iter()
+                .find(|m| m.email == *email)
+                .map(|m| m.role)
+                .or_else(|| {
+                    project
+                        .owner_email
+                        .as_deref()
+                        .filter(|o| o.eq_ignore_ascii_case(email))
+                        .map(|_| ProjectRole::Owner)
+                }),
+        };
+
+        Ok(Some(ProjectDetail {
+            project,
+            sessions,
+            members,
+            hosts,
+            viewer_role,
+        }))
     }
 
     async fn get_project_owner(&self, id: &str) -> Result<Option<Option<String>>> {
@@ -1518,38 +1617,516 @@ impl Repository for SqliteRepo {
         Ok(row.map(|r| r.get::<Option<String>, _>("owner_email")))
     }
 
-    async fn update_project(
+    async fn get_project_role(
+        &self,
+        project_id: &str,
+        email: &str,
+    ) -> Result<Option<Option<ProjectRole>>> {
+        let norm = email.trim().to_lowercase();
+        let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(proj) = proj else {
+            return Ok(None);
+        };
+        let row =
+            sqlx::query("SELECT role FROM project_members WHERE project_id = ? AND email = ?")
+                .bind(project_id)
+                .bind(&norm)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(r) = row {
+            let role_str: String = r.get("role");
+            return Ok(Some(ProjectRole::parse(&role_str)));
+        }
+        let legacy_owner: Option<String> = proj.get("owner_email");
+        if legacy_owner
+            .as_deref()
+            .is_some_and(|o| o.trim().eq_ignore_ascii_case(&norm))
+        {
+            return Ok(Some(Some(ProjectRole::Owner)));
+        }
+        Ok(Some(None))
+    }
+
+    async fn can_view_project(
+        &self,
+        project_id: &str,
+        viewer: Option<&str>,
+    ) -> Result<Option<bool>> {
+        let row = sqlx::query("SELECT visibility, owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let Some(email) = viewer else {
+            return Ok(Some(true));
+        };
+        let visibility: String = row.get("visibility");
+        if visibility == VISIBILITY_ORGANIZATION {
+            return Ok(Some(true));
+        }
+        let norm = email.trim().to_lowercase();
+        let owner_email: Option<String> = row.get("owner_email");
+        if owner_email
+            .as_deref()
+            .is_some_and(|o| o.trim().eq_ignore_ascii_case(&norm))
+        {
+            return Ok(Some(true));
+        }
+        let member: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM project_members WHERE project_id = ? AND email = ?")
+                .bind(project_id)
+                .bind(&norm)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(Some(member.is_some()))
+    }
+
+    async fn update_project_with_visibility(
         &self,
         id: &str,
+        actor: Option<&str>,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
+        visibility: Option<&str>,
     ) -> Result<()> {
-        // `description` and `color` are always set to the provided values (passing `None`
-        // clears them) — the edit form always sends all fields.
-        let res = sqlx::query(
-            "UPDATE projects SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(name)
-        .bind(description)
-        .bind(color.map(ProjectColor::as_str))
-        .bind(Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Err(AppError::NotFound);
+        if let Some(v) = visibility {
+            validate_visibility(v)?;
         }
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        if let Some(email) = actor {
+            let norm = email.trim().to_lowercase();
+            let role = sqlite_tx_project_role(&mut tx, id, &norm, proj.get("owner_email")).await?;
+            if role != Some(ProjectRole::Owner) {
+                return Err(AppError::Forbidden(
+                    "only a project owner can change this project".into(),
+                ));
+            }
+        }
+        if let Some(v) = visibility {
+            sqlx::query(
+                "UPDATE projects SET name = ?, description = ?, color = ?, visibility = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(name)
+            .bind(description)
+            .bind(color.map(ProjectColor::as_str))
+            .bind(v)
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE projects SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(name)
+            .bind(description)
+            .bind(color.map(ProjectColor::as_str))
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn delete_project(&self, id: &str) -> Result<()> {
-        // Member sessions' project_id is set NULL and project-chats cascade,
-        // both via FK.
+    async fn add_project_member(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+        role: ProjectRole,
+    ) -> Result<ProjectMember> {
+        let norm = email.trim().to_lowercase();
+        if norm.is_empty() {
+            return Err(AppError::BadRequest("email must not be empty".into()));
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        if let Some(actor_email) = actor {
+            let norm_actor = actor_email.trim().to_lowercase();
+            let actor_role =
+                sqlite_tx_project_role(&mut tx, project_id, &norm_actor, proj.get("owner_email"))
+                    .await?;
+            if actor_role != Some(ProjectRole::Owner) {
+                return Err(AppError::Forbidden(
+                    "only a project owner can manage members".into(),
+                ));
+            }
+        }
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT role, added_at FROM project_members WHERE project_id = ? AND email = ?",
+        )
+        .bind(project_id)
+        .bind(&norm)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((cur_role, _)) = &existing {
+            if cur_role == "owner" && role == ProjectRole::Member {
+                let (owner_count,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND role = 'owner'",
+                )
+                .bind(project_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if owner_count <= 1 {
+                    return Err(AppError::BadRequest(
+                        "A project must keep at least one owner.".into(),
+                    ));
+                }
+            }
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO project_members (project_id, email, role, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(project_id, email) DO UPDATE SET role = excluded.role
+            "#,
+        )
+        .bind(project_id)
+        .bind(&norm)
+        .bind(role.as_str())
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let added_at = existing
+            .and_then(|(_, ts)| str_to_ts(Some(ts)))
+            .unwrap_or(now);
+        Ok(ProjectMember {
+            email: norm,
+            role,
+            added_at,
+        })
+    }
+
+    async fn set_project_member_role(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+        role: ProjectRole,
+    ) -> Result<ProjectMember> {
+        let norm = email.trim().to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        if let Some(actor_email) = actor {
+            let norm_actor = actor_email.trim().to_lowercase();
+            let actor_role =
+                sqlite_tx_project_role(&mut tx, project_id, &norm_actor, proj.get("owner_email"))
+                    .await?;
+            if actor_role != Some(ProjectRole::Owner) {
+                return Err(AppError::Forbidden(
+                    "only a project owner can change member roles".into(),
+                ));
+            }
+        }
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT role, added_at FROM project_members WHERE project_id = ? AND email = ?",
+        )
+        .bind(project_id)
+        .bind(&norm)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((cur_role, added_at_str)) = existing else {
+            return Err(AppError::NotFound);
+        };
+        if cur_role == "owner" && role == ProjectRole::Member {
+            let (owner_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND role = 'owner'",
+            )
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if owner_count <= 1 {
+                return Err(AppError::BadRequest(
+                    "A project must keep at least one owner.".into(),
+                ));
+            }
+        }
+        sqlx::query("UPDATE project_members SET role = ? WHERE project_id = ? AND email = ?")
+            .bind(role.as_str())
+            .bind(project_id)
+            .bind(&norm)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(ProjectMember {
+            email: norm,
+            role,
+            added_at: str_to_ts(Some(added_at_str)).unwrap_or_else(Utc::now),
+        })
+    }
+
+    async fn remove_project_member(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        email: &str,
+    ) -> Result<()> {
+        let norm = email.trim().to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        if let Some(actor_email) = actor {
+            let norm_actor = actor_email.trim().to_lowercase();
+            let actor_role =
+                sqlite_tx_project_role(&mut tx, project_id, &norm_actor, proj.get("owner_email"))
+                    .await?;
+            let is_self = norm_actor == norm;
+            match actor_role {
+                Some(ProjectRole::Owner) => {}
+                Some(ProjectRole::Member) if is_self => {}
+                _ => {
+                    return Err(AppError::Forbidden(
+                        "only a project owner can remove another member".into(),
+                    ))
+                }
+            }
+        }
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT role FROM project_members WHERE project_id = ? AND email = ?")
+                .bind(project_id)
+                .bind(&norm)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((cur_role,)) = existing else {
+            return Err(AppError::NotFound);
+        };
+        if cur_role == "owner" {
+            let (owner_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND role = 'owner'",
+            )
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if owner_count <= 1 {
+                return Err(AppError::BadRequest(
+                    "A project must keep at least one owner.".into(),
+                ));
+            }
+        }
+        sqlx::query("DELETE FROM project_members WHERE project_id = ? AND email = ?")
+            .bind(project_id)
+            .bind(&norm)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM project_hosts WHERE project_id = ? AND owner_email = ?")
+            .bind(project_id)
+            .bind(&norm)
+            .execute(&mut *tx)
+            .await?;
+        let replacement_owner: Option<(String,)> = sqlx::query_as(
+            "SELECT email FROM project_members WHERE project_id = ? AND role = 'owner' ORDER BY added_at ASC, email ASC LIMIT 1",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((next_owner,)) = replacement_owner {
+            sqlx::query(
+                "UPDATE projects SET owner_email = ? WHERE id = ? AND LOWER(owner_email) = ?",
+            )
+            .bind(&next_owner)
+            .bind(project_id)
+            .bind(&norm)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn link_project_host(
+        &self,
+        project_id: &str,
+        actor: Option<&str>,
+        host_id: &str,
+        owner_email: &str,
+        host_descriptor: &str,
+        label: &str,
+    ) -> Result<ProjectHost> {
+        let norm_owner = owner_email.trim().to_lowercase();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT visibility, owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        if let Some(actor_email) = actor {
+            let norm_actor = actor_email.trim().to_lowercase();
+            let visibility: String = proj.get("visibility");
+            let role =
+                sqlite_tx_project_role(&mut tx, project_id, &norm_actor, proj.get("owner_email"))
+                    .await?;
+            if visibility != VISIBILITY_ORGANIZATION && role.is_none() {
+                return Err(AppError::NotFound);
+            }
+        }
+        let res = sqlx::query(
+            r#"
+            INSERT INTO project_hosts (project_id, host_id, owner_email, host_descriptor, label, linked_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_id, host_id) DO UPDATE SET
+                host_descriptor = excluded.host_descriptor,
+                label = excluded.label
+            WHERE project_hosts.owner_email = excluded.owner_email
+            "#,
+        )
+        .bind(project_id)
+        .bind(host_id)
+        .bind(&norm_owner)
+        .bind(host_descriptor)
+        .bind(label)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::Forbidden(
+                "this host is already linked by another member".into(),
+            ));
+        }
+        let stored = sqlx::query(
+            "SELECT host_id, owner_email, host_descriptor, label, linked_at FROM project_hosts WHERE project_id = ? AND host_id = ?",
+        )
+        .bind(project_id)
+        .bind(host_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ProjectHost {
+            host_id: stored.get("host_id"),
+            owner_email: stored.get("owner_email"),
+            host_descriptor: stored.get("host_descriptor"),
+            label: stored.get("label"),
+            linked_at: str_to_ts(stored.get("linked_at")).unwrap_or(now),
+        })
+    }
+
+    async fn unlink_project_host(
+        &self,
+        project_id: &str,
+        host_id: &str,
+        requester: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let proj = sqlx::query("SELECT visibility, owner_email FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(proj) = proj else {
+            return Err(AppError::NotFound);
+        };
+        let is_owner = match requester {
+            None => true,
+            Some(email) => {
+                let norm = email.trim().to_lowercase();
+                let visibility: String = proj.get("visibility");
+                let role =
+                    sqlite_tx_project_role(&mut tx, project_id, &norm, proj.get("owner_email"))
+                        .await?;
+                if visibility != VISIBILITY_ORGANIZATION && role.is_none() {
+                    return Err(AppError::NotFound);
+                }
+                role == Some(ProjectRole::Owner)
+            }
+        };
+        let norm_req = requester.map(|e| e.trim().to_lowercase());
+        let deleted = if is_owner || norm_req.is_none() {
+            sqlx::query("DELETE FROM project_hosts WHERE project_id = ? AND host_id = ?")
+                .bind(project_id)
+                .bind(host_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
+            sqlx::query(
+                "DELETE FROM project_hosts WHERE project_id = ? AND host_id = ? AND owner_email = ?",
+            )
+            .bind(project_id)
+            .bind(host_id)
+            .bind(norm_req.as_deref().unwrap_or(""))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
+        if deleted == 0 {
+            let exists: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM project_hosts WHERE project_id = ? AND host_id = ?")
+                    .bind(project_id)
+                    .bind(host_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            return Err(if exists.is_some() {
+                AppError::Forbidden(
+                    "only the host owner or a project owner can unlink this host".into(),
+                )
+            } else {
+                AppError::NotFound
+            });
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_project_as(&self, id: &str, actor: Option<&str>) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(email) = actor {
+            let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(proj) = proj else {
+                return Err(AppError::NotFound);
+            };
+            let norm = email.trim().to_lowercase();
+            let role = sqlite_tx_project_role(&mut tx, id, &norm, proj.get("owner_email")).await?;
+            if role != Some(ProjectRole::Owner) {
+                return Err(AppError::Forbidden(
+                    "only a project owner can delete this project".into(),
+                ));
+            }
+        }
         sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2995,6 +3572,30 @@ fn user_from_row(row: &SqliteRow) -> User {
     }
 }
 
+async fn sqlite_tx_project_role(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &str,
+    norm_email: &str,
+    legacy_owner: Option<String>,
+) -> Result<Option<ProjectRole>> {
+    let row = sqlx::query("SELECT role FROM project_members WHERE project_id = ? AND email = ?")
+        .bind(project_id)
+        .bind(norm_email)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(r) = row {
+        let role_str: String = r.get("role");
+        return Ok(ProjectRole::parse(&role_str));
+    }
+    if legacy_owner
+        .as_deref()
+        .is_some_and(|o| o.trim().eq_ignore_ascii_case(norm_email))
+    {
+        return Ok(Some(ProjectRole::Owner));
+    }
+    Ok(None)
+}
+
 fn project_from_row(row: &SqliteRow) -> Project {
     Project {
         id: row.get("id"),
@@ -3005,6 +3606,8 @@ fn project_from_row(row: &SqliteRow) -> Project {
             .as_deref()
             .and_then(ProjectColor::parse),
         owner_email: row.get("owner_email"),
+        visibility: Some(row.get("visibility")),
+        host_count: Some(row.get::<i64, _>("host_count") as usize),
         session_count: row.get::<i64, _>("session_count") as usize,
         created_at: str_to_ts(row.get("created_at")).unwrap_or_else(Utc::now),
         updated_at: str_to_ts(row.get("updated_at")).unwrap_or_else(Utc::now),
