@@ -217,6 +217,7 @@ impl Projects {
                 "UPDATE grants SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
                 params![scope, super::authz::store::now_secs()],
             )?;
+            tx.execute("DELETE FROM project_peers WHERE project_id = ?1", [&id])?;
             tx.commit()?;
         }
         self.get(&id)?.context("created project disappeared")
@@ -276,6 +277,7 @@ impl Projects {
                     "UPDATE grants SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
                     params![scope, now],
                 )?;
+                tx.execute("DELETE FROM project_peers WHERE project_id = ?1", [id])?;
                 tx.execute(
                     "UPDATE agent_inbox SET state = 'revoked', state_at = ?2
                      WHERE state IN ('queued','received')
@@ -497,6 +499,43 @@ pub(super) fn execute(dir: &Path, op: &super::authz::envelope::Verified) -> Resu
             projects.assign(session, project_id.as_deref())?;
             Ok(serde_json::json!({"project_id":project_id}).to_string())
         }
+        Operation::ProjectPeerAdd {
+            project_id,
+            host_id,
+            host_key,
+            label,
+        } => {
+            let _lock = lock_projects(dir)?;
+            projects.replay_pending_locked()?;
+            anyhow::ensure!(projects.get(project_id)?.is_some(), "project not found");
+            let mut store = super::authz::store::Store::open(dir)?;
+            anyhow::ensure!(
+                store.host_id()? != *host_id,
+                "cannot pin this host as a colleague project peer"
+            );
+            let now = super::authz::store::now_secs();
+            store.project_peer_add(project_id, host_id, host_key, label, now)?;
+            Ok(serde_json::json!({
+                "project_id": project_id,
+                "host_id": host_id,
+                "label": label,
+                "fingerprint": super::machines::fingerprint(host_id),
+            })
+            .to_string())
+        }
+        Operation::ProjectPeerRemove {
+            project_id,
+            host_id,
+        } => {
+            let store = super::authz::store::Store::open(dir)?;
+            let removed = store.project_peer_remove(project_id, host_id)?;
+            Ok(serde_json::json!({
+                "project_id": project_id,
+                "host_id": host_id,
+                "removed": removed,
+            })
+            .to_string())
+        }
         _ => anyhow::bail!("operation is not a project mutation"),
     }
 }
@@ -587,5 +626,23 @@ mod tests {
             .unwrap();
         drop(projects);
         assert!(Projects::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn delete_project_clears_pinned_project_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let authz = super::super::authz::store::Store::open(dir.path()).unwrap();
+        let mut projects = Projects::open(dir.path()).unwrap();
+        let project = projects.create("Team Alpha", None, None).unwrap();
+        let peer_key = [9u8; 32];
+        let peer_id = super::super::authz::envelope::key_id(&peer_key);
+        authz
+            .project_peer_add(&project.id, &peer_id, &peer_key, "Alice Laptop", 100)
+            .unwrap();
+        assert_eq!(authz.project_peers(&project.id).unwrap().len(), 1);
+
+        assert!(projects.delete(&project.id).unwrap());
+        assert!(authz.project_peers(&project.id).unwrap().is_empty());
     }
 }

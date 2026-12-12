@@ -2050,6 +2050,23 @@ fn answer_read(
             }
             ReplyBody::Projects { projects }
         }
+        Operation::ProjectPeerList { project_id } => {
+            let (agent_public_key, _) = super::super::agent_link::agent_public(dir)?;
+            let peers = Store::open(dir)?
+                .project_peers(project_id)?
+                .into_iter()
+                .map(|p| conversations_core::private_channel::ProjectPeerEntry {
+                    fingerprint: super::super::machines::fingerprint(&p.host_id),
+                    host_id: p.host_id,
+                    label: p.label,
+                    added_at: p.added_at,
+                })
+                .collect();
+            ReplyBody::ProjectPeers {
+                agent_public_key,
+                peers,
+            }
+        }
         Operation::SharedProjectsList { colors } => {
             let mut store = Store::open(dir)?;
             let granted = store.granted_project_ids(op, now)?;

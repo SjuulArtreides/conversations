@@ -1,0 +1,1 @@
+ALTER TABLE browser_keys ADD COLUMN alg TEXT NOT NULL DEFAULT 'es256';

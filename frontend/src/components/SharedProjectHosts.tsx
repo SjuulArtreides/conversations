@@ -97,6 +97,9 @@ export function SharedProjectHosts({
   const [unlockingHostId, setUnlockingHostId] = React.useState<string | null>(
     null,
   );
+  const [togglingPeerHostId, setTogglingPeerHostId] = React.useState<
+    string | null
+  >(null);
   const [manageHostId, setManageHostId] = React.useState<string | null>(null);
   const [pendingAdopt, setPendingAdopt] = React.useState<{
     host: { id: string; key: string; label: string };
@@ -113,6 +116,37 @@ export function SharedProjectHosts({
       staleTime: 30_000,
     })),
   });
+
+  // Query pinned colleague MCP search peers on each linked own host.
+  const ownPeerQueries = useQueries({
+    queries: linkedOwnHosts.map((h) => ({
+      queryKey: ["private", h.host_id, "project-peers", project.id] as const,
+      queryFn: () => privateProjects.listPeers(h.host_id, project.id),
+      retry: false,
+      staleTime: 15_000,
+    })),
+  });
+
+  const pinnedPeerIdsByOwnHost = React.useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    linkedOwnHosts.forEach((h, idx) => {
+      const peers = ownPeerQueries[idx]?.data?.peers ?? [];
+      map.set(h.host_id, new Set(peers.map((p) => p.host_id)));
+    });
+    return map;
+  }, [linkedOwnHosts, ownPeerQueries]);
+
+  const ownAgentKeys = React.useMemo(() => {
+    const out: Array<{ hostId: string; label: string; publicKey: string }> = [];
+    linkedOwnHosts.forEach((h, idx) => {
+      const pub = ownPeerQueries[idx]?.data?.agent_public_key;
+      if (pub) {
+        const label = pinnedById.get(h.host_id)?.label ?? h.label;
+        out.push({ hostId: h.host_id, label, publicKey: pub });
+      }
+    });
+    return out;
+  }, [linkedOwnHosts, ownPeerQueries, pinnedById]);
 
   const localProjectNameByHostId = React.useMemo(() => {
     const map = new Map<string, string>();
@@ -393,6 +427,82 @@ export function SharedProjectHosts({
     }
   };
 
+  const handleToggleAgentSearch = async (
+    colleagueHost: ProjectHost,
+    currentlyEnabled: boolean,
+  ) => {
+    if (togglingPeerHostId || linkedOwnHosts.length === 0) return;
+    setTogglingPeerHostId(colleagueHost.host_id);
+    try {
+      // Pin the colleague host key the browser already verified and saved in
+      // sharedHosts rather than trusting a fresh server-supplied descriptor.
+      const saved = sharedById.get(colleagueHost.host_id);
+      if (!saved) {
+        throw new Error(
+          "Connect to this colleague host in your browser before enabling agent search.",
+        );
+      }
+      const verifiedDescriptor = `${DESCRIPTOR_PREFIX}${saved.key}`;
+      const parsed = await parseDescriptor(verifiedDescriptor);
+      if (parsed.id !== colleagueHost.host_id) {
+        throw new Error(
+          "Saved host key does not match the linked host ID. Refusing to pin.",
+        );
+      }
+      const cleanLabel =
+        colleagueHost.label.trim().slice(0, 64) || colleagueHost.host_id;
+      const updated: string[] = [];
+      const failed: string[] = [];
+      for (const own of linkedOwnHosts) {
+        const ownLabel = pinnedById.get(own.host_id)?.label ?? own.label;
+        try {
+          if (currentlyEnabled) {
+            await privateProjects.removePeer(
+              own.host_id,
+              project.id,
+              colleagueHost.host_id,
+            );
+          } else {
+            await privateProjects.addPeer(
+              own.host_id,
+              project.id,
+              verifiedDescriptor,
+              cleanLabel,
+            );
+          }
+          updated.push(ownLabel);
+          await queryClient.invalidateQueries({
+            queryKey: ["private", own.host_id, "project-peers", project.id],
+          });
+        } catch (err) {
+          failed.push(`${ownLabel}: ${(err as Error).message}`);
+        }
+      }
+      if (failed.length > 0) {
+        toast(
+          updated.length > 0
+            ? `Updated ${updated.join(", ")}, but failed on ${failed.join("; ")}.`
+            : `Could not update agent search: ${failed.join("; ")}`,
+          "error",
+        );
+      } else {
+        toast(
+          currentlyEnabled
+            ? `Disabled MCP agent search for ${colleagueHost.label}.`
+            : `Enabled MCP agent search for ${colleagueHost.label}. Confirm the 6-word agent safety code shown below with ${colleagueHost.owner_email}.`,
+          "default",
+        );
+      }
+    } catch (err) {
+      toast(
+        `Could not update agent search: ${(err as Error).message}`,
+        "error",
+      );
+    } finally {
+      setTogglingPeerHostId(null);
+    }
+  };
+
   const handleStartSession = async (hostId: string) => {
     if (startingHostId) return;
     setStartingHostId(hostId);
@@ -628,10 +738,19 @@ export function SharedProjectHosts({
                     err.message,
                   )));
 
+            const savedColleague = sharedById.get(host.host_id);
+            const agentSearchEnabled =
+              linkedOwnHosts.length > 0 &&
+              linkedOwnHosts.some((own) =>
+                pinnedPeerIdsByOwnHost.get(own.host_id)?.has(host.host_id),
+              );
+
             return (
               <ColleagueHostRow
                 key={host.host_id}
                 host={host}
+                pinnedHostKey={savedColleague?.key ?? null}
+                ownAgentKeys={ownAgentKeys}
                 connected={connected}
                 granted={granted}
                 isLoading={!!probeQ?.isLoading}
@@ -644,10 +763,18 @@ export function SharedProjectHosts({
                 }
                 browserPubRaw={browserKeyQuery.data?.publicRaw ?? null}
                 canUnlink={isOwner}
+                canToggleAgentSearch={
+                  connected && granted && linkedOwnHosts.length > 0
+                }
+                agentSearchEnabled={agentSearchEnabled}
+                togglingAgentSearch={togglingPeerHostId === host.host_id}
                 connecting={connectingHostId === host.host_id}
                 unlinking={unlinkingHostId === host.host_id}
                 unlocking={unlockingHostId === host.host_id}
                 onConnect={() => void handleConnectColleagueHost(host)}
+                onToggleAgentSearch={() =>
+                  void handleToggleAgentSearch(host, agentSearchEnabled)
+                }
                 onUnlock={() => {
                   setUnlockingHostId(host.host_id);
                   void unlockAgain(host.host_id)
@@ -686,6 +813,8 @@ export function SharedProjectHosts({
 
 function ColleagueHostRow({
   host,
+  pinnedHostKey,
+  ownAgentKeys,
   connected,
   granted,
   isLoading,
@@ -694,15 +823,21 @@ function ColleagueHostRow({
   errorMessage,
   browserPubRaw,
   canUnlink,
+  canToggleAgentSearch,
+  agentSearchEnabled,
+  togglingAgentSearch,
   connecting,
   unlinking,
   unlocking,
   onConnect,
+  onToggleAgentSearch,
   onUnlock,
   onRetry,
   onUnlink,
 }: {
   host: ProjectHost;
+  pinnedHostKey: string | null;
+  ownAgentKeys: Array<{ hostId: string; label: string; publicKey: string }>;
   connected: boolean;
   granted: boolean;
   isLoading: boolean;
@@ -711,10 +846,14 @@ function ColleagueHostRow({
   errorMessage: string | null;
   browserPubRaw: Uint8Array | null;
   canUnlink: boolean;
+  canToggleAgentSearch: boolean;
+  agentSearchEnabled: boolean;
+  togglingAgentSearch: boolean;
   connecting: boolean;
   unlinking: boolean;
   unlocking: boolean;
   onConnect: () => void;
+  onToggleAgentSearch: () => void;
   onUnlock: () => void;
   onRetry: () => void;
   onUnlink: () => void;
@@ -733,6 +872,28 @@ function ColleagueHostRow({
     staleTime: Infinity,
   });
 
+  const agentCodesQuery = useQuery({
+    queryKey: [
+      "shared-project-agent-codes",
+      pinnedHostKey,
+      ownAgentKeys.map((k) => `${k.hostId}:${k.publicKey}`).join(","),
+    ],
+    queryFn: async () => {
+      if (!pinnedHostKey) return [];
+      const rows = await Promise.all(
+        ownAgentKeys.map(async (k) => ({
+          hostId: k.hostId,
+          label: k.label,
+          code: await shareCode(pinnedHostKey, k.publicKey),
+        })),
+      );
+      return rows;
+    },
+    enabled:
+      agentSearchEnabled && !!pinnedHostKey && ownAgentKeys.length > 0,
+    staleTime: Infinity,
+  });
+
   return (
     <li className="space-y-2 rounded-lg border border-border/70 bg-background/40 px-3 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -747,10 +908,28 @@ function ColleagueHostRow({
                 Connected
               </Badge>
             )}
+            {agentSearchEnabled && (
+              <Badge variant="outline">Agent search on</Badge>
+            )}
             {connected && offline && <Badge variant="outline">Offline</Badge>}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          {canToggleAgentSearch && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={togglingAgentSearch}
+              onClick={onToggleAgentSearch}
+            >
+              {togglingAgentSearch
+                ? "Updating…"
+                : agentSearchEnabled
+                  ? "Disable agent search"
+                  : "Enable agent search"}
+            </Button>
+          )}
           {!connected ? (
             <Button
               type="button"
@@ -814,6 +993,38 @@ function ColleagueHostRow({
           )}
         </div>
       )}
+      {agentSearchEnabled &&
+        agentCodesQuery.data &&
+        agentCodesQuery.data.length > 0 && (
+          <div
+            className="rounded-md border border-border/60 bg-background/60 px-2.5 py-2 text-xs text-muted-foreground"
+            data-testid={`colleague-agent-code-${host.host_id}`}
+          >
+            <p>
+              To let your coding agents search{" "}
+              <span className="font-medium text-foreground">{host.label}</span>{" "}
+              (read-only), ask{" "}
+              <span className="font-medium text-foreground">
+                {host.owner_email}
+              </span>{" "}
+              to approve your machine’s coding agent key in their Share dialog
+              and confirm this 6-word safety code:
+            </p>
+            <div className="mt-1.5 space-y-1">
+              {agentCodesQuery.data.map((row) => (
+                <div
+                  key={row.hostId}
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <span className="text-muted-foreground">{row.label}:</span>
+                  <span className="font-mono font-semibold text-foreground">
+                    {row.code}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
     </li>
   );
 }

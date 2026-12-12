@@ -17,6 +17,7 @@ import {
   hasScopedCap,
   hostedShareOrigin,
   hostShareProblem,
+  newestEd25519Keys,
   newestEs256Keys,
   projectGrantScope,
   SHARE_EMAIL_RE,
@@ -245,12 +246,14 @@ export function ProjectShareDialog({
         const exact =
           users.find((u) => u.email.toLowerCase() === email) ?? null;
         setDirectoryByEmail((prev) => ({ ...prev, [email]: exact }));
-        const es256 = exact ? newestEs256Keys(exact.keys) : [];
-        if (es256.length > 0) {
+        const allKeys = exact
+          ? [...newestEs256Keys(exact.keys), ...newestEd25519Keys(exact.keys)]
+          : [];
+        if (allKeys.length > 0) {
           setSelectedKeyByEmail((prev) =>
-            prev[email] && es256.some((k) => k.kid === prev[email])
+            prev[email] && allKeys.some((k) => k.kid === prev[email])
               ? prev
-              : { ...prev, [email]: es256[0].kid },
+              : { ...prev, [email]: allKeys[0].kid },
           );
         }
       } catch (err) {
@@ -284,7 +287,10 @@ export function ProjectShareDialog({
     for (const email of draftPeople) {
       const entry = directoryByEmail[email];
       if (!entry) continue;
-      for (const k of newestEs256Keys(entry.keys)) {
+      for (const k of [
+        ...newestEs256Keys(entry.keys),
+        ...newestEd25519Keys(entry.keys),
+      ]) {
         if (!codesByKid[k.kid]) keysToCompute.push(k);
       }
     }
@@ -324,9 +330,12 @@ export function ProjectShareDialog({
     );
     if (preloaded) {
       setDirectoryByEmail((prev) => ({ ...prev, [email]: preloaded }));
-      const es256 = newestEs256Keys(preloaded.keys);
-      if (es256.length > 0) {
-        setSelectedKeyByEmail((prev) => ({ ...prev, [email]: es256[0].kid }));
+      const allKeys = [
+        ...newestEs256Keys(preloaded.keys),
+        ...newestEd25519Keys(preloaded.keys),
+      ];
+      if (allKeys.length > 0) {
+        setSelectedKeyByEmail((prev) => ({ ...prev, [email]: allKeys[0].kid }));
       }
     } else {
       void lookupDirectoryUser(email);
@@ -351,7 +360,11 @@ export function ProjectShareDialog({
   const mismatchedDirCreds = (email: string): AccessCredential[] => {
     const dir = directoryByEmail[email];
     if (!dir) return [];
-    const dirKids = new Set(newestEs256Keys(dir.keys).map((k) => k.kid));
+    const dirKids = new Set(
+      [...newestEs256Keys(dir.keys), ...newestEd25519Keys(dir.keys)].map(
+        (k) => k.kid,
+      ),
+    );
     return activeAgentCreds.filter(
       (c) => dirKids.has(c.kid) && credentialEmail(c.label) !== email,
     );
@@ -471,9 +484,11 @@ export function ProjectShareDialog({
     setNotice(null);
     setTrustingEmail(email);
     try {
+      const isMachineAgent = key.alg === "ed25519";
       const label = buildTrustLabel(email, key.label, existingAgentLabels);
-      const grants =
-        level === "write"
+      const grants = isMachineAgent
+        ? [`history.read:${scope}`]
+        : level === "write"
           ? [`history.read:${scope}`, `session.write:${scope}`]
           : [`history.read:${scope}`, "ceiling:session.write"];
       await hostControl.trustPublishedBrowser(hostId, {
@@ -482,12 +497,15 @@ export function ProjectShareDialog({
         label,
         grants,
         kind: "agent",
+        ...(isMachineAgent ? { alg: "ed25519" as const } : {}),
         compared: true,
       });
       await refreshAccess();
       removeDraftPerson(email);
       setNotice(
-        `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
+        isMachineAgent
+          ? `Trusted ${email}’s coding agent key (MCP read-only) for this project.`
+          : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
       );
     } catch (err) {
       setProblem(hostShareProblem(err));
@@ -532,17 +550,20 @@ export function ProjectShareDialog({
       const email = u.email.toLowerCase();
       if (email === ownEmail) continue;
       const existing = out.find((item) => item.email === email);
+      const hasAnyKey =
+        newestEs256Keys(u.keys).length > 0 ||
+        newestEd25519Keys(u.keys).length > 0;
       if (existing) {
         existing.displayName = u.display_name ?? existing.displayName;
         existing.dirUser = u;
-        existing.hasKeys = newestEs256Keys(u.keys).length > 0;
+        existing.hasKeys = hasAnyKey;
       } else {
         seen.add(email);
         out.push({
           email,
           displayName: u.display_name ?? null,
           trusted: false,
-          hasKeys: newestEs256Keys(u.keys).length > 0,
+          hasKeys: hasAnyKey,
           dirUser: u,
         });
       }
@@ -679,7 +700,12 @@ export function ProjectShareDialog({
                 const dir = directoryByEmail[email];
                 const isLookingUp = !!loadingEmail[email];
                 const lookupErr = lookupErrorByEmail[email];
-                const dirKeys = dir ? newestEs256Keys(dir.keys) : [];
+                const dirKeys = dir
+                  ? [
+                      ...newestEs256Keys(dir.keys),
+                      ...newestEd25519Keys(dir.keys),
+                    ]
+                  : [];
                 const trustedKids = new Set(trusted.map((c) => c.kid));
                 const untrustedKeys = dirKeys.filter(
                   (k) => !trustedKids.has(k.kid),
@@ -713,6 +739,7 @@ export function ProjectShareDialog({
                       </div>
 
                       {trusted.map((cred) => {
+                        const isMachineAgent = cred.alg === "ed25519";
                         const alreadyOnProject =
                           hasScopedCap(cred, scope, "history.read") ||
                           hasScopedCap(cred, scope, "session.write");
@@ -723,6 +750,11 @@ export function ProjectShareDialog({
                           >
                             <span className="truncate text-xs text-foreground">
                               {cred.label}
+                              {isMachineAgent && (
+                                <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  MCP agent · Read-only
+                                </span>
+                              )}
                             </span>
                             {alreadyOnProject ? (
                               <span className="text-xs text-muted-foreground">
@@ -730,40 +762,42 @@ export function ProjectShareDialog({
                               </span>
                             ) : (
                               <div className="flex items-center gap-1.5">
-                                <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
-                                  <button
-                                    type="button"
-                                    className={`rounded px-2 py-0.5 ${
-                                      level === "read"
-                                        ? "bg-accent font-medium text-foreground"
-                                        : "text-muted-foreground"
-                                    }`}
-                                    onClick={() =>
-                                      setDraftLevelByEmail((prev) => ({
-                                        ...prev,
-                                        [email]: "read",
-                                      }))
-                                    }
-                                  >
-                                    Private read
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={`rounded px-2 py-0.5 ${
-                                      level === "write"
-                                        ? "bg-accent font-medium text-foreground"
-                                        : "text-muted-foreground"
-                                    }`}
-                                    onClick={() =>
-                                      setDraftLevelByEmail((prev) => ({
-                                        ...prev,
-                                        [email]: "write",
-                                      }))
-                                    }
-                                  >
-                                    Can type
-                                  </button>
-                                </div>
+                                {!isMachineAgent && (
+                                  <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
+                                    <button
+                                      type="button"
+                                      className={`rounded px-2 py-0.5 ${
+                                        level === "read"
+                                          ? "bg-accent font-medium text-foreground"
+                                          : "text-muted-foreground"
+                                      }`}
+                                      onClick={() =>
+                                        setDraftLevelByEmail((prev) => ({
+                                          ...prev,
+                                          [email]: "read",
+                                        }))
+                                      }
+                                    >
+                                      Private read
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`rounded px-2 py-0.5 ${
+                                        level === "write"
+                                          ? "bg-accent font-medium text-foreground"
+                                          : "text-muted-foreground"
+                                      }`}
+                                      onClick={() =>
+                                        setDraftLevelByEmail((prev) => ({
+                                          ...prev,
+                                          [email]: "write",
+                                        }))
+                                      }
+                                    >
+                                      Can type
+                                    </button>
+                                  </div>
+                                )}
                                 <Button
                                   type="button"
                                   size="sm"
@@ -771,7 +805,7 @@ export function ProjectShareDialog({
                                   onClick={() =>
                                     void grantProjectAccess(
                                       cred.kid,
-                                      level,
+                                      isMachineAgent ? "read" : level,
                                       email,
                                     )
                                   }
@@ -797,7 +831,7 @@ export function ProjectShareDialog({
                           void lookupDirectoryUser(email);
                         }}
                       >
-                        Trust another browser for {email}
+                        Trust another browser or coding agent for {email}
                       </button>
                     </div>
                   );
@@ -899,7 +933,7 @@ export function ProjectShareDialog({
                               htmlFor={`project-browser-key-${email}`}
                               className="text-xs text-muted-foreground"
                             >
-                              Browser
+                              Device or coding agent
                             </label>
                             <select
                               id={`project-browser-key-${email}`}
@@ -914,7 +948,9 @@ export function ProjectShareDialog({
                             >
                               {candidateKeys.map((k) => (
                                 <option key={k.kid} value={k.kid}>
-                                  {k.label}
+                                  {k.alg === "ed25519"
+                                    ? `${k.label} (Coding agent · MCP read-only)`
+                                    : `${k.label} (Browser)`}
                                 </option>
                               ))}
                             </select>
@@ -932,56 +968,68 @@ export function ProjectShareDialog({
                             {code ?? "Computing code…"}
                           </div>
                           <p className="mt-1 text-xs text-muted-foreground">
-                            Ask {email} to confirm these 6 words match on their
-                            screen. You only do this once for this browser.
+                            {chosenKey.alg === "ed25519"
+                              ? `Ask ${email} to confirm these 6 words match on their project page (Connected machines → Agent search). Coding agents only get read-only MCP search for sessions in this project.`
+                              : `Ask ${email} to confirm these 6 words match on their screen. You only do this once for this browser.`}
                           </p>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs text-muted-foreground">
-                            Project access
-                          </span>
-                          <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
-                            <button
-                              type="button"
-                              className={`rounded px-2 py-0.5 ${
-                                level === "read"
-                                  ? "bg-accent font-medium text-foreground"
-                                  : "text-muted-foreground"
-                              }`}
-                              onClick={() =>
-                                setDraftLevelByEmail((prev) => ({
-                                  ...prev,
-                                  [email]: "read",
-                                }))
-                              }
-                            >
-                              Private read
-                            </button>
-                            <button
-                              type="button"
-                              className={`rounded px-2 py-0.5 ${
-                                level === "write"
-                                  ? "bg-accent font-medium text-foreground"
-                                  : "text-muted-foreground"
-                              }`}
-                              onClick={() =>
-                                setDraftLevelByEmail((prev) => ({
-                                  ...prev,
-                                  [email]: "write",
-                                }))
-                              }
-                            >
-                              Can type
-                            </button>
+                        {chosenKey.alg === "ed25519" ? (
+                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span>Project access</span>
+                            <span className="rounded bg-muted px-2 py-0.5 font-medium text-foreground">
+                              MCP read-only
+                            </span>
                           </div>
-                        </div>
-                        {level === "write" && (
-                          <p className="text-xs text-muted-foreground">
-                            Can type lets {email} type into any current or
-                            future session in this project (including triggering
-                            agent commands).
-                          </p>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs text-muted-foreground">
+                                Project access
+                              </span>
+                              <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
+                                <button
+                                  type="button"
+                                  className={`rounded px-2 py-0.5 ${
+                                    level === "read"
+                                      ? "bg-accent font-medium text-foreground"
+                                      : "text-muted-foreground"
+                                  }`}
+                                  onClick={() =>
+                                    setDraftLevelByEmail((prev) => ({
+                                      ...prev,
+                                      [email]: "read",
+                                    }))
+                                  }
+                                >
+                                  Private read
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`rounded px-2 py-0.5 ${
+                                    level === "write"
+                                      ? "bg-accent font-medium text-foreground"
+                                      : "text-muted-foreground"
+                                  }`}
+                                  onClick={() =>
+                                    setDraftLevelByEmail((prev) => ({
+                                      ...prev,
+                                      [email]: "write",
+                                    }))
+                                  }
+                                >
+                                  Can type
+                                </button>
+                              </div>
+                            </div>
+                            {level === "write" && (
+                              <p className="text-xs text-muted-foreground">
+                                Can type lets {email} type into any current or
+                                future session in this project (including
+                                triggering agent commands).
+                              </p>
+                            )}
+                          </>
                         )}
 
                         <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
@@ -1063,7 +1111,10 @@ export function ProjectShareDialog({
             ) : (
               <ul className="space-y-1.5" data-testid="project-access-list">
                 {projectCreds.map((cred) => {
-                  const canWrite = hasScopedCap(cred, scope, "session.write");
+                  const isMachineAgent = cred.alg === "ed25519";
+                  const canWrite =
+                    !isMachineAgent &&
+                    hasScopedCap(cred, scope, "session.write");
                   const busyCred = updatingKid === cred.kid;
                   return (
                     <li
@@ -1074,39 +1125,46 @@ export function ProjectShareDialog({
                         {cred.label}
                       </span>
                       <div className="flex items-center gap-1.5">
-                        <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
-                          <button
-                            type="button"
-                            disabled={busyCred}
-                            aria-pressed={!canWrite}
-                            className={`rounded px-2 py-0.5 ${
-                              !canWrite
-                                ? "bg-accent font-medium text-foreground"
-                                : "text-muted-foreground"
-                            }`}
-                            onClick={() =>
-                              canWrite && void setProjectCredLevel(cred, "read")
-                            }
-                          >
-                            Private read
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyCred}
-                            aria-pressed={canWrite}
-                            className={`rounded px-2 py-0.5 ${
-                              canWrite
-                                ? "bg-accent font-medium text-foreground"
-                                : "text-muted-foreground"
-                            }`}
-                            onClick={() =>
-                              !canWrite &&
-                              void setProjectCredLevel(cred, "write")
-                            }
-                          >
-                            Can type
-                          </button>
-                        </div>
+                        {isMachineAgent ? (
+                          <span className="rounded-md border border-border bg-muted/60 px-2 py-1 text-xs font-medium text-muted-foreground">
+                            MCP agent · Read-only
+                          </span>
+                        ) : (
+                          <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
+                            <button
+                              type="button"
+                              disabled={busyCred}
+                              aria-pressed={!canWrite}
+                              className={`rounded px-2 py-0.5 ${
+                                !canWrite
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground"
+                              }`}
+                              onClick={() =>
+                                canWrite &&
+                                void setProjectCredLevel(cred, "read")
+                              }
+                            >
+                              Private read
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyCred}
+                              aria-pressed={canWrite}
+                              className={`rounded px-2 py-0.5 ${
+                                canWrite
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground"
+                              }`}
+                              onClick={() =>
+                                !canWrite &&
+                                void setProjectCredLevel(cred, "write")
+                              }
+                            >
+                              Can type
+                            </button>
+                          </div>
+                        )}
                         <Button
                           type="button"
                           size="sm"

@@ -4,7 +4,7 @@ use base64::{
     Engine,
 };
 use conversations_server::{build_router, AppState, Config, Repository, SqliteRepo};
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -164,5 +164,93 @@ async fn publication_requires_possession_owner_and_fresh_challenge() {
         .status(),
         400
     );
+
+    // Ed25519 machine agent key publication works alongside ES256 browser keys,
+    // and concurrent challenges for the same user do not clobber each other.
+    let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed_pair = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).unwrap();
+    let ed_public = STANDARD.encode(ed_pair.public_key().as_ref());
+
+    // Wrong key length for ed25519 is rejected.
+    assert_eq!(
+        http.post(format!("{base}/api/user-keys/challenge"))
+            .header("x-demo-user", "alice@example.com")
+            .json(&json!({"public_key": public, "label": "Mac (agent)", "alg": "ed25519"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // Start two challenges concurrently (e.g. browser + host daemon).
+    let c_es256: Value = begin().send().await.unwrap().json().await.unwrap();
+    let c_ed25519: Value = http
+        .post(format!("{base}/api/user-keys/challenge"))
+        .header("x-demo-user", "alice@example.com")
+        .json(&json!({"public_key": ed_public, "label": "Alice MacBook (agent)", "alg": "ed25519"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(c_ed25519["payload"]
+        .as_str()
+        .unwrap()
+        .contains("publish_agent_key"));
+
+    let ed_bytes = format!(
+        "conversations-browser-key/v1\n{}",
+        c_ed25519["payload"].as_str().unwrap()
+    );
+    let ed_sig = URL_SAFE_NO_PAD.encode(ed_pair.sign(ed_bytes.as_bytes()).as_ref());
+    assert_eq!(
+        publish(
+            "alice@example.com",
+            &json!({"challenge": c_ed25519["challenge"], "signature": ed_sig})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    // Earlier concurrent ES256 challenge is still valid.
+    let es_bytes = format!(
+        "conversations-browser-key/v1\n{}",
+        c_es256["payload"].as_str().unwrap()
+    );
+    let es_sig = URL_SAFE_NO_PAD.encode(pair.sign(&rng, es_bytes.as_bytes()).unwrap().as_ref());
+    assert_eq!(
+        publish(
+            "alice@example.com",
+            &json!({"challenge": c_es256["challenge"], "signature": es_sig})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    let dir_after: Value = http
+        .get(format!("{base}/api/user-keys?q=Alice"))
+        .header("x-demo-user", "bob@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let keys = dir_after["users"][0]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys
+        .iter()
+        .any(|k| k["alg"] == "ed25519" && k["public_key"] == ed_public));
+    assert!(keys
+        .iter()
+        .any(|k| k["alg"] == "es256" && k["public_key"] == public));
+
     task.abort();
 }

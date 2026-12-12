@@ -1002,12 +1002,17 @@ struct BrowserTrustApproval {
 
 fn browser_trust_grants(
     request: &super::envelope::BrowserTrust,
-) -> Result<(Kind, Vec<u8>, Vec<Grant>)> {
+) -> Result<(Kind, Alg, Vec<u8>, Vec<Grant>)> {
     use super::envelope::Cap;
+    let alg = match request.alg.as_deref() {
+        None | Some("es256") => Alg::Es256,
+        Some("ed25519") => Alg::Ed25519,
+        Some(_) => bail!("unsupported credential algorithm"),
+    };
     let public = STANDARD.decode(&request.public_key)?;
     ensure!(
-        request.compared && Alg::Es256.valid_public_key(&public) && key_id(&public) == request.kid,
-        "compare the exact browser key fingerprint before approving"
+        request.compared && alg.valid_public_key(&public) && key_id(&public) == request.kid,
+        "compare the exact key fingerprint before approving"
     );
     ensure!(
         (1..=4).contains(&request.grants.len()),
@@ -1018,6 +1023,10 @@ fn browser_trust_grants(
         Some("agent") => Kind::Agent,
         Some(_) => bail!("unsupported credential kind"),
     };
+    ensure!(
+        alg != Alg::Ed25519 || kind == Kind::Agent,
+        "machine agent keys may only be enrolled as colleague agent credentials"
+    );
     let grants = match kind {
         Kind::Owner => request
             .grants
@@ -1042,16 +1051,30 @@ fn browser_trust_grants(
             .iter()
             .map(|name| {
                 let grant = Grant::parse(name)?;
-                ensure!(
-                    matches!(grant.cap, Cap::HistoryRead | Cap::SessionWrite),
-                    "colleague browser keys may only hold history.read or session.write"
-                );
+                if alg == Alg::Ed25519 {
+                    ensure!(
+                        grant.cap == Cap::HistoryRead
+                            && !grant.ceiling_only
+                            && grant
+                                .session
+                                .as_deref()
+                                .is_some_and(|s| {
+                                    super::envelope::parse_project_grant_scope(s).is_some()
+                                }),
+                        "colleague machine agent keys may only hold project-scoped read-only history.read permissions"
+                    );
+                } else {
+                    ensure!(
+                        matches!(grant.cap, Cap::HistoryRead | Cap::SessionWrite),
+                        "colleague browser keys may only hold history.read or session.write"
+                    );
+                }
                 Ok(grant)
             })
             .collect::<Result<Vec<_>>>()?,
     };
     validate_enrollment(kind, &request.label, &grants)?;
-    Ok((kind, public, grants))
+    Ok((kind, alg, public, grants))
 }
 
 pub(in crate::commands::local_host) fn browser_trust(
@@ -1092,7 +1115,7 @@ pub(in crate::commands::local_host) fn browser_trust(
     .map_err(|_| anyhow::anyhow!("remote browser approvals are not enabled on this key"))?;
     match &op.op {
         Operation::BrowserTrustStart(request) => {
-            let (_, _, grants) = browser_trust_grants(request)?;
+            let (_, _, _, grants) = browser_trust_grants(request)?;
             {
                 let tx = store
                     .conn
@@ -1168,7 +1191,7 @@ pub(in crate::commands::local_host) fn browser_trust(
                 parent.as_ref().is_none_or(|parent| parent == &approver),
                 "approval must use the delegated passkey"
             );
-            let (kind, public, grants) = browser_trust_grants(&approval.request)?;
+            let (kind, alg, public, grants) = browser_trust_grants(&approval.request)?;
             let tx = store
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1210,7 +1233,7 @@ pub(in crate::commands::local_host) fn browser_trust(
             let kid = Store::insert_credential(
                 &tx,
                 kind,
-                Alg::Es256,
+                alg,
                 &public,
                 &approval.request.label,
                 &grants,

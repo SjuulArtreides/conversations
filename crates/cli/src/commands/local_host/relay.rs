@@ -117,6 +117,10 @@ pub(super) async fn consume(host: &Arc<Host>, host_id: &str) -> Result<()> {
                 {
                     *reply_token.lock().unwrap() = token;
                 }
+                let host = host.clone();
+                tokio::spawn(async move {
+                    let _ = publish_agent_key(&host).await;
+                });
                 continue;
             }
             if data.contains(r#""superseded""#) {
@@ -148,6 +152,107 @@ pub(super) async fn consume(host: &Arc<Host>, host_id: &str) -> Result<()> {
         }
     }
     anyhow::bail!("host relay stream ended")
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentKeyPublicationStatement {
+    v: u8,
+    purpose: String,
+    user_email: String,
+    alg: String,
+    public_key: String,
+    kid: String,
+    label: String,
+    challenge: String,
+    #[allow(dead_code)]
+    expires_at: i64,
+}
+
+static PUBLISHED_AGENT_KEYS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Best-effort publication of this host's public Ed25519 agent key to
+/// `/api/user-keys` so teammates can discover and approve it in the web Share
+/// dialog without CLI commands. Publication never grants authority on any host.
+async fn publish_agent_key(host: &Host) -> Result<()> {
+    let dir = host.dir.clone();
+    let (public_key, expected_kid, label) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (public_key, kid) = crate::commands::local_host::agent_link::agent_public(&dir)?;
+        let raw_name = crate::commands::local_host::machines::machine_name();
+        let label: String = format!("{raw_name} (agent)").chars().take(80).collect();
+        Ok((public_key, kid, label))
+    })
+    .await??;
+    let cache_key = (host.server.clone(), expected_kid.clone());
+    if PUBLISHED_AGENT_KEYS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .contains(&cache_key)
+    {
+        return Ok(());
+    }
+    let challenge_resp: serde_json::Value = host
+        .auth(
+            host.client
+                .post(format!("{}/api/user-keys/challenge", host.server)),
+        )
+        .json(&serde_json::json!({
+            "public_key": public_key,
+            "label": label,
+            "alg": "ed25519",
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let challenge = challenge_resp["challenge"]
+        .as_str()
+        .context("missing user-key challenge")?
+        .to_owned();
+    let payload = challenge_resp["payload"]
+        .as_str()
+        .context("missing user-key payload")?
+        .to_owned();
+    // Strictly deserialize and verify every field of the server-built statement
+    // before signing it with the host's long-lived agent key.
+    let parsed: AgentKeyPublicationStatement = serde_json::from_str(&payload)?;
+    ensure!(
+        parsed.v == 1
+            && parsed.purpose == "publish_agent_key"
+            && !parsed.user_email.trim().is_empty()
+            && parsed.alg == "ed25519"
+            && parsed.public_key == public_key
+            && parsed.kid == expected_kid
+            && parsed.label == label
+            && parsed.challenge == challenge,
+        "user-key publication statement did not match this host's agent key"
+    );
+    let dir = host.dir.clone();
+    let payload_for_sign = payload.clone();
+    let signature = tokio::task::spawn_blocking(move || {
+        crate::commands::local_host::agent_link::sign_user_key_publication(&dir, &payload_for_sign)
+    })
+    .await??;
+    host.auth(host.client.post(format!("{}/api/user-keys", host.server)))
+        .json(&serde_json::json!({
+            "challenge": challenge,
+            "signature": signature,
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?;
+    PUBLISHED_AGENT_KEYS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(cache_key);
+    Ok(())
 }
 
 async fn answer(

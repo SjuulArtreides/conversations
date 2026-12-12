@@ -536,7 +536,9 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                 <p className="text-xs text-muted-foreground">
                   {person.email} — directory name is not proof of identity.
                 </p>
-                {person.keys.map((key) => (
+                {person.keys
+                  .filter((key) => key.alg === "es256")
+                  .map((key) => (
                   <label
                     key={key.kid}
                     className="flex items-start gap-3 text-sm"

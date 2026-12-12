@@ -3424,7 +3424,9 @@ async fn execute_signed_operation(
         authz::envelope::Operation::ProjectCreate { .. }
         | authz::envelope::Operation::ProjectUpdate { .. }
         | authz::envelope::Operation::ProjectDelete { .. }
-        | authz::envelope::Operation::SessionProjectSet { .. } => {
+        | authz::envelope::Operation::SessionProjectSet { .. }
+        | authz::envelope::Operation::ProjectPeerAdd { .. }
+        | authz::envelope::Operation::ProjectPeerRemove { .. } => {
             let may_revoke = matches!(
                 op.op,
                 authz::envelope::Operation::ProjectDelete { .. }
@@ -3595,6 +3597,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList { .. }
         | authz::envelope::Operation::SharedProjectsList { .. }
+        | authz::envelope::Operation::ProjectPeerList { .. }
         | authz::envelope::Operation::AccessList { .. }
         | authz::envelope::Operation::LinearList { .. }
         | authz::envelope::Operation::SessionProjectGet { .. }

@@ -1406,6 +1406,7 @@ export const hostControl = {
       grants: string[];
       compared: boolean;
       kind?: "owner" | "agent";
+      alg?: "es256" | "ed25519";
     },
   ): Promise<{ kid: string }> {
     if (isLocalHost() && hostId === LOCAL_HOST_ID) {

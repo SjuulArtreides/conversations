@@ -44,6 +44,11 @@ struct Search {
 struct Begin {
     public_key: String,
     label: String,
+    #[serde(default)]
+    alg: Option<String>,
+}
+fn default_alg() -> String {
+    "es256".into()
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +56,8 @@ struct Statement {
     v: u8,
     purpose: String,
     user_email: String,
+    #[serde(default = "default_alg")]
+    alg: String,
     public_key: String,
     kid: String,
     label: String,
@@ -96,9 +103,18 @@ async fn begin(
     Json(input): Json<Begin>,
 ) -> Result<Json<Value>> {
     let email = owner(user)?;
+    let alg = match input.alg.as_deref() {
+        None | Some("es256") => "es256",
+        Some("ed25519") => "ed25519",
+        Some(_) => return Err(invalid()),
+    };
     let public = STANDARD.decode(&input.public_key).map_err(|_| invalid())?;
-    if public.len() != 65
-        || public[0] != 4
+    let valid_key = match alg {
+        "es256" => public.len() == 65 && public[0] == 4,
+        "ed25519" => public.len() == 32,
+        _ => false,
+    };
+    if !valid_key
         || input.label.trim().is_empty()
         || input.label.len() > 80
         || input.label.chars().any(char::is_control)
@@ -109,8 +125,13 @@ async fn begin(
     let expires_at = Utc::now().timestamp() + 300;
     let payload = serde_json::to_string(&Statement {
         v: 1,
-        purpose: "publish_browser_key".into(),
+        purpose: if alg == "ed25519" {
+            "publish_agent_key".into()
+        } else {
+            "publish_browser_key".into()
+        },
         user_email: email.clone(),
+        alg: alg.into(),
         public_key: STANDARD.encode(&public),
         kid: URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, &public).as_ref()),
         label: input.label.trim().into(),
@@ -147,12 +168,17 @@ async fn finish(
     let sig = URL_SAFE_NO_PAD
         .decode(&input.signature)
         .map_err(|_| invalid())?;
-    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &public)
+    let verifier: &'static dyn signature::VerificationAlgorithm = match statement.alg.as_str() {
+        "es256" => &signature::ECDSA_P256_SHA256_FIXED,
+        "ed25519" => &signature::ED25519,
+        _ => return Err(invalid()),
+    };
+    signature::UnparsedPublicKey::new(verifier, &public)
         .verify(format!("{DOMAIN}{}", c.payload).as_bytes(), &sig)
         .map_err(|_| invalid())?;
     let key = BrowserKey {
         kid: statement.kid,
-        alg: "es256".into(),
+        alg: statement.alg,
         public_key: statement.public_key,
         label: statement.label,
         created_at: Utc::now(),

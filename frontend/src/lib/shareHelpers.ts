@@ -87,6 +87,15 @@ export function newestEs256Keys(
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
+export function newestEd25519Keys(
+  keys: PublishedBrowserKey[],
+): PublishedBrowserKey[] {
+  return keys
+    .filter((k) => k.alg === "ed25519")
+    .slice()
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
 export function hasScopedCap(
   cred: AccessCredential,
   scope: string,

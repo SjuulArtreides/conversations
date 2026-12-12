@@ -534,13 +534,38 @@ pub(crate) async fn discover_sessions(
     }
 }
 
-/// Shared context for querying a paired machine's sessions within one project.
+/// Whether a remote project host is one of the owner's own paired machines or
+/// a colleague's host pinned locally for read-only MCP search in one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteProjectTarget {
+    pub(crate) host_id: String,
+    pub(crate) host_key: Vec<u8>,
+    pub(crate) label: String,
+    pub(crate) is_colleague: bool,
+}
+
+/// Shared context for querying a remote host's sessions within one project.
 pub(crate) struct PairedProjectContext<'a> {
     pub(crate) relay: &'a super::private_peer::Relay<'a>,
     pub(crate) dir: &'a Path,
-    pub(crate) machine: &'a PairedMachine,
+    pub(crate) target: &'a RemoteProjectTarget,
     pub(crate) source: &'a str,
     pub(crate) project_id: &'a str,
+}
+
+impl<'a> PairedProjectContext<'a> {
+    fn channel_auth(&self) -> super::private_peer::ChannelAuth<'a> {
+        if self.target.is_colleague {
+            super::private_peer::ChannelAuth::ProjectPeer {
+                source: self.source,
+                project_id: self.project_id,
+            }
+        } else {
+            super::private_peer::ChannelAuth::PairedMachine {
+                source: self.source,
+            }
+        }
+    }
 }
 
 /// Discover sessions belonging to `ctx.project_id` on an already-open private
@@ -558,7 +583,7 @@ async fn discover_project_sessions_on_channel(
     for _ in 0..MAX_PAGES {
         let prepared = super::agent_link::prepare_op(
             ctx.dir,
-            &ctx.machine.host_key,
+            &ctx.target.host_key,
             HOST_SCOPE,
             "sessions.list",
             json!({ "after": after, "limit": MAX_SESSION_PAGE, "projects": true }),
@@ -566,7 +591,7 @@ async fn discover_project_sessions_on_channel(
         )?;
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            channel.call(ctx.dir, &prepared, Some(ctx.source)),
+            channel.call(ctx.dir, &prepared, ctx.channel_auth()),
         )
         .await
         .context("paired machine did not answer within 10 seconds")??;
@@ -605,8 +630,8 @@ pub(crate) async fn discover_project_sessions(
     let mut channel = super::private_peer::PeerChannel::open(
         ctx.relay,
         ctx.dir,
-        &ctx.machine.host_id,
-        &ctx.machine.host_key,
+        &ctx.target.host_id,
+        &ctx.target.host_key,
         &transport,
     )
     .await?;
@@ -636,8 +661,8 @@ pub(crate) async fn read_paired_project_session(
     let mut channel = super::private_peer::PeerChannel::open(
         ctx.relay,
         ctx.dir,
-        &ctx.machine.host_id,
-        &ctx.machine.host_key,
+        &ctx.target.host_id,
+        &ctx.target.host_key,
         &transport,
     )
     .await?;
@@ -657,7 +682,7 @@ pub(crate) async fn read_paired_project_session(
                 } else {
                     let prepared = super::agent_link::prepare_op(
                         ctx.dir,
-                        &ctx.machine.host_key,
+                        &ctx.target.host_key,
                         session_id,
                         "history.get",
                         json!({
@@ -670,7 +695,7 @@ pub(crate) async fn read_paired_project_session(
                     )?;
                     let reply = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                        channel.call(ctx.dir, &prepared, ctx.channel_auth()),
                     )
                     .await
                     .context("paired machine did not answer within 10 seconds")??;
@@ -700,7 +725,7 @@ pub(crate) async fn read_paired_project_session(
                     );
                     let prepared = super::agent_link::prepare_op(
                         ctx.dir,
-                        &ctx.machine.host_key,
+                        &ctx.target.host_key,
                         session_id,
                         "history.get",
                         json!({
@@ -713,7 +738,7 @@ pub(crate) async fn read_paired_project_session(
                     )?;
                     let reply = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                        channel.call(ctx.dir, &prepared, ctx.channel_auth()),
                     )
                     .await
                     .context("paired machine did not answer within 10 seconds")??;
@@ -760,7 +785,7 @@ pub(crate) async fn read_paired_project_session(
                     .unwrap_or(MAX_HISTORY_PAGE);
             let prepared = super::agent_link::prepare_op(
                 ctx.dir,
-                &ctx.machine.host_key,
+                &ctx.target.host_key,
                 session_id,
                 "history.get",
                 json!({
@@ -773,7 +798,7 @@ pub(crate) async fn read_paired_project_session(
             )?;
             let reply = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                channel.call(ctx.dir, &prepared, ctx.channel_auth()),
             )
             .await
             .context("paired machine did not answer within 10 seconds")??;
@@ -874,8 +899,8 @@ pub(crate) async fn search_paired_project_sessions(
     let mut channel = super::private_peer::PeerChannel::open(
         ctx.relay,
         ctx.dir,
-        &ctx.machine.host_id,
-        &ctx.machine.host_key,
+        &ctx.target.host_id,
+        &ctx.target.host_key,
         &transport,
     )
     .await?;
@@ -913,7 +938,7 @@ pub(crate) async fn search_paired_project_sessions(
             let step_timeout = remaining.min(std::time::Duration::from_secs(10));
             let prepared = super::agent_link::prepare_op(
                 ctx.dir,
-                &ctx.machine.host_key,
+                &ctx.target.host_key,
                 &entry.id,
                 "history.search",
                 json!({ "session": entry.id, "query": query, "limit": per_session_limit }),
@@ -921,7 +946,7 @@ pub(crate) async fn search_paired_project_sessions(
             )?;
             let reply = tokio::time::timeout(
                 step_timeout,
-                channel.call(ctx.dir, &prepared, Some(ctx.source)),
+                channel.call(ctx.dir, &prepared, ctx.channel_auth()),
             )
             .await
             .context("paired machine search timed out")??;

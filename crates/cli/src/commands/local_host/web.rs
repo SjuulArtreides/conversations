@@ -818,13 +818,20 @@ struct Trust {
     grants: Vec<String>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    alg: Option<String>,
 }
 async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> Response {
+    let (alg, alg_str) = match input.alg.as_deref() {
+        None | Some("es256") => (Alg::Es256, "es256"),
+        Some("ed25519") => (Alg::Ed25519, "ed25519"),
+        Some(_) => return error(StatusCode::BAD_REQUEST, "Unsupported key algorithm."),
+    };
     let public = match STANDARD.decode(&input.public_key) {
         Ok(public) => public,
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid public key."),
     };
-    if !input.compared || !Alg::Es256.valid_public_key(&public) || key_id(&public) != input.kid {
+    if !input.compared || !alg.valid_public_key(&public) || key_id(&public) != input.kid {
         return error(
             StatusCode::BAD_REQUEST,
             "Compare this exact key's fingerprint with its owner before trusting it.",
@@ -835,6 +842,12 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
         Some("agent") => "agent",
         Some(_) => return error(StatusCode::BAD_REQUEST, "Unsupported credential kind."),
     };
+    if alg == Alg::Ed25519 && kind != "agent" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Machine agent keys may only be trusted as colleague agent credentials.",
+        );
+    }
     if kind == "owner" {
         if input.grants.is_empty()
             || input
@@ -859,10 +872,24 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
         let Ok(grants) = parsed else {
             return error(
                 StatusCode::BAD_REQUEST,
-                "Colleague browser keys need explicit session or ceiling permissions.",
+                "Colleague keys need explicit session, project, or ceiling permissions.",
             );
         };
-        if grants.iter().any(|g| {
+        if alg == Alg::Ed25519 {
+            if grants.iter().any(|g| {
+                g.cap != authz::envelope::Cap::HistoryRead
+                    || g.ceiling_only
+                    || g.session
+                        .as_deref()
+                        .and_then(authz::envelope::parse_project_grant_scope)
+                        .is_none()
+            }) {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Colleague machine agent keys may only hold project-scoped read-only history.read permissions.",
+                );
+            }
+        } else if grants.iter().any(|g| {
             !matches!(
                 g.cap,
                 authz::envelope::Cap::HistoryRead | authz::envelope::Cap::SessionWrite
@@ -874,7 +901,7 @@ async fn trust(State(state): State<Arc<WebState>>, Json(input): Json<Trust>) -> 
             );
         }
     }
-    match authz::enroll_from_cli(&state.dir, kind, "es256", &input.public_key, &input.label, &input.grants) {
+    match authz::enroll_from_cli(&state.dir, kind, alg_str, &input.public_key, &input.label, &input.grants) {
         Ok((kid,_)) => {
             Json(json!({"kid":kid})).into_response()
         }
@@ -1848,6 +1875,100 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["added"], json!(Vec::<String>::new()));
+    }
+
+    #[tokio::test]
+    async fn ed25519_trust_only_allows_project_scoped_read_only_agent() {
+        let f = fixture().await;
+        let cookie = cookie(&f).await;
+        let client = reqwest::Client::new();
+        let pub_bytes = [7u8; 32];
+        let pub_b64 = STANDARD.encode(pub_bytes);
+        let kid = key_id(&pub_bytes);
+        let project_id = "11111111-2222-4333-8444-555555555555";
+        let mut projects = super::super::projects::Projects::open(&f.state.dir).unwrap();
+        projects
+            .create_with_id(Some(project_id), "Alpha", None, None)
+            .unwrap();
+
+        let post_trust = |body: Value| {
+            client
+                .post(format!("{}/api/trust", f.base))
+                .header("Origin", &f.base)
+                .header("Cookie", &cookie)
+                .json(&body)
+        };
+
+        // Owner kind with ed25519 is refused.
+        assert_eq!(
+            post_trust(json!({
+                "kid": kid,
+                "public_key": pub_b64,
+                "label": "bob@acme.dev",
+                "compared": true,
+                "kind": "owner",
+                "alg": "ed25519",
+                "grants": ["history.read"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            400
+        );
+
+        // session.write with ed25519 agent is refused.
+        assert_eq!(
+            post_trust(json!({
+                "kid": kid,
+                "public_key": pub_b64,
+                "label": "bob@acme.dev",
+                "compared": true,
+                "kind": "agent",
+                "alg": "ed25519",
+                "grants": [format!("history.read:project:{project_id}"), format!("session.write:project:{project_id}")],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            400
+        );
+
+        // Non-project session scope with ed25519 agent is refused.
+        assert_eq!(
+            post_trust(json!({
+                "kid": kid,
+                "public_key": pub_b64,
+                "label": "bob@acme.dev",
+                "compared": true,
+                "kind": "agent",
+                "alg": "ed25519",
+                "grants": ["history.read:22222222-2222-4222-8222-222222222222"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            400
+        );
+
+        // Valid project-scoped read-only ed25519 agent succeeds.
+        let ok = post_trust(json!({
+            "kid": kid,
+            "public_key": pub_b64,
+            "label": "bob@acme.dev",
+            "compared": true,
+            "kind": "agent",
+            "alg": "ed25519",
+            "grants": [format!("history.read:project:{project_id}")],
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), 200);
+        let resp: Value = ok.json().await.unwrap();
+        assert_eq!(resp["kid"], kid);
     }
 
     #[tokio::test]

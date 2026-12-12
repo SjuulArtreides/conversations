@@ -4262,6 +4262,274 @@ async fn paired_machine_mcp_project_discovery_read_and_search() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn colleague_project_peer_mcp_discovery_read_search_and_revocation() {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    // Bob runs Host A, Alice runs Host B — they are NOT paired machines.
+    let mut bob = NativeHost::new(&temp.path().join("bob"), &central.url, transport.clone());
+    let mut alice = NativeHost::new(&temp.path().join("alice"), &central.url, transport);
+    bob.start().await;
+    alice.start().await;
+    bob.start_session(S).await;
+    alice.start_session(T).await;
+    alice.start_session(U).await;
+
+    let p1 = "eeeeeeee-1111-4111-8111-111111111111";
+    let p2 = "ffffffff-2222-4222-8222-222222222222";
+
+    let init_projects = |dir: &std::path::Path, memberships: &[(&str, &str)]| {
+        let path = dir.join("projects.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT,color TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+             CREATE TABLE project_sessions(session_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE);
+             CREATE INDEX project_members ON project_sessions(project_id,session_id);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Shared Team','Team project','emerald','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z')",
+            [p1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,'Alice Secret','Private project','rose','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z')",
+            [p2],
+        )
+        .unwrap();
+        for (sid, pid) in memberships {
+            conn.execute(
+                "INSERT INTO project_sessions(session_id,project_id) VALUES(?1,?2)",
+                [sid, pid],
+            )
+            .unwrap();
+        }
+    };
+    init_projects(&bob.runtime, &[(S, p1)]);
+    init_projects(&alice.runtime, &[(T, p1), (U, p2)]);
+    // Sync session_projects mirror on Alice's host (mirrors what Projects::assign does).
+    alice.authz_sql(&format!(
+        "INSERT OR REPLACE INTO session_projects(session_id, project_id, membership_epoch) VALUES('{T}','{p1}',1),('{U}','{p2}',1);"
+    ));
+
+    // Seed history on both hosts.
+    let seed_history = |dir: &std::path::Path,
+                        rows: &[(&str, &str, i64, &str, &str, i64)],
+                        titles: &[(&str, &str)]| {
+        let path = dir.join("history.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS imported_sessions(session_id TEXT PRIMARY KEY, title TEXT, remote_cwd TEXT);
+             CREATE TABLE IF NOT EXISTS local_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL, uuid TEXT NOT NULL, seq INTEGER NOT NULL, message_json TEXT NOT NULL, sha256 BLOB NOT NULL, agent TEXT NOT NULL, native_id TEXT NOT NULL, source TEXT NOT NULL, first_ingested INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_id, uuid));
+             CREATE TABLE IF NOT EXISTS linear_refs(session_id TEXT NOT NULL, url TEXT NOT NULL, workspace TEXT NOT NULL, kind TEXT NOT NULL, identifier TEXT NOT NULL, unlinked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id,url));
+             CREATE TABLE IF NOT EXISTS linear_backfilled(session_id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS terminal_prs(session_id TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(session_id, url));
+             CREATE TABLE IF NOT EXISTS host_titles(session_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, seq);
+             CREATE INDEX IF NOT EXISTS messages_activity ON messages(session_id, updated_at);
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, session_id UNINDEXED, uuid UNINDEXED, tokenize = 'unicode61');
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        for (sid, uuid, seq, role, text, ts) in rows {
+            let msg = json!({
+                "uuid": uuid,
+                "parent_uuid": null,
+                "is_sidechain": false,
+                "role": role,
+                "kind": "text",
+                "timestamp": "2026-12-12T11:00:00Z",
+                "model": null,
+                "text": text,
+                "blocks": [{"type": "text", "text": text}],
+                "usage": null,
+                "raw": {},
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO messages(session_id,uuid,seq,message_json,sha256,agent,native_id,source,first_ingested,updated_at)
+                 VALUES(?1,?2,?3,?4,x'00','claude',?1,'fixture',?5,?5)",
+                rusqlite::params![sid, uuid, seq, msg, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages_fts(text, session_id, uuid) VALUES(?1, ?2, ?3)",
+                rusqlite::params![text, sid, uuid],
+            )
+            .unwrap();
+        }
+        for (sid, title) in titles {
+            conn.execute(
+                "INSERT INTO host_titles(session_id, title, updated_at) VALUES(?1, ?2, 3000)
+                 ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+                rusqlite::params![sid, title],
+            )
+            .unwrap();
+        }
+    };
+    seed_history(
+        &bob.runtime,
+        &[(
+            S,
+            "bob-1",
+            1001,
+            "user",
+            "Bob emeraldteammateplan design",
+            2000,
+        )],
+        &[(S, "Bob local work")],
+    );
+    seed_history(
+        &alice.runtime,
+        &[
+            (
+                T,
+                "alice-1",
+                1001,
+                "assistant",
+                "Alice emeraldteammateplan findings",
+                2001,
+            ),
+            (
+                U,
+                "alice-secret-1",
+                1001,
+                "assistant",
+                "Alice topsecretbeta",
+                2002,
+            ),
+        ],
+        &[(T, "Alice shared session"), (U, "Alice private beta")],
+    );
+
+    // Alice approves Bob's Ed25519 machine agent key strictly for read-only
+    // `history.read:project:<p1>`.
+    let bob_agent_out = bob.cli(&["credential", "agent-key"]);
+    let bob_agent_pub = bob_agent_out
+        .lines()
+        .next()
+        .unwrap()
+        .split_once(": ")
+        .unwrap()
+        .1
+        .trim();
+    alice.cli(&[
+        "credential",
+        "add",
+        "--kind",
+        "agent",
+        "--alg",
+        "ed25519",
+        "--public-key",
+        bob_agent_pub,
+        "--label",
+        "bob@example.com: Bob Mac (agent)",
+        "--grant",
+        &format!("history.read:project:{p1}"),
+    ]);
+
+    // Bob pins Alice's host descriptor into `project_peers` for `p1`.
+    let alice_desc = alice.cli(&["credential", "descriptor"]);
+    let alice_desc = alice_desc.trim();
+    let alice_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(alice_desc.strip_prefix("chd1.").unwrap())
+        .unwrap();
+    let alice_id = alice.id();
+    {
+        let conn = rusqlite::Connection::open(bob.runtime.join("authz.db")).unwrap();
+        conn.execute(
+            "INSERT INTO project_peers(project_id, host_id, host_key, label, added_at)
+             VALUES(?1, ?2, ?3, 'Alice MacBook', 1000)",
+            rusqlite::params![p1, alice_id, alice_key],
+        )
+        .unwrap();
+    }
+
+    let mut mcp_bob = bob.mcp(S, false, &[]).await;
+
+    // 1. project_sessions returns Bob's S + Alice's T (tagged colleague/shared_peer), NEVER Alice's U.
+    let roster = mcp_bob.tool("project_sessions", json!({})).await.unwrap();
+    let sessions = roster["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{roster}");
+    let row_t = sessions
+        .iter()
+        .find(|r| r["session_id"] == T)
+        .expect("Alice's shared session T");
+    assert_eq!(row_t["local"], false);
+    assert_eq!(row_t["owner"], "colleague");
+    assert_eq!(row_t["shared_peer"], true);
+    assert_eq!(row_t["title"], "Alice shared session");
+    assert!(!sessions.iter().any(|r| r["session_id"] == U));
+
+    // 2. project_session_read reads Alice's T and refuses Alice's private Beta U.
+    let read_t = mcp_bob
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .unwrap();
+    assert_eq!(read_t["owner"], "colleague");
+    assert_eq!(read_t["shared_peer"], true);
+    assert!(read_t["messages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Alice emeraldteammateplan findings"));
+    assert!(mcp_bob
+        .tool("project_session_read", json!({"session_id": U}))
+        .await
+        .is_err());
+
+    // 3. project_session_search finds matches on both Bob's and Alice's hosts, never Alice's Beta U.
+    let search = mcp_bob
+        .tool(
+            "project_session_search",
+            json!({"query": "emeraldteammateplan"}),
+        )
+        .await
+        .unwrap();
+    let hit_sids: Vec<&str> = search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["session_id"].as_str().unwrap())
+        .collect();
+    assert!(hit_sids.contains(&S), "{search}");
+    assert!(hit_sids.contains(&T), "{search}");
+    let alice_hit = search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["session_id"] == T)
+        .unwrap();
+    assert_eq!(alice_hit["owner"], "colleague");
+    assert_eq!(alice_hit["shared_peer"], true);
+
+    let secret_search = mcp_bob
+        .tool("project_session_search", json!({"query": "topsecretbeta"}))
+        .await
+        .unwrap();
+    assert_eq!(secret_search["hits"], json!([]));
+
+    // 4. Revoking Bob's project grant on Alice's host cuts off access immediately.
+    alice.authz_sql(&format!(
+        "UPDATE grants SET revoked_at = 1 WHERE session_id = 'project:{p1}';"
+    ));
+    let after_revoke = mcp_bob.tool("project_sessions", json!({})).await.unwrap();
+    assert_eq!(after_revoke["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(after_revoke["sessions"][0]["session_id"], S);
+    assert!(mcp_bob
+        .tool("project_session_read", json!({"session_id": T}))
+        .await
+        .is_err());
+}
+
 // ------------------------------------------------------------------- turn --
 
 struct Turn {

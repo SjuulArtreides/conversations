@@ -125,6 +125,16 @@ pub struct AccessGrant {
     pub session: String,
 }
 
+/// A colleague's host pinned locally for read-only MCP project search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPeerEntry {
+    pub host_id: String,
+    pub label: String,
+    pub fingerprint: String,
+    pub added_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommunicationsListArgs {
@@ -377,6 +387,10 @@ pub enum ReplyBody {
     },
     Projects {
         projects: Vec<crate::Project>,
+    },
+    ProjectPeers {
+        agent_public_key: String,
+        peers: Vec<ProjectPeerEntry>,
     },
     ProjectMembership {
         project_id: Option<String>,

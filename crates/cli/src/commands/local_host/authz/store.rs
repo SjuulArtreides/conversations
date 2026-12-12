@@ -302,7 +302,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 28;
+pub(super) const SCHEMA_VERSION: i64 = 29;
 const PAIRED_START_SCHEMA_VERSION: i64 = 24;
 
 /// The per-sender watermark, approval history, and durable outbound delivery
@@ -574,6 +574,16 @@ pub struct PairedMachine {
     pub label: String,
     pub paired_at: i64,
     pub approver: Option<String>,
+}
+
+/// One colleague host pinned locally for read-only MCP search inside one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPeer {
+    pub project_id: String,
+    pub host_id: String,
+    pub host_key: Vec<u8>,
+    pub label: String,
+    pub added_at: i64,
 }
 
 /// One machine permanently refused here from the startup pairing prompt.
@@ -1908,7 +1918,14 @@ impl Store {
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL CHECK(kind IN ('assign','delete')),
                 target_id TEXT NOT NULL,
-                project_id TEXT);",
+                project_id TEXT);
+             CREATE TABLE IF NOT EXISTS project_peers(
+                project_id TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                host_key BLOB NOT NULL,
+                label TEXT NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY(project_id, host_id));",
         )?;
         if version < 28 && dir.join("projects.db").is_file() {
             let pconn = open_private(dir, "projects.db")?;
@@ -5485,6 +5502,99 @@ impl Store {
         Ok(result)
     }
 
+    /// Serialize the last source and project-peer check with the encrypted
+    /// channel write for a pinned colleague project host.
+    pub fn with_project_peer_source<R>(
+        &self,
+        session: &str,
+        project_id: &str,
+        host: &str,
+        key: &[u8],
+        deliver: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.require_paired_tools(session)
+            .map_err(PairedSourceRefused)?;
+        let stored: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT host_key FROM project_peers WHERE project_id = ?1 AND host_id = ?2",
+                params![project_id, host],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != Some(key) {
+            return Err(PairedSourceRefused(anyhow::anyhow!(
+                "project peer pin changed during the exchange"
+            ))
+            .into());
+        }
+        let result = deliver()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Pin a colleague's host (`host_id`, 32-byte Ed25519 `host_key`) for
+    /// read-only MCP search inside `project_id`.
+    pub fn project_peer_add(
+        &self,
+        project_id: &str,
+        host_id: &str,
+        host_key: &[u8],
+        label: &str,
+        now: i64,
+    ) -> Result<()> {
+        ensure!(
+            super::envelope::valid_session_id(project_id),
+            "project_id must be a lowercase UUID"
+        );
+        ensure!(
+            host_key.len() == 32 && key_id(host_key) == host_id,
+            "project peer key does not match host_id"
+        );
+        let clean_label = label.trim();
+        ensure!(
+            !clean_label.is_empty()
+                && clean_label.len() <= 64
+                && !clean_label.chars().any(char::is_control),
+            "label must be 1–64 printable characters"
+        );
+        self.conn.execute(
+            "INSERT INTO project_peers(project_id, host_id, host_key, label, added_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_id, host_id)
+             DO UPDATE SET host_key = excluded.host_key, label = excluded.label, added_at = excluded.added_at",
+            params![project_id, host_id, host_key, clean_label, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn project_peer_remove(&self, project_id: &str, host_id: &str) -> Result<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM project_peers WHERE project_id = ?1 AND host_id = ?2",
+            params![project_id, host_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn project_peers(&self, project_id: &str) -> Result<Vec<ProjectPeer>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project_id, host_id, host_key, label, added_at
+             FROM project_peers WHERE project_id = ?1 ORDER BY added_at, host_id",
+        )?;
+        let rows = stmt
+            .query_map([project_id], |r| {
+                Ok(ProjectPeer {
+                    project_id: r.get(0)?,
+                    host_id: r.get(1)?,
+                    host_key: r.get(2)?,
+                    label: r.get(3)?,
+                    added_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn require_paired_tools(&self, session: &str) -> Result<()> {
         ensure!(self.paired_tools_allowed(session, now_secs())?, "Other people can type into this session, so it cannot act on the owner's other machines. Tell the human.");
         Ok(())
@@ -6940,6 +7050,7 @@ fn assert_browser_vouch_upgrade(version: i64) {
             "session_interaction_projects",
             "agent_inbox_authority",
             "project_sync_pending",
+            "project_peers",
         ];
         let unchanged: Vec<_> = existing_objects
             .iter()
