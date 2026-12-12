@@ -52,10 +52,20 @@ pub struct ProjectsListArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectCreateArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<crate::ProjectColor>,
+}
+/// Host-owned project grant change (`project.grant.add` / `project.grant.remove`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGrantArgs {
+    pub project_id: String,
+    pub recipient: String,
+    pub caps: Vec<String>,
 }
 /// Host-owned project update; replaces name, description and color.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1092,7 +1092,13 @@ pub(in crate::commands::local_host) fn browser_trust(
     .map_err(|_| anyhow::anyhow!("remote browser approvals are not enabled on this key"))?;
     match &op.op {
         Operation::BrowserTrustStart(request) => {
-            browser_trust_grants(request)?;
+            let (_, _, grants) = browser_trust_grants(request)?;
+            {
+                let tx = store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Store::check_project_grants_exist(&tx, dir, &grants)?;
+            }
             ensure!(store.still_admitted(op, now)?, "approval authority changed");
             let mut approvers = Vec::new();
             let mut approver_epochs = BTreeMap::new();
@@ -1200,6 +1206,7 @@ pub(in crate::commands::local_host) fn browser_trust(
                     grant.cap.as_str()
                 );
             }
+            Store::check_project_grants_exist(&tx, dir, &grants)?;
             let kid = Store::insert_credential(
                 &tx,
                 kind,

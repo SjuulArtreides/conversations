@@ -1589,6 +1589,45 @@ export const hostControl = {
       caps: [...new Set(caps)].sort(),
     });
   },
+
+  /** Grant `history.read` / `session.write` on a private project so the
+   * recipient automatically gains access to all current and future sessions in it. */
+  async addProjectGrant(
+    projectId: string,
+    recipientCredential: string,
+    caps: string[],
+    hostId?: string,
+  ): Promise<void> {
+    await channelOperation(
+      hostOrActive(hostId),
+      "project.grant.add",
+      HOST_SCOPE,
+      {
+        project_id: projectId,
+        recipient: recipientCredential.trim(),
+        caps: [...new Set(caps)].sort(),
+      },
+    );
+  },
+
+  /** Revoke capabilities on a private project from a recipient credential. */
+  async removeProjectGrant(
+    projectId: string,
+    recipientCredential: string,
+    caps: string[],
+    hostId?: string,
+  ): Promise<void> {
+    await channelOperation(
+      hostOrActive(hostId),
+      "project.grant.remove",
+      HOST_SCOPE,
+      {
+        project_id: projectId,
+        recipient: recipientCredential.trim(),
+        caps: [...new Set(caps)].sort(),
+      },
+    );
+  },
 };
 
 export interface InputChannel {

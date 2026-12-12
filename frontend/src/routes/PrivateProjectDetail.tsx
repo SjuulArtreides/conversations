@@ -11,6 +11,7 @@ import { AgentBadge } from "@/components/AgentBadge";
 import { AgentReadinessIndicator } from "@/components/AgentReadinessIndicator";
 import { LiveBadge } from "@/components/LiveBadge";
 import { ProjectColorPicker, ProjectDot } from "@/components/ProjectColorPicker";
+import { ProjectShareDialog } from "@/components/ProjectShareDialog";
 import { defaultSettingsQuery, waitForLive } from "@/components/HostActions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -84,6 +85,7 @@ function PrivateProjectDetailContent({
   const [description, setDescription] = React.useState("");
   const [color, setColor] = React.useState<ProjectColor | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState(false);
+  const [shareOpen, setShareOpen] = React.useState(false);
   const [reopeningId, setReopeningId] = React.useState<string | null>(null);
   const [startingSession, setStartingSession] = React.useState(false);
   const [unlocking, setUnlocking] = React.useState(false);
@@ -377,6 +379,13 @@ function PrivateProjectDetailContent({
               <Button
                 size="sm"
                 variant="outline"
+                onClick={() => setShareOpen(true)}
+              >
+                Share
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
                 onClick={() => setEditing(true)}
               >
                 Edit
@@ -525,6 +534,14 @@ function PrivateProjectDetailContent({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ProjectShareDialog
+        hostId={hostId}
+        projectId={project.id}
+        projectName={project.name}
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+      />
     </div>
   );
 }

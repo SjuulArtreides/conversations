@@ -346,6 +346,18 @@ pub(super) fn router(state: Arc<WebState>) -> Router {
             "/api/local/sessions/{id}/grants/remove",
             post(access::remove),
         )
+        .route(
+            "/api/local/projects/{id}/grants",
+            get(access::project_grants),
+        )
+        .route(
+            "/api/local/projects/{id}/grants/add",
+            post(access::project_add),
+        )
+        .route(
+            "/api/local/projects/{id}/grants/remove",
+            post(access::project_remove),
+        )
         .route("/api/local/sessions/{id}/end", post(local::end))
         .route(
             "/api/local/preferences",

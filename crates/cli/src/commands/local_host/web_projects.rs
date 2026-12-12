@@ -11,14 +11,28 @@ use super::super::projects::Projects;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectInput {
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     color: Option<ProjectColor>,
 }
+struct ValidatedProjectInput<'a> {
+    id: Option<&'a str>,
+    name: &'a str,
+    description: Option<&'a str>,
+    color: Option<ProjectColor>,
+}
 impl ProjectInput {
-    fn validated(&self) -> Result<(&str, Option<&str>, Option<ProjectColor>)> {
+    fn validated(&self) -> Result<ValidatedProjectInput<'_>> {
+        if let Some(id) = self.id.as_deref() {
+            anyhow::ensure!(
+                authz::envelope::valid_session_id(id),
+                "project id must be a lowercase UUID"
+            );
+        }
         let name = validate_title(&self.name)?.context("project name must not be empty")?;
         let description = self
             .description
@@ -28,7 +42,12 @@ impl ProjectInput {
         if let Some(desc) = description {
             anyhow::ensure!(desc.len() <= 4096, "project description is too long");
         }
-        Ok((name, description, self.color))
+        Ok(ValidatedProjectInput {
+            id: self.id.as_deref(),
+            name,
+            description,
+            color: self.color,
+        })
     }
 }
 #[derive(Deserialize)]
@@ -59,10 +78,11 @@ pub(super) async fn create(
         return error(StatusCode::BAD_REQUEST, &reason.to_string());
     }
     blocking(move || {
-        let (name, description, color) = input.validated()?;
+        let valid = input.validated()?;
+        let mut projects = Projects::open(&state.dir)?;
         Ok((
             StatusCode::CREATED,
-            Json(Projects::open(&state.dir)?.create(name, description, color)?),
+            Json(projects.create_with_id(valid.id, valid.name, valid.description, valid.color)?),
         )
             .into_response())
     })
@@ -100,8 +120,9 @@ pub(super) async fn update(
     }
     blocking(move || {
         let projects = Projects::open(&state.dir)?;
-        let (name, description, color) = input.validated()?;
-        let Some(updated) = projects.update(&id, name, description, color)? else {
+        let valid = input.validated()?;
+        let Some(updated) = projects.update(&id, valid.name, valid.description, valid.color)?
+        else {
             return Ok(error(StatusCode::NOT_FOUND, "Unknown local project."));
         };
         Ok(Json(updated).into_response())
@@ -112,15 +133,19 @@ pub(super) async fn delete(
     State(state): State<Arc<WebState>>,
     RoutePath(id): RoutePath<String>,
 ) -> Response {
-    blocking(move || {
-        let deleted = Projects::open(&state.dir)?.delete(&id)?;
-        Ok(if !deleted {
-            error(StatusCode::NOT_FOUND, "Unknown local project.")
-        } else {
+    let dir = state.dir.clone();
+    let deleted = tokio::task::spawn_blocking(move || Projects::open(&dir)?.delete(&id)).await;
+    match deleted {
+        Ok(Ok(true)) => {
+            let _ = super::super::request(&state.dir, ClientMessage::AuthorityChanged).await;
             StatusCode::NO_CONTENT.into_response()
-        })
-    })
-    .await
+        }
+        Ok(Ok(false)) => error(StatusCode::NOT_FOUND, "Unknown local project."),
+        _ => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not access local project metadata.",
+        ),
+    }
 }
 pub(super) async fn membership(
     State(state): State<Arc<WebState>>,
@@ -153,20 +178,34 @@ pub(super) async fn assign(
     if !authz::envelope::valid_session_id(&id) {
         return error(StatusCode::BAD_REQUEST, "Invalid session id.");
     }
-    blocking(move || {
-        if Store::open(&state.dir)?.session(&id)?.is_none() {
-            return Ok(error(StatusCode::NOT_FOUND, "Unknown local session."));
-        }
-        let mut projects = Projects::open(&state.dir)?;
-        if let Some(project) = &input.project_id {
-            if projects.get(project)?.is_none() {
-                return Ok(error(StatusCode::BAD_REQUEST, "Unknown local project."));
+    let dir = state.dir.clone();
+    let project_id = input.project_id.clone();
+    let updated =
+        tokio::task::spawn_blocking(move || -> Result<Result<(), (StatusCode, &'static str)>> {
+            if Store::open(&dir)?.session(&id)?.is_none() {
+                return Ok(Err((StatusCode::NOT_FOUND, "Unknown local session.")));
             }
+            let mut projects = Projects::open(&dir)?;
+            if let Some(project) = &project_id {
+                if projects.get(project)?.is_none() {
+                    return Ok(Err((StatusCode::BAD_REQUEST, "Unknown local project.")));
+                }
+            }
+            projects.assign(&id, project_id.as_deref())?;
+            Ok(Ok(()))
+        })
+        .await;
+    match updated {
+        Ok(Ok(Ok(()))) => {
+            let _ = super::super::request(&state.dir, ClientMessage::AuthorityChanged).await;
+            Json(json!({"project_id":input.project_id})).into_response()
         }
-        projects.assign(&id, input.project_id.as_deref())?;
-        Ok(Json(json!({"project_id":input.project_id})).into_response())
-    })
-    .await
+        Ok(Ok(Err((code, msg)))) => error(code, msg),
+        _ => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not access local project metadata.",
+        ),
+    }
 }
 /// This local host has no LLM service configured. The shared UI already handles that capability.
 pub(super) async fn llm_status() -> Json<Value> {
@@ -403,6 +442,154 @@ mod tests {
                 & 0o777,
             0o600
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_project_grants_endpoints_add_list_and_remove_project_access() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _store = Store::open(dir.path()).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let (kid, _) = authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(pair.public_key().as_ref()),
+            "alex@acme.dev: Chrome",
+            &[
+                "ceiling:history.read".into(),
+                "ceiling:session.write".into(),
+            ],
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = super::WebState::for_test(
+            dir.path(),
+            "https://example.com",
+            port,
+            "test-project-grants",
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, super::super::router(state))
+                .await
+                .unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+        let request = |method, path: &str| {
+            client
+                .request(method, format!("{base}{path}"))
+                .header("Origin", &base)
+                .header("Cookie", "ac_local_owner=test-project-grants")
+        };
+
+        let explicit_id = uuid::Uuid::new_v4().to_string();
+        let created: Project = request(reqwest::Method::POST, "/api/projects")
+            .json(&json!({"id": explicit_id, "name": "Shared local"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created.id, explicit_id);
+
+        let add: Value = request(
+            reqwest::Method::POST,
+            &format!("/api/local/projects/{explicit_id}/grants/add"),
+        )
+        .json(&json!({"recipient": kid, "caps": ["history.read", "session.write"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(add["status"], "executed");
+
+        let listed: Value = request(
+            reqwest::Method::GET,
+            &format!("/api/local/projects/{explicit_id}/grants"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let scope = authz::envelope::project_grant_scope(&explicit_id);
+        let creds = listed["credentials"].as_array().unwrap();
+        let alex = creds.iter().find(|c| c["kid"] == kid).unwrap();
+        let grants = alex["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(grants.iter().all(|g| g["session"] == scope));
+
+        let remove: Value = request(
+            reqwest::Method::POST,
+            &format!("/api/local/projects/{explicit_id}/grants/remove"),
+        )
+        .json(&json!({"recipient": kid, "caps": ["session.write"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(remove["status"], "executed");
+
+        let listed_after: Value = request(
+            reqwest::Method::GET,
+            &format!("/api/local/projects/{explicit_id}/grants"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let alex_after = listed_after["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kid"] == kid)
+            .unwrap();
+        assert_eq!(alex_after["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(alex_after["grants"][0]["cap"], "history.read");
+
+        // Refuses local grant-add when a delete is pending in project_sync_pending
+        // (even before projects.db replay completes).
+        {
+            let store = Store::open(dir.path()).unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO project_sync_pending(kind, target_id, project_id) VALUES('delete', ?1, NULL)",
+                    [&explicit_id],
+                )
+                .unwrap();
+        }
+        let refused: Value = request(
+            reqwest::Method::POST,
+            &format!("/api/local/projects/{explicit_id}/grants/add"),
+        )
+        .json(&json!({"recipient": kid, "caps": ["session.write"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(refused["status"], "refused");
+
         task.abort();
     }
 }

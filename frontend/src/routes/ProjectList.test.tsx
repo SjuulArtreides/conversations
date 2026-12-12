@@ -6,6 +6,24 @@ import { ProjectList } from "./ProjectList";
 import { HostControlError } from "@/lib/hostControl";
 
 let pairedHosts: Array<{ id: string; label: string; key?: string }> = [];
+let sharedHostsList: Array<{
+  id: string;
+  label: string;
+  key: string;
+  ownerEmail?: string;
+  authMode: "browser-key" | "passkey";
+  addedAt: number;
+}> = [];
+
+vi.mock("@/lib/sharedHosts", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/sharedHosts")>(
+    "@/lib/sharedHosts",
+  );
+  return {
+    ...actual,
+    useSharedHosts: () => sharedHostsList,
+  };
+});
 
 vi.mock("@/lib/hostPairing", async () => {
   const actual = await vi.importActual<typeof import("@/lib/hostPairing")>(
@@ -27,6 +45,7 @@ vi.mock("@/lib/useActiveHost", () => ({
 vi.mock("@/lib/privateProjects", () => ({
   privateProjects: {
     list: vi.fn(),
+    listShared: vi.fn(),
     create: vi.fn(),
   },
 }));
@@ -70,6 +89,8 @@ import { hostControl } from "@/lib/hostControl";
 beforeEach(() => {
   vi.clearAllMocks();
   pairedHosts = [];
+  sharedHostsList = [];
+  vi.mocked(privateProjects.listShared).mockResolvedValue([]);
   vi.mocked(api.projects).mockResolvedValue([]);
   vi.mocked(hostControl.privateRead).mockResolvedValue([]);
 });
@@ -226,5 +247,41 @@ describe("ProjectList multi-host private projects", () => {
     expect(
       screen.getByRole("button", { name: "Unlock with passkey" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows private projects shared by colleagues from sharedHosts under Shared with me", async () => {
+    sharedHostsList = [
+      {
+        id: "host-colleague",
+        label: "sjuul@acme.dev",
+        key: "pk-sjuul",
+        ownerEmail: "sjuul@acme.dev",
+        authMode: "browser-key",
+        addedAt: 1,
+      },
+    ];
+    vi.mocked(privateProjects.listShared).mockResolvedValue([
+      {
+        id: "p-shared-1",
+        name: "Release Prep",
+        description: "Checklist",
+        color: "emerald",
+        owner_email: null,
+        session_count: 3,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-12T00:00:00Z",
+      },
+    ]);
+
+    renderWithProviders(<ProjectList />);
+
+    const section = await screen.findByTestId("shared-with-me-projects-section");
+    expect(section).toHaveTextContent("Release Prep");
+    expect(section).toHaveTextContent("sjuul@acme.dev");
+    const link = screen.getByRole("link", { name: /Release Prep/i });
+    expect(link).toHaveAttribute(
+      "href",
+      "/shared/project/p-shared-1?host=host-colleague",
+    );
   });
 });

@@ -2526,6 +2526,7 @@ fn pr_poll_backoff_grows_until_a_change_and_isolates_per_target() {
         session: SESSION.into(),
         cap: Cap::SessionWrite.as_str().into(),
         epoch: None,
+        membership_epoch: None,
         exp: None,
     };
     let authority = super::cutover::Authority {
@@ -3090,6 +3091,7 @@ fn signed_insert_evicts_discovered_before_signed_and_idle_before_live() {
         session: asker.into(),
         cap: Cap::SessionWrite.as_str().into(),
         epoch: None,
+        membership_epoch: None,
         exp: None,
     };
     let evicted = store
@@ -3438,6 +3440,7 @@ fn signed_target_at_the_session_cap_survives_discovery_without_rotation() {
         session: session.into(),
         cap: Cap::SessionWrite.as_str().into(),
         epoch: None,
+        membership_epoch: None,
         exp: None,
     };
     let live: std::collections::HashSet<String> = [session.to_string()].into();

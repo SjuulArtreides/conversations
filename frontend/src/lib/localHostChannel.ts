@@ -371,10 +371,16 @@ export const localHostChannel: PrivateChannel = {
           body: checkBody({ kind: "projects", projects: result.projects }),
         };
       }
+      case "projects.shared.list":
+        return {
+          ...done(),
+          body: checkBody({ kind: "projects", projects: [] }),
+        };
       case "projects.create": {
         const result = await localRequest<unknown>("/api/projects", {
           method: "POST",
           body: JSON.stringify({
+            ...(args.id != null ? { id: args.id } : {}),
             name: args.name,
             description: args.description,
             ...(args.color != null ? { color: args.color } : {}),
@@ -439,6 +445,12 @@ export const localHostChannel: PrivateChannel = {
       case "grant.remove":
         return mutate(
           `${path(session)}/grants/${op === "grant.add" ? "add" : "remove"}`,
+          { recipient: args.recipient, caps: args.caps },
+        );
+      case "project.grant.add":
+      case "project.grant.remove":
+        return mutate(
+          `/api/local/projects/${encodeURIComponent(String(args.project_id))}/grants/${op === "project.grant.add" ? "add" : "remove"}`,
           { recipient: args.recipient, caps: args.caps },
         );
       case "settings.update":

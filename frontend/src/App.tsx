@@ -22,6 +22,7 @@ import { Settings } from "./routes/Settings";
 import { Login } from "./routes/Login";
 import { HostLink } from "./routes/HostLink";
 import { SharedSession } from "./routes/SharedSession";
+import { SharedProject } from "./routes/SharedProject";
 import {
   PrivateSessionList,
   PrivateSessionView,
@@ -91,7 +92,7 @@ export default function App() {
         navigate({ pathname: "/host-link", hash }, { replace: true });
       } else if (
         session &&
-        /^\/(?:private|sessions|shared)\/[^/?#\\]+(?:\?[^#]*)?(?:#.*)?$/.test(
+        /^\/(?:(?:private|sessions|shared)\/[^/?#\\]+|shared\/project\/[^/?#\\]+)(?:\?[^#]*)?(?:#.*)?$/.test(
           session,
         )
       ) {
@@ -181,6 +182,10 @@ export default function App() {
             <Route
               path="/private/:id"
               element={needsLogin ? <SessionSignIn /> : <PrivateSessionView />}
+            />
+            <Route
+              path="/shared/project/:id"
+              element={needsLogin ? <SessionSignIn /> : <SharedProject />}
             />
             <Route
               path="/shared/:id"

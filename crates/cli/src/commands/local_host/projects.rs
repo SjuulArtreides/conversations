@@ -4,12 +4,64 @@ use anyhow::{Context, Result};
 use conversations_core::{Project, ProjectColor};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Projects {
     pub(super) conn: Connection,
+    dir: PathBuf,
 }
+
+/// Exclusive cross-process lock serializing `authz.db` + `projects.db`
+/// membership mutations and crash-recovery outbox replay.
+struct ProjectLock(std::fs::File);
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.0` is an open file descriptor owned by `self`.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn lock_projects(dir: &Path) -> Result<ProjectLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(".projects.lock"))?;
+    // SAFETY: `file` is a valid open descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("locking projects metadata");
+    }
+    Ok(ProjectLock(file))
+}
+
 impl Projects {
+    /// Deadlock-free existence check usable from inside an `authz.db` write transaction
+    /// (does not re-open `authz.db`).
+    pub(crate) fn project_exists_raw(dir: &Path, id: &str) -> Result<bool> {
+        if !dir.join("projects.db").is_file() {
+            return Ok(false);
+        }
+        let conn = open_private(dir, "projects.db")?;
+        let has_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='projects')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_table {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
     pub(crate) fn open_if_exists(dir: &Path) -> Result<Option<Self>> {
         if !dir.join("projects.db").is_file() {
             return Ok(None);
@@ -35,7 +87,78 @@ impl Projects {
             }
             tx.commit()?;
         }
-        Ok(Self { conn })
+        let mut this = Self {
+            conn,
+            dir: dir.to_path_buf(),
+        };
+        if dir.join("authz.db").is_file() {
+            let _lock = lock_projects(dir)?;
+            this.replay_pending_locked()?;
+        }
+        Ok(this)
+    }
+
+    /// Replay any crash-interrupted outbox entries from `authz.project_sync_pending`
+    /// into `projects.db` idempotently. Caller MUST hold `lock_projects(&self.dir)`.
+    fn replay_pending_locked(&mut self) -> Result<()> {
+        let mut authz = super::authz::store::Store::open(&self.dir)?;
+        let pending: Vec<(i64, String, String, Option<String>)> = {
+            let mut stmt = authz.connection().prepare(
+                "SELECT seq, kind, target_id, project_id FROM project_sync_pending ORDER BY seq",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let max_seq = pending.last().map(|r| r.0).unwrap_or(0);
+        {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (_, kind, target_id, project_id) in &pending {
+                match kind.as_str() {
+                    "delete" => {
+                        tx.execute("DELETE FROM projects WHERE id = ?1", [target_id])?;
+                    }
+                    "assign" => match project_id.as_deref() {
+                        Some(pid) => {
+                            // If a later delete already removed the project, ignore stale assign.
+                            let exists: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                                [pid],
+                                |r| r.get(0),
+                            )?;
+                            if exists {
+                                tx.execute(
+                                    "INSERT INTO project_sessions(session_id,project_id) VALUES(?1,?2)
+                                     ON CONFLICT(session_id) DO UPDATE SET project_id=excluded.project_id",
+                                    params![target_id, pid],
+                                )?;
+                            }
+                        }
+                        None => {
+                            tx.execute(
+                                "DELETE FROM project_sessions WHERE session_id = ?1",
+                                [target_id],
+                            )?;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            tx.commit()?;
+        }
+        let authz_tx = authz
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authz_tx.execute(
+            "DELETE FROM project_sync_pending WHERE seq <= ?1",
+            params![max_seq],
+        )?;
+        authz_tx.commit()?;
+        Ok(())
     }
     pub(crate) fn get(&self, id: &str) -> Result<Option<Project>> {
         Ok(self.conn.query_row("SELECT id,name,description,color,created_at,updated_at,(SELECT COUNT(*) FROM project_sessions WHERE project_id=projects.id) FROM projects WHERE id=?1", [id], project_row).optional()?)
@@ -43,8 +166,18 @@ impl Projects {
     pub(crate) fn list(&self) -> Result<Vec<Project>> {
         Ok(self.conn.prepare("SELECT id,name,description,color,created_at,updated_at,(SELECT COUNT(*) FROM project_sessions WHERE project_id=projects.id) FROM projects ORDER BY updated_at DESC,id")?.query_map([],project_row)?.collect::<rusqlite::Result<_>>()?)
     }
+    #[cfg(test)]
     pub(super) fn create(
-        &self,
+        &mut self,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+    ) -> Result<Project> {
+        self.create_with_id(None, name, description, color)
+    }
+    pub(super) fn create_with_id(
+        &mut self,
+        explicit_id: Option<&str>,
         name: &str,
         description: Option<&str>,
         color: Option<ProjectColor>,
@@ -52,9 +185,40 @@ impl Projects {
         let name =
             super::history::validate_title(name)?.context("project name must not be empty")?;
         let description = description.map(str::trim).filter(|value| !value.is_empty());
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = match explicit_id {
+            Some(id) => {
+                anyhow::ensure!(
+                    super::authz::envelope::valid_session_id(id),
+                    "project id must be a lowercase UUID"
+                );
+                id.to_owned()
+            }
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        let authz_path = self.dir.join("authz.db");
+        let _lock = if authz_path.is_file() {
+            let lock = lock_projects(&self.dir)?;
+            self.replay_pending_locked()?;
+            Some(lock)
+        } else {
+            None
+        };
         let now = chrono::Utc::now().to_rfc3339();
         self.conn.execute("INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,name,description,color.map(ProjectColor::as_str),now])?;
+        if authz_path.is_file() {
+            // Revoke any stray pre-existing grants for this UUID so a newly created
+            // project always starts with zero colleague grants.
+            let scope = super::authz::envelope::project_grant_scope(&id);
+            let mut authz = super::authz::store::Store::open(&self.dir)?;
+            let tx = authz
+                .connection_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE grants SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+                params![scope, super::authz::store::now_secs()],
+            )?;
+            tx.commit()?;
+        }
         self.get(&id)?.context("created project disappeared")
     }
     pub(super) fn update(
@@ -82,7 +246,59 @@ impl Projects {
         }
         Ok(Some(self.get(id)?.context("updated project disappeared")?))
     }
-    pub(super) fn delete(&self, id: &str) -> Result<bool> {
+    pub(super) fn delete(&mut self, id: &str) -> Result<bool> {
+        let authz_path = self.dir.join("authz.db");
+        if authz_path.is_file() {
+            let _lock = lock_projects(&self.dir)?;
+            self.replay_pending_locked()?;
+            let existed = self.get(id)?.is_some();
+            let now = super::authz::store::now_secs();
+            let scope = super::authz::envelope::project_grant_scope(id);
+            // Step 1: Single crash-atomic WAL commit on authz.db records the
+            // authoritative revocation + drain_pending + outbox entry for projects.db.
+            {
+                let mut authz = super::authz::store::Store::open(&self.dir)?;
+                let tx = authz
+                    .connection_mut()
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE session_interactions AS i SET drain_pending = 1
+                     WHERE i.session_id IN (SELECT session_id FROM session_projects WHERE project_id = ?1)
+                       AND EXISTS(
+                         SELECT 1 FROM session_interaction_projects sip
+                         WHERE sip.session_id = i.session_id AND sip.kid = i.kid
+                           AND sip.dlg = IFNULL(i.dlg, '') AND sip.cap = i.cap
+                           AND sip.epoch = IFNULL(i.epoch, -1)
+                       )",
+                    [id],
+                )?;
+                tx.execute(
+                    "UPDATE grants SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+                    params![scope, now],
+                )?;
+                tx.execute(
+                    "UPDATE agent_inbox SET state = 'revoked', state_at = ?2
+                     WHERE state IN ('queued','received')
+                       AND session_id IN (SELECT session_id FROM session_projects WHERE project_id = ?1)
+                       AND NOT EXISTS(
+                         SELECT 1 FROM grants g JOIN credentials c USING(cred_id)
+                         WHERE g.cred_id = agent_inbox.kid AND g.cap = 'session.write'
+                           AND g.revoked_at IS NULL AND c.revoked_at IS NULL
+                           AND ((c.kind <> 'agent' AND g.session_id = '*') OR g.session_id = agent_inbox.session_id)
+                       )",
+                    params![id, now],
+                )?;
+                tx.execute("DELETE FROM session_projects WHERE project_id = ?1", [id])?;
+                tx.execute(
+                    "INSERT INTO project_sync_pending(kind, target_id, project_id) VALUES('delete', ?1, NULL)",
+                    [id],
+                )?;
+                tx.commit()?;
+            }
+            // Step 2: Replay outbox into projects.db and clear it.
+            self.replay_pending_locked()?;
+            return Ok(existed);
+        }
         let changed = self
             .conn
             .execute("DELETE FROM projects WHERE id=?1", [id])?;
@@ -122,6 +338,83 @@ impl Projects {
         Ok(map)
     }
     pub(crate) fn assign(&mut self, session: &str, project: Option<&str>) -> Result<()> {
+        let authz_path = self.dir.join("authz.db");
+        if authz_path.is_file() {
+            let _lock = lock_projects(&self.dir)?;
+            self.replay_pending_locked()?;
+            if let Some(pid) = project {
+                anyhow::ensure!(self.get(pid)?.is_some(), "unknown local project");
+            }
+            let now = super::authz::store::now_secs();
+            // Step 1: Single crash-atomic WAL commit on authz.db updates
+            // session_projects + drain_pending + agent_inbox + outbox entry.
+            {
+                let mut authz = super::authz::store::Store::open(&self.dir)?;
+                let tx = authz
+                    .connection_mut()
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let previous: Option<String> = tx
+                    .query_row(
+                        "SELECT project_id FROM session_projects WHERE session_id = ?1",
+                        [session],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if previous.as_deref() != project && previous.is_some() {
+                    tx.execute(
+                        "UPDATE session_interactions AS i SET drain_pending = 1
+                         WHERE i.session_id = ?1
+                           AND EXISTS(
+                             SELECT 1 FROM session_interaction_projects sip
+                             WHERE sip.session_id = i.session_id AND sip.kid = i.kid
+                               AND sip.dlg = IFNULL(i.dlg, '') AND sip.cap = i.cap
+                               AND sip.epoch = IFNULL(i.epoch, -1)
+                           )",
+                        [session],
+                    )?;
+                }
+                tx.execute("INSERT INTO grant_epochs(at) VALUES(?1)", params![now])?;
+                let epoch: i64 =
+                    tx.query_row("SELECT MAX(epoch) FROM grant_epochs", [], |r| r.get(0))?;
+                match project {
+                    Some(pid) => {
+                        tx.execute(
+                            "INSERT INTO session_projects(session_id, project_id, membership_epoch)
+                             VALUES(?1, ?2, ?3)
+                             ON CONFLICT(session_id) DO UPDATE SET project_id = excluded.project_id, membership_epoch = excluded.membership_epoch",
+                            params![session, pid, epoch],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM session_projects WHERE session_id = ?1",
+                            [session],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE agent_inbox SET state = 'revoked', state_at = ?2
+                     WHERE session_id = ?1 AND state IN ('queued','received')
+                       AND NOT EXISTS(
+                         SELECT 1 FROM grants g JOIN credentials c USING(cred_id)
+                         WHERE g.cred_id = agent_inbox.kid AND g.cap = 'session.write'
+                           AND g.revoked_at IS NULL AND c.revoked_at IS NULL
+                           AND ((c.kind <> 'agent' AND g.session_id = '*')
+                                OR g.session_id = ?1
+                                OR g.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = ?1)))
+                       )",
+                    params![session, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_sync_pending(kind, target_id, project_id) VALUES('assign', ?1, ?2)",
+                    params![session, project],
+                )?;
+                tx.commit()?;
+            }
+            // Step 2: Replay outbox into projects.db and clear it.
+            self.replay_pending_locked()?;
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -170,10 +463,12 @@ pub(super) fn execute(dir: &Path, op: &super::authz::envelope::Verified) -> Resu
     dispatch::begin(dir, op)?;
     match &op.op {
         Operation::ProjectCreate {
+            id,
             name,
             description,
             color,
-        } => Ok(serde_json::to_string(&projects.create(
+        } => Ok(serde_json::to_string(&projects.create_with_id(
+            id.as_deref(),
             name,
             description.as_deref(),
             *color,
@@ -237,7 +532,7 @@ mod tests {
             conn.pragma_update(None, "user_version", 1).unwrap();
         }
 
-        let projects = Projects::open(dir.path()).unwrap();
+        let mut projects = Projects::open(dir.path()).unwrap();
         let version: i64 = projects
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))

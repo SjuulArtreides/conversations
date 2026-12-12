@@ -43,6 +43,7 @@ async function operation(
 }
 
 export interface PrivateProjectInput {
+  id?: string;
   name: string;
   description?: string | null;
   color?: ProjectColor | null;
@@ -98,6 +99,28 @@ export const privateProjects = {
       return result.body.projects;
     }
   },
+  async listShared(hostId: string): Promise<Project[]> {
+    const result = await hostControl.privateRead(
+      hostId,
+      (channel) =>
+        channel.operation("projects.shared.list", HOST_SCOPE, { colors: true }),
+      { allowUnlock: false },
+    );
+    if (
+      result.status === "refused" &&
+      result.detail === "unknown operation"
+    ) {
+      return [];
+    }
+    if (result.status !== "executed" && result.status !== "replayed") {
+      throw new Error(
+        result.detail ?? "The host could not list shared projects.",
+      );
+    }
+    if (result.body?.kind !== "projects")
+      throw new Error("The host returned unreadable projects.");
+    return result.body.projects;
+  },
   async membership(hostId: string, session: string) {
     const result = await operation(hostId, "session.project.get", session, {
       session,
@@ -112,6 +135,7 @@ export const privateProjects = {
   ): Promise<Project> {
     const payload = typeof input === "string" ? { name: input } : input;
     const args: Record<string, unknown> = {
+      ...(payload.id ? { id: payload.id } : {}),
       name: payload.name,
       ...(payload.description ? { description: payload.description } : {}),
       ...(payload.color ? { color: payload.color } : {}),

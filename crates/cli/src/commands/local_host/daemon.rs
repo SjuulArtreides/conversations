@@ -3425,12 +3425,21 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::ProjectUpdate { .. }
         | authz::envelope::Operation::ProjectDelete { .. }
         | authz::envelope::Operation::SessionProjectSet { .. } => {
+            let may_revoke = matches!(
+                op.op,
+                authz::envelope::Operation::ProjectDelete { .. }
+                    | authz::envelope::Operation::SessionProjectSet { .. }
+            );
             let (dir, op) = (host.dir.clone(), op.clone());
-            tokio::task::spawn_blocking(move || super::projects::execute(&dir, &op))
+            let res = tokio::task::spawn_blocking(move || super::projects::execute(&dir, &op))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
-                .map(|result| status_detail = Some(result))
+                .map(|result| status_detail = Some(result));
+            if res.is_ok() && may_revoke {
+                let _ = host.interrupt_revoked().await;
+            }
+            res
         }
         authz::envelope::Operation::SessionRename { session, title } => {
             let result = commit_owner_rename(host, session, title, Some(&op)).await;
@@ -3567,6 +3576,8 @@ async fn execute_signed_operation(
         // refused before admission (private reads).
         authz::envelope::Operation::GrantAdd { .. }
         | authz::envelope::Operation::GrantRemove { .. }
+        | authz::envelope::Operation::ProjectGrantAdd { .. }
+        | authz::envelope::Operation::ProjectGrantRemove { .. }
         | authz::envelope::Operation::PairedStartOutcome { .. }
         | authz::envelope::Operation::CommunicationsList { .. }
         | authz::envelope::Operation::AttentionRequest { .. }
@@ -3583,6 +3594,7 @@ async fn execute_signed_operation(
         | authz::envelope::Operation::StartupFolder
         | authz::envelope::Operation::SettingsGet
         | authz::envelope::Operation::ProjectsList { .. }
+        | authz::envelope::Operation::SharedProjectsList { .. }
         | authz::envelope::Operation::AccessList { .. }
         | authz::envelope::Operation::LinearList { .. }
         | authz::envelope::Operation::SessionProjectGet { .. }

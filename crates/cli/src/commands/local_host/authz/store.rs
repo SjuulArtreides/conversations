@@ -171,10 +171,11 @@ fn change_session_grants(
         if known == 0 {
             return Ok(Some("unknown recipient credential"));
         }
-        // A live host-wide grant of a named capability would still authorize
-        // the session after its row is removed. Never report that as removed:
-        // refuse the whole removal, changing nothing (agents never use
-        // host-wide rows, so theirs do not count).
+        // A live host-wide grant (or, for a session removal, a live project grant
+        // covering that session) would still authorize access after the row is
+        // removed. Never report that as removed: refuse the whole removal,
+        // changing nothing (agents never use host-wide rows, so theirs do not count).
+        let project_scope = super::envelope::parse_project_grant_scope(session);
         for cap in caps {
             let host_wide: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM grants g JOIN credentials c ON c.cred_id = g.cred_id
@@ -188,6 +189,20 @@ fn change_session_grants(
                         "the recipient holds a host-wide grant of this capability, which still authorizes the session; nothing was removed",
                     ));
             }
+            if project_scope.is_none() && super::envelope::project_grantable_cap(*cap) {
+                let via_project: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM grants g
+                     WHERE g.cred_id = ?1 AND g.cap = ?3 AND g.revoked_at IS NULL
+                       AND g.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = ?2))",
+                    params![recipient, session, cap.as_str()],
+                    |r| r.get(0),
+                )?;
+                if via_project > 0 {
+                    return Ok(Some(
+                        "the recipient holds a project grant covering this session; remove access on the project or move the session out of the project",
+                    ));
+                }
+            }
         }
         for cap in caps {
             tx.execute(
@@ -195,13 +210,49 @@ fn change_session_grants(
                      WHERE cred_id = ?1 AND session_id = ?2 AND cap = ?3 AND revoked_at IS NULL",
                 params![recipient, session, cap.as_str(), now],
             )?;
+            if let Some(project_id) = project_scope {
+                tx.execute(
+                    "UPDATE session_interactions AS i SET drain_pending = 1
+                     WHERE i.cap = ?3
+                       AND COALESCE((SELECT parent_cred FROM delegations WHERE dlg_id = i.dlg), i.kid) = ?1
+                       AND i.session_id IN (SELECT session_id FROM session_projects WHERE project_id = ?2)
+                       AND EXISTS(
+                         SELECT 1 FROM session_interaction_projects sip
+                         WHERE sip.session_id = i.session_id AND sip.kid = i.kid
+                           AND sip.dlg = IFNULL(i.dlg, '') AND sip.cap = i.cap
+                           AND sip.epoch = IFNULL(i.epoch, -1)
+                       )",
+                    params![recipient, project_id, cap.as_str()],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE session_interactions AS i SET drain_pending = 1
+                     WHERE i.session_id = ?2 AND i.cap = ?3
+                       AND COALESCE((SELECT parent_cred FROM delegations WHERE dlg_id = i.dlg), i.kid) = ?1",
+                    params![recipient, session, cap.as_str()],
+                )?;
+            }
         }
         if caps.contains(&Cap::SessionWrite) {
-            tx.execute(
-                "UPDATE agent_inbox SET state = 'revoked', state_at = ?3
+            if let Some(project_id) = project_scope {
+                tx.execute(
+                    "UPDATE agent_inbox SET state = 'revoked', state_at = ?3
+                     WHERE kid = ?1 AND state IN ('queued','received')
+                       AND session_id IN (SELECT session_id FROM session_projects WHERE project_id = ?2)
+                       AND NOT EXISTS(
+                         SELECT 1 FROM grants g
+                         WHERE g.cred_id = ?1 AND g.session_id = agent_inbox.session_id
+                           AND g.cap = 'session.write' AND g.revoked_at IS NULL
+                       )",
+                    params![recipient, project_id, now],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE agent_inbox SET state = 'revoked', state_at = ?3
                      WHERE kid = ?1 AND session_id = ?2 AND state IN ('queued','received')",
-                params![recipient, session, now],
-            )?;
+                    params![recipient, session, now],
+                )?;
+            }
         }
     } else {
         // Approval only permits capabilities already in this recipient's ceiling.
@@ -251,7 +302,7 @@ fn change_session_grants(
     Ok(None)
 }
 
-pub(super) const SCHEMA_VERSION: i64 = 27;
+pub(super) const SCHEMA_VERSION: i64 = 28;
 const PAIRED_START_SCHEMA_VERSION: i64 = 24;
 
 /// The per-sender watermark, approval history, and durable outbound delivery
@@ -593,15 +644,27 @@ impl Grant {
         };
         let cap = Cap::parse(cap).with_context(|| format!("unknown capability `{cap}`"))?;
         if let Some(session) = session {
-            ensure!(
-                super::envelope::valid_session_id(session),
-                "grant session must be a lowercase UUID"
-            );
-            ensure!(
-                !cap.creates_sessions() && !cap.host_scoped(),
-                "{} cannot be scoped to one session",
-                cap.as_str()
-            );
+            if let Some(project_id) = super::envelope::parse_project_grant_scope(session) {
+                ensure!(
+                    super::envelope::valid_session_id(project_id),
+                    "grant project must be a lowercase UUID"
+                );
+                ensure!(
+                    super::envelope::project_grantable_cap(cap),
+                    "{} cannot be scoped to a project",
+                    cap.as_str()
+                );
+            } else {
+                ensure!(
+                    super::envelope::valid_session_id(session),
+                    "grant session must be a lowercase UUID"
+                );
+                ensure!(
+                    !cap.creates_sessions() && !cap.host_scoped(),
+                    "{} cannot be scoped to one session",
+                    cap.as_str()
+                );
+            }
         }
         Ok(Self {
             cap,
@@ -635,9 +698,11 @@ impl JournalState {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
-    /// Admitted under grant activation `epoch`.
+    /// Admitted under grant activation `epoch` (and project `membership_epoch`
+    /// when authorized through a project grant).
     New {
         epoch: i64,
+        membership_epoch: Option<i64>,
     },
     /// The operation was applied inside the admission transaction (a local
     /// authority change); there is no separate effect to run.
@@ -933,6 +998,19 @@ pub(super) fn delegated_parent(
     dlg: &str,
     now: i64,
 ) -> Result<std::result::Result<String, &'static str>> {
+    Ok(delegated_parent_activation(tx, kid, cap, session_id, dlg, now)?.map(|(parent, _)| parent))
+}
+
+/// Like [`delegated_parent`], also returning `Some(membership_epoch)` when the
+/// delegation only authorizes `session_id` via a `project:<uuid>` scope.
+pub(super) fn delegated_parent_activation(
+    tx: &rusqlite::Connection,
+    kid: &str,
+    cap: Cap,
+    session_id: &str,
+    dlg: &str,
+    now: i64,
+) -> Result<std::result::Result<(String, Option<i64>), &'static str>> {
     let row: Option<(String, String, String, i64, Option<i64>)> = tx
         .query_row(
             "SELECT parent_cred, browser_kid, caps, not_after, revoked_at FROM delegations WHERE dlg_id = ?1",
@@ -952,29 +1030,48 @@ pub(super) fn delegated_parent(
     if now > not_after {
         return Ok(Err("delegation expired"));
     }
-    let scoped = caps
+    let parsed: Vec<Grant> = caps
         .split(',')
         .filter_map(|grant| Grant::parse(grant).ok())
-        .any(|grant| {
-            grant.cap == cap
-                && match &grant.session {
-                    None => true,
-                    // A listing is filtered per session afterwards.
-                    Some(_)
-                        if cap == Cap::HistoryRead && session_id == super::envelope::HOST_SCOPE =>
-                    {
-                        true
-                    }
-                    Some(session) => {
-                        !cap.creates_sessions() && !cap.host_scoped() && *session == session_id
-                    }
-                }
-        });
-    Ok(if scoped {
-        Ok(parent)
-    } else {
-        Err("operation outside the delegation's scope")
-    })
+        .filter(|grant| grant.cap == cap)
+        .collect();
+    let direct_match = parsed.iter().any(|grant| match &grant.session {
+        None => true,
+        // A listing is filtered per session afterwards.
+        Some(_) if cap == Cap::HistoryRead && session_id == super::envelope::HOST_SCOPE => true,
+        Some(session) => {
+            !cap.creates_sessions()
+                && !cap.host_scoped()
+                && super::envelope::parse_project_grant_scope(session).is_none()
+                && *session == session_id
+        }
+    });
+    if direct_match {
+        return Ok(Ok((parent, None)));
+    }
+    if !cap.creates_sessions() && !cap.host_scoped() && super::envelope::project_grantable_cap(cap)
+    {
+        for grant in &parsed {
+            let Some(project_id) = grant
+                .session
+                .as_deref()
+                .and_then(super::envelope::parse_project_grant_scope)
+            else {
+                continue;
+            };
+            let membership: Option<i64> = tx
+                .query_row(
+                    "SELECT membership_epoch FROM session_projects WHERE session_id = ?1 AND project_id = ?2",
+                    params![session_id, project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(me) = membership {
+                return Ok(Ok((parent, Some(me))));
+            }
+        }
+    }
+    Ok(Err("operation outside the delegation's scope"))
 }
 
 fn unknown_session(tx: &rusqlite::Connection, session_id: &str) -> Result<Option<&'static str>> {
@@ -1208,10 +1305,26 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
             )
             .optional()?,
     };
+    let session_project: Option<(String, i64)> = if !op.is_listing()
+        && !op.op.global_owner_metadata()
+        && !op.op.capability().host_scoped()
+    {
+        tx.query_row(
+            "SELECT project_id, membership_epoch FROM session_projects WHERE session_id = ?1",
+            params![op.op.session_id()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let session_project_scope = session_project
+        .as_ref()
+        .map(|(project_id, _)| super::envelope::project_grant_scope(project_id));
     let mut statement = tx.prepare(
         "SELECT session_id, COALESCE(epoch, 0) FROM grants
          WHERE cred_id = ?1 AND cap = ?2 AND revoked_at IS NULL
-           AND (?3 OR session_id = ?4 OR session_id = ?5)
+           AND (?3 OR session_id = ?4 OR session_id = ?5 OR (?6 IS NOT NULL AND session_id = ?6))
          ORDER BY session_id",
     )?;
     let grants = statement
@@ -1221,11 +1334,21 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
                 op.op.capability().as_str(),
                 op.is_listing() || matches!(op.op, Operation::CommunicationsList { .. }),
                 ANY_SESSION,
-                op.op.session_id()
+                op.op.session_id(),
+                session_project_scope,
             ],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let listing_project_epoch: Option<(i64, i64)> = if op.is_listing() {
+        Some(tx.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(membership_epoch), 0) FROM session_projects",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    } else {
+        None
+    };
     let project_write_grants = if matches!(op.op, Operation::SessionsList { projects: true, .. }) {
         let mut stmt = tx.prepare(
             "SELECT session_id, COALESCE(epoch, 0) FROM grants
@@ -1267,6 +1390,8 @@ fn authority_rows(tx: &rusqlite::Transaction<'_>, parent: &str, op: &Verified) -
         grants,
         project_write_grants,
         pairing_epoch,
+        session_project,
+        listing_project_epoch,
     ))?)
 }
 
@@ -1307,6 +1432,12 @@ pub(super) fn holds_authority(
     Ok(current_grant(tx, cred_id, cap, scope, via_delegation, None)?.err())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GrantActivation {
+    pub epoch: i64,
+    pub membership_epoch: Option<i64>,
+}
+
 /// [`holds_authority`], returning the epoch of the grant activation that gives
 /// it (the highest, if several rows do). `epoch: Some(e)` counts only the
 /// activation `e`: a grant removed and granted again is a different one.
@@ -1318,11 +1449,28 @@ pub(super) fn current_grant(
     via_delegation: bool,
     epoch: Option<i64>,
 ) -> Result<std::result::Result<i64, &'static str>> {
+    Ok(
+        current_grant_activation(tx, cred_id, cap, scope, via_delegation, epoch, None)?
+            .map(|activation| activation.epoch),
+    )
+}
+
+/// Like [`current_grant`], also returning (and optionally verifying) the exact
+/// `session_projects.membership_epoch` when authority comes from a project grant.
+pub(super) fn current_grant_activation(
+    tx: &rusqlite::Connection,
+    cred_id: &str,
+    cap: Cap,
+    scope: Option<&str>,
+    via_delegation: bool,
+    epoch: Option<i64>,
+    membership_epoch: Option<i64>,
+) -> Result<std::result::Result<GrantActivation, &'static str>> {
     let kind = match credential_allows(tx, cred_id, cap, via_delegation)? {
         Ok(kind) => kind,
         Err(reason) => return Ok(Err(reason)),
     };
-    // An agent's authority is only ever explicit sessions, never a host-wide row.
+    // An agent's authority is only ever explicit sessions/projects, never a host-wide row.
     let host_wide = if kind == Kind::Agent {
         "\u{0}none"
     } else {
@@ -1334,13 +1482,47 @@ pub(super) fn current_grant(
     } else {
         scope.unwrap_or(host_wide)
     };
-    let granted: Option<i64> = tx.query_row(
-        "SELECT MAX(COALESCE(epoch, 0)) FROM grants WHERE cred_id = ?1 AND cap = ?2 AND revoked_at IS NULL
-           AND (session_id = ?3 OR session_id = ?4) AND (?5 IS NULL OR COALESCE(epoch, 0) = ?5)",
-        params![cred_id, cap.as_str(), host_wide, session, epoch],
-        |r| r.get(0),
-    )?;
-    Ok(granted.ok_or("no current grant"))
+    if membership_epoch.is_none() {
+        let direct: Option<i64> = tx.query_row(
+            "SELECT MAX(COALESCE(epoch, 0)) FROM grants WHERE cred_id = ?1 AND cap = ?2 AND revoked_at IS NULL
+               AND (session_id = ?3 OR session_id = ?4)
+               AND (?5 IS NULL OR COALESCE(epoch, 0) = ?5)",
+            params![cred_id, cap.as_str(), host_wide, session, epoch],
+            |r| r.get(0),
+        )?;
+        if let Some(e) = direct {
+            return Ok(Ok(GrantActivation {
+                epoch: e,
+                membership_epoch: None,
+            }));
+        }
+    }
+    let allow_project_grant = !cap.creates_sessions()
+        && !cap.host_scoped()
+        && scope.is_some()
+        && super::envelope::project_grantable_cap(cap);
+    if allow_project_grant {
+        let via_project: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT COALESCE(g.epoch, 0), sp.membership_epoch
+                   FROM session_projects sp
+                   JOIN grants g ON g.session_id = ('project:' || sp.project_id)
+                  WHERE sp.session_id = ?1 AND g.cred_id = ?2 AND g.cap = ?3
+                    AND g.revoked_at IS NULL
+                    AND (?4 IS NULL OR COALESCE(g.epoch, 0) = ?4)
+                    AND (?5 IS NULL OR sp.membership_epoch = ?5)",
+                params![session, cred_id, cap.as_str(), epoch, membership_epoch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((e, me)) = via_project {
+            return Ok(Ok(GrantActivation {
+                epoch: e,
+                membership_epoch: Some(me),
+            }));
+        }
+    }
+    Ok(Err("no current grant"))
 }
 
 /// Everything about a credential that does not depend on a session: it exists,
@@ -1427,7 +1609,8 @@ pub(super) fn paired_tools_allowed(conn: &Connection, session: &str, now: i64) -
     let mut candidates = conn.prepare(
         "SELECT DISTINCT c.cred_id FROM credentials c JOIN grants g USING(cred_id)
          WHERE c.revoked_at IS NULL AND g.revoked_at IS NULL AND g.cap='session.write'
-           AND g.session_id IN ('*', ?1)",
+           AND (g.session_id IN ('*', ?1)
+                OR g.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = ?1)))",
     )?;
     for kid in candidates.query_map([session], |row| row.get::<_, String>(0))? {
         let kid = kid?;
@@ -1491,9 +1674,14 @@ fn local_message_access(
     }
     let local_agent = local_agent_key_id(conn)?;
     let mut scoped = conn.prepare(
-        "SELECT g.cred_id,g.cap,COALESCE(g.epoch,0) FROM grants g JOIN credentials c USING(cred_id)
-         WHERE g.session_id=?1 AND g.revoked_at IS NULL AND c.revoked_at IS NULL
-           AND g.cred_id IS NOT ?2 ORDER BY g.cred_id,g.cap",
+        "SELECT g.cred_id,g.cap,MAX(COALESCE(g.epoch,0)) FROM grants g JOIN credentials c USING(cred_id)
+         WHERE (g.session_id=?1
+                OR (g.cap IN ('history.read','session.write')
+                    AND g.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = ?1))))
+           AND g.revoked_at IS NULL AND c.revoked_at IS NULL
+           AND g.cred_id IS NOT ?2
+         GROUP BY g.cred_id,g.cap
+         ORDER BY g.cred_id,g.cap",
     )?;
     let grants =
         |session: &str, stmt: &mut rusqlite::Statement<'_>| -> Result<Vec<(String, String, i64)>> {
@@ -1511,6 +1699,20 @@ fn local_message_access(
     {
         return Ok(None);
     }
+    let source_project: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT project_id, membership_epoch FROM session_projects WHERE session_id = ?1",
+            [source],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let target_project: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT project_id, membership_epoch FROM session_projects WHERE session_id = ?1",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     let mut delegations = conn.prepare(
         "SELECT d.parent_cred,d.browser_kid,d.caps,d.dlg_id FROM delegations d
          JOIN credentials c ON c.cred_id=d.parent_cred
@@ -1528,24 +1730,33 @@ fn local_message_access(
     })? {
         let (parent, browser, caps, delegation) = row?;
         for grant in caps.split(',').filter_map(|cap| Grant::parse(cap).ok()) {
-            match grant.session.as_deref() {
-                Some(session) if session == source => {
-                    source_scopes.insert((
-                        parent.clone(),
-                        browser.clone(),
-                        grant.cap.as_str(),
-                        delegation.clone(),
-                    ));
-                }
-                Some(session) if session == target => {
-                    target_scopes.insert((
-                        parent.clone(),
-                        browser.clone(),
-                        grant.cap.as_str(),
-                        delegation.clone(),
-                    ));
-                }
-                _ => {}
+            let Some(scope) = grant.session.as_deref() else {
+                continue;
+            };
+            let proj = super::envelope::parse_project_grant_scope(scope);
+            let matches_source = scope == source
+                || (proj.is_some()
+                    && super::envelope::project_grantable_cap(grant.cap)
+                    && proj == source_project.as_ref().map(|(pid, _)| pid.as_str()));
+            let matches_target = scope == target
+                || (proj.is_some()
+                    && super::envelope::project_grantable_cap(grant.cap)
+                    && proj == target_project.as_ref().map(|(pid, _)| pid.as_str()));
+            if matches_source {
+                source_scopes.insert((
+                    parent.clone(),
+                    browser.clone(),
+                    grant.cap.as_str(),
+                    delegation.clone(),
+                ));
+            }
+            if matches_target {
+                target_scopes.insert((
+                    parent.clone(),
+                    browser.clone(),
+                    grant.cap.as_str(),
+                    delegation.clone(),
+                ));
             }
         }
     }
@@ -1563,6 +1774,8 @@ fn local_message_access(
         target_grants,
         source_scopes,
         target_scopes,
+        source_project,
+        target_project,
         grants("*", &mut scoped)?,
     ))?;
     Ok(Some(LocalMessageAccess::Shared(
@@ -1630,7 +1843,7 @@ impl Store {
     /// processes can initialize an older database through the same cold path.
     pub fn open(dir: &Path) -> Result<Self> {
         let mut conn = open_private(dir, "authz.db")?;
-        Self::initialize(&mut conn)?;
+        Self::initialize(&mut conn, dir)?;
         Ok(Self {
             conn,
             dir: dir.to_owned(),
@@ -1640,7 +1853,7 @@ impl Store {
     /// Migration and identity creation share one writer transaction. Re-read
     /// the version after taking the lock: another process may have initialized
     /// the database while this one waited. A crash rolls the whole upgrade back.
-    fn initialize(conn: &mut Connection) -> Result<()> {
+    fn initialize(conn: &mut Connection, dir: &Path) -> Result<()> {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             version <= SCHEMA_VERSION,
@@ -1672,6 +1885,53 @@ impl Store {
                 message_id TEXT PRIMARY KEY REFERENCES agent_inbox(message_id),
                 fingerprint BLOB NOT NULL);",
         )?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_projects(
+                session_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                membership_epoch INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS session_projects_by_project
+                ON session_projects(project_id, session_id);
+             CREATE TABLE IF NOT EXISTS session_interaction_projects(
+                session_id TEXT NOT NULL,
+                kid TEXT NOT NULL,
+                dlg TEXT NOT NULL,
+                cap TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                membership_epoch INTEGER NOT NULL,
+                PRIMARY KEY(session_id, kid, dlg, cap, epoch, membership_epoch));
+             CREATE TABLE IF NOT EXISTS agent_inbox_authority(
+                message_id TEXT PRIMARY KEY REFERENCES agent_inbox(message_id),
+                grant_epoch INTEGER NOT NULL,
+                membership_epoch INTEGER);
+             CREATE TABLE IF NOT EXISTS project_sync_pending(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK(kind IN ('assign','delete')),
+                target_id TEXT NOT NULL,
+                project_id TEXT);",
+        )?;
+        if version < 28 && dir.join("projects.db").is_file() {
+            let pconn = open_private(dir, "projects.db")?;
+            let has_table: bool = pconn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_sessions')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_table {
+                let mut stmt =
+                    pconn.prepare("SELECT session_id, project_id FROM project_sessions")?;
+                let pairs: Vec<(String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (session_id, project_id) in pairs {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_projects(session_id, project_id, membership_epoch)
+                         VALUES(?1, ?2, 0)",
+                        params![session_id, project_id],
+                    )?;
+                }
+            }
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -1891,6 +2151,7 @@ impl Store {
                 session: session.clone(),
                 cap: Cap::SessionWrite.as_str().into(),
                 epoch: None,
+                membership_epoch: None,
                 exp: None,
             };
             // Resolve both direct and delegated authority through normal admission.
@@ -1960,6 +2221,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::check_project_grants_exist(&tx, &self.dir, grants)?;
         let cred_id = if kind == Kind::Owner && alg == Alg::Es256 {
             match super::vouch::approve_independently(&tx, public_key, label, grants, now_secs())? {
                 Some(kid) => kid,
@@ -1977,6 +2239,33 @@ impl Store {
         super::vouch::queue_grants(&tx, Some(&cred_id), None, now_secs())?;
         tx.commit()?;
         Ok(cred_id)
+    }
+
+    /// Ensure every `project:<uuid>` grant refers to an existing local project that
+    /// is not pending deletion, preventing dangling grants from activating if that
+    /// UUID is later created.
+    pub(super) fn check_project_grants_exist(
+        tx: &rusqlite::Transaction<'_>,
+        dir: &Path,
+        grants: &[Grant],
+    ) -> Result<()> {
+        for grant in grants {
+            if let Some(project_id) = grant
+                .session
+                .as_deref()
+                .and_then(super::envelope::parse_project_grant_scope)
+            {
+                let pending_delete: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_sync_pending WHERE kind = 'delete' AND target_id = ?1)",
+                    [project_id],
+                    |r| r.get(0),
+                )?;
+                let exists = !pending_delete
+                    && super::super::projects::Projects::project_exists_raw(dir, project_id)?;
+                ensure!(exists, "unknown local project");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn approval_source(tx: &Connection, op: &Verified) -> Result<String> {
@@ -2313,6 +2602,74 @@ impl Store {
         Ok(current(&self.conn.transaction()?, &probe, now)?.is_ok())
     }
 
+    /// Project UUIDs for which `op`'s effective credential (and delegation, if any)
+    /// currently holds a live `history.read` project grant.
+    pub(in crate::commands::local_host) fn granted_project_ids(
+        &mut self,
+        op: &Verified,
+        now: i64,
+    ) -> Result<std::collections::HashSet<String>> {
+        let tx = self.conn.transaction()?;
+        let parent = match &op.dlg {
+            None => op.kid.clone(),
+            Some(dlg) => match delegated_parent(
+                &tx,
+                &op.kid,
+                Cap::HistoryRead,
+                super::envelope::HOST_SCOPE,
+                dlg,
+                now,
+            )? {
+                Ok(parent) => parent,
+                Err(_) => return Ok(std::collections::HashSet::new()),
+            },
+        };
+        if credential_allows(&tx, &parent, Cap::HistoryRead, op.dlg.is_some())?.is_err() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let delegation_caps: Option<String> = match &op.dlg {
+            None => None,
+            Some(dlg) => tx
+                .query_row(
+                    "SELECT caps FROM delegations WHERE dlg_id = ?1 AND revoked_at IS NULL AND not_after >= ?2",
+                    params![dlg, now],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        let mut stmt = tx.prepare(
+            "SELECT session_id FROM grants
+             WHERE cred_id = ?1 AND cap = 'history.read' AND revoked_at IS NULL
+               AND session_id LIKE 'project:%'",
+        )?;
+        let scopes: Vec<String> = stmt
+            .query_map([&parent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ids = std::collections::HashSet::new();
+        for scope in scopes {
+            let Some(project_id) = super::envelope::parse_project_grant_scope(&scope) else {
+                continue;
+            };
+            if let Some(caps) = &delegation_caps {
+                let allowed_by_dlg = caps
+                    .split(',')
+                    .filter_map(|entry| Grant::parse(entry).ok())
+                    .any(|grant| {
+                        grant.cap == Cap::HistoryRead
+                            && match grant.session.as_deref() {
+                                None => true,
+                                Some(s) => s == scope,
+                            }
+                    });
+                if !allowed_by_dlg {
+                    continue;
+                }
+            }
+            ids.insert(project_id.to_owned());
+        }
+        Ok(ids)
+    }
+
     /// The local sessions `op` (a listing) may read now, newest first, after the
     /// keyset cursor `after` (`<created_at>:<session id>`), at most `limit`, and
     /// the cursor of the last one when more follow. Each session is authorized
@@ -2447,9 +2804,9 @@ impl Store {
         // Whose authority applies: the signing key itself, or (for a browser key)
         // the parent credential, re-read from the CURRENT rows. Nothing about the
         // parent's grants is copied into the delegation.
-        let parent = match &op.dlg {
-            None => op.kid.clone(),
-            Some(dlg) => match delegated_parent(
+        let (parent, dlg_membership_epoch) = match &op.dlg {
+            None => (op.kid.clone(), None),
+            Some(dlg) => match delegated_parent_activation(
                 &tx,
                 &op.kid,
                 op.op.capability(),
@@ -2457,7 +2814,7 @@ impl Store {
                 dlg,
                 now,
             )? {
-                Ok(parent) => parent,
+                Ok(pair) => pair,
                 Err(reason) => return Ok(Admission::Denied(reason)),
             },
         };
@@ -2630,6 +2987,80 @@ impl Store {
             tx.commit()?;
             return Ok(Admission::Applied("removed"));
         }
+        if let super::envelope::Operation::ProjectGrantAdd {
+            project_id,
+            recipient,
+            caps,
+        } = &op.op
+        {
+            let pending_delete: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_sync_pending WHERE kind = 'delete' AND target_id = ?1)",
+                [project_id],
+                |r| r.get(0),
+            )?;
+            let known_project = !pending_delete
+                && super::super::projects::Projects::project_exists_raw(&self.dir, project_id)?;
+            if !known_project {
+                return Ok(Admission::Denied("unknown local project"));
+            }
+            let scope = super::envelope::project_grant_scope(project_id);
+            if let Some(reason) = change_session_grants(
+                &tx,
+                &scope,
+                recipient,
+                caps,
+                false,
+                now,
+                Some(&Self::approval_source(&tx, op)?),
+            )? {
+                return Ok(Admission::Denied(reason));
+            }
+            tx.execute(
+                "INSERT INTO op_journal(kid, jti, payload_sha256, state, result, session_id, admitted_at, cap, dlg, parent_cred)
+                 VALUES(?1, ?2, ?3, 'done', 'granted', ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    op.kid,
+                    op.jti,
+                    op.payload_sha256,
+                    scope,
+                    now,
+                    op.op.capability().as_str(),
+                    op.dlg,
+                    parent
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(Admission::Applied("granted"));
+        }
+        if let super::envelope::Operation::ProjectGrantRemove {
+            project_id,
+            recipient,
+            caps,
+        } = &op.op
+        {
+            let scope = super::envelope::project_grant_scope(project_id);
+            if let Some(reason) =
+                change_session_grants(&tx, &scope, recipient, caps, true, now, None)?
+            {
+                return Ok(Admission::Denied(reason));
+            }
+            tx.execute(
+                "INSERT INTO op_journal(kid, jti, payload_sha256, state, result, session_id, admitted_at, cap, dlg, parent_cred)
+                 VALUES(?1, ?2, ?3, 'done', 'removed', ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    op.kid,
+                    op.jti,
+                    op.payload_sha256,
+                    scope,
+                    now,
+                    op.op.capability().as_str(),
+                    op.dlg,
+                    parent
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(Admission::Applied("removed"));
+        }
         if op.op.capability() == Cap::SessionReopen {
             let known: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM sessions WHERE session_id = ?1",
@@ -2694,18 +3125,25 @@ impl Store {
                 params![op.kid, op.jti, source_host, source, idem, uuid::Uuid::new_v4().to_string()],
             )?;
         }
-        let epoch = current_grant(
+        let activation = current_grant_activation(
             &tx,
             &parent,
             op.op.capability(),
             Some(op.op.session_id()),
             op.dlg.is_some(),
             None,
+            None,
         )?
-        .unwrap_or(0);
+        .unwrap_or(GrantActivation {
+            epoch: 0,
+            membership_epoch: None,
+        });
         op.admitted_under = Some(authority_rows(&tx, &parent, op)?);
         tx.commit()?;
-        Ok(Admission::New { epoch })
+        Ok(Admission::New {
+            epoch: activation.epoch,
+            membership_epoch: activation.membership_epoch.or(dlg_membership_epoch),
+        })
     }
 
     /// Admission for a stream-class frame: the same delegation, parent and
@@ -2717,17 +3155,16 @@ impl Store {
     /// even when authority is denied (a denied frame must not become valid
     /// later). A crash between this commit and the effect LOSES that frame; it
     /// is never delivered twice. This is at-most-once, not exactly-once.
-    /// Returns the epoch of the grant activation it was admitted under, or the
-    /// refusal reason.
-    pub fn authorize_stream(
+    /// Returns the grant activation it was admitted under, or the refusal reason.
+    pub(super) fn authorize_stream(
         &mut self,
         op: &Verified,
         now: i64,
-    ) -> Result<std::result::Result<i64, &'static str>> {
+    ) -> Result<std::result::Result<GrantActivation, &'static str>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let parent = match &op.dlg {
+        let (parent, dlg_membership_epoch) = match &op.dlg {
             None => {
                 let known: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM credentials WHERE cred_id = ?1",
@@ -2737,9 +3174,9 @@ impl Store {
                 if known == 0 {
                     return Ok(Err("unknown credential"));
                 }
-                op.kid.clone()
+                (op.kid.clone(), None)
             }
-            Some(dlg) => match delegated_parent(
+            Some(dlg) => match delegated_parent_activation(
                 &tx,
                 &op.kid,
                 op.op.capability(),
@@ -2747,7 +3184,7 @@ impl Store {
                 dlg,
                 now,
             )? {
-                Ok(parent) => parent,
+                Ok(pair) => pair,
                 Err(reason) => return Ok(Err(reason)),
             },
         };
@@ -2762,18 +3199,22 @@ impl Store {
         let decision = if fresh == 0 {
             Err("frame already used")
         } else {
-            match current_grant(
+            match current_grant_activation(
                 &tx,
                 &parent,
                 op.op.capability(),
                 Some(op.op.session_id()),
                 op.dlg.is_some(),
                 None,
+                None,
             )? {
                 Err(reason) => Err(reason),
-                Ok(epoch) => match unknown_session(&tx, op.op.session_id())? {
+                Ok(activation) => match unknown_session(&tx, op.op.session_id())? {
                     Some(reason) => Err(reason),
-                    None => Ok(epoch),
+                    None => Ok(GrantActivation {
+                        epoch: activation.epoch,
+                        membership_epoch: activation.membership_epoch.or(dlg_membership_epoch),
+                    }),
                 },
             }
         };
@@ -2897,6 +3338,7 @@ impl Store {
                 source_host: end.source_host.clone(),
             },
             grant_epoch: 0,
+            membership_epoch: None,
             admitted_under: Some(end.admitted_under.clone()),
         };
         let allowed = pid == Some(end.pid) && same_authority(&tx, &op, now_secs())?;
@@ -3019,6 +3461,53 @@ impl Store {
         }
         if let Some(reason) =
             change_session_grants(&tx, session, recipient, caps, remove, now, None)?
+        {
+            return Ok(Some(reason));
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Local-owner project grant mutation (authenticated loopback management UI).
+    pub fn owner_change_project_grants(
+        &mut self,
+        project_id: &str,
+        recipient: &str,
+        caps: &[Cap],
+        remove: bool,
+        now: i64,
+    ) -> Result<Option<&'static str>> {
+        if !super::envelope::valid_session_id(project_id)
+            || !super::envelope::valid_key_id(recipient)
+            || caps.is_empty()
+            || caps.len() > super::envelope::MAX_GRANT_CAPS
+            || caps
+                .iter()
+                .any(|cap| !super::envelope::project_grantable_cap(*cap))
+            || caps
+                .windows(2)
+                .any(|pair| pair[0].as_str() >= pair[1].as_str())
+        {
+            return Ok(Some("invalid project, recipient or capabilities"));
+        }
+        let scope = super::envelope::project_grant_scope(project_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !remove {
+            let pending_delete: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_sync_pending WHERE kind = 'delete' AND target_id = ?1)",
+                [project_id],
+                |r| r.get(0),
+            )?;
+            let known_project = !pending_delete
+                && super::super::projects::Projects::project_exists_raw(&self.dir, project_id)?;
+            if !known_project {
+                return Ok(Some("unknown local project"));
+            }
+        }
+        if let Some(reason) =
+            change_session_grants(&tx, &scope, recipient, caps, remove, now, None)?
         {
             return Ok(Some(reason));
         }
@@ -3233,11 +3722,15 @@ impl Store {
         let delegations = tx.execute("UPDATE delegations SET revoked_at=?1 WHERE revoked_at IS NULL AND parent_cred IN revoked_tree", [now])?;
         let messages = tx.execute("UPDATE agent_inbox SET state='revoked',state_at=?1 WHERE state IN ('queued','received')
             AND (kid IN revoked_tree OR EXISTS (SELECT 1 FROM grants g WHERE g.cred_id=agent_inbox.kid
-              AND g.session_id IN ('*',agent_inbox.session_id) AND g.cap='session.write'
+              AND (g.session_id IN ('*',agent_inbox.session_id)
+                   OR g.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = agent_inbox.session_id)))
+              AND g.cap='session.write'
               AND (g.approver IN revoked_tree OR 'base:' || g.approver IN revoked_tree) AND g.revoked_at=?1
               AND NOT EXISTS(SELECT 1 FROM grants active JOIN credentials c USING(cred_id) WHERE active.cred_id=agent_inbox.kid
                 AND active.cap='session.write' AND active.revoked_at IS NULL AND c.revoked_at IS NULL
-                AND (active.session_id=agent_inbox.session_id OR (active.session_id='*' AND c.kind='owner'))
+                AND (active.session_id=agent_inbox.session_id
+                     OR (active.session_id='*' AND c.kind='owner')
+                     OR active.session_id = ('project:' || (SELECT project_id FROM session_projects WHERE session_id = agent_inbox.session_id)))
                 AND instr(',' || c.ceiling || ',', ',session.write,')>0))
               OR EXISTS (SELECT 1 FROM agent_message_audit a JOIN paired_machines p ON p.host_id=a.source_machine
                 WHERE a.message_id=agent_inbox.message_id AND a.paired=1 AND p.unpaired_at=?1
@@ -3250,7 +3743,12 @@ impl Store {
             OR (i.cap='agent.paired.message' AND EXISTS(SELECT 1 FROM paired_machines p WHERE p.agent_kid=i.kid
                 AND p.unpaired_at=?1 AND (p.agent_kid IN revoked_tree OR 'pairing:' || p.host_id IN revoked_tree))) OR EXISTS (
                 SELECT 1 FROM grants g WHERE g.cred_id=COALESCE((SELECT parent_cred FROM delegations WHERE dlg_id=i.dlg),i.kid)
-                AND g.cap=i.cap AND g.session_id IN ('*',i.session_id) AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)", [now])?;
+                AND g.cap=i.cap AND (g.session_id IN ('*',i.session_id)
+                  OR (g.session_id LIKE 'project:%' AND EXISTS(
+                      SELECT 1 FROM session_interaction_projects sip
+                      WHERE sip.session_id=i.session_id AND sip.kid=i.kid AND sip.dlg=IFNULL(i.dlg,'')
+                        AND sip.cap=i.cap AND sip.epoch=IFNULL(i.epoch,-1))))
+                AND COALESCE(g.epoch,0)=i.epoch AND g.revoked_at IS NOT NULL)", [now])?;
         let mut stmt = tx.prepare("SELECT DISTINCT browser_kid FROM delegations WHERE parent_cred IN revoked_tree ORDER BY browser_kid")?;
         let browser_keys = stmt
             .query_map([], |r| r.get(0))?
@@ -3281,6 +3779,21 @@ impl Store {
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![session, authority.kid, authority.dlg, authority.cap, authority.epoch, now],
         )?;
+        if let (Some(epoch), Some(membership_epoch)) = (authority.epoch, authority.membership_epoch)
+        {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO session_interaction_projects(session_id, kid, dlg, cap, epoch, membership_epoch)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    session,
+                    authority.kid,
+                    authority.dlg.as_deref().unwrap_or(""),
+                    authority.cap,
+                    epoch,
+                    membership_epoch
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -3288,7 +3801,14 @@ impl Store {
     /// an expired input is not a revoked one).
     pub fn interactions(&self, session: &str) -> Result<Vec<super::cutover::Authority>> {
         let mut statement = self.conn.prepare(
-            "SELECT kid, dlg, cap, epoch FROM session_interactions WHERE session_id = ?1 ORDER BY rowid",
+            "SELECT i.kid, i.dlg, i.cap, i.epoch, sip.membership_epoch
+             FROM session_interactions i
+             LEFT JOIN session_interaction_projects sip
+               ON sip.session_id = i.session_id AND sip.kid = i.kid
+              AND sip.dlg = IFNULL(i.dlg, '') AND sip.cap = i.cap
+              AND sip.epoch = IFNULL(i.epoch, -1)
+             WHERE i.session_id = ?1
+             ORDER BY i.rowid, sip.membership_epoch",
         )?;
         let rows = statement.query_map([session], |row| {
             Ok(super::cutover::Authority {
@@ -3297,6 +3817,7 @@ impl Store {
                 session: session.to_owned(),
                 cap: row.get(2)?,
                 epoch: row.get(3)?,
+                membership_epoch: row.get(4)?,
                 exp: None,
             })
         })?;
@@ -3313,6 +3834,38 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for authority in authorities {
+            if let (Some(epoch), Some(membership_epoch)) =
+                (authority.epoch, authority.membership_epoch)
+            {
+                tx.execute(
+                    "DELETE FROM session_interaction_projects
+                     WHERE session_id = ?1 AND kid = ?2 AND dlg = ?3 AND cap = ?4
+                       AND epoch = ?5 AND membership_epoch = ?6",
+                    params![
+                        session,
+                        authority.kid,
+                        authority.dlg.as_deref().unwrap_or(""),
+                        authority.cap,
+                        epoch,
+                        membership_epoch
+                    ],
+                )?;
+                let remaining: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM session_interaction_projects
+                     WHERE session_id = ?1 AND kid = ?2 AND dlg = ?3 AND cap = ?4 AND epoch = ?5",
+                    params![
+                        session,
+                        authority.kid,
+                        authority.dlg.as_deref().unwrap_or(""),
+                        authority.cap,
+                        epoch
+                    ],
+                    |r| r.get(0),
+                )?;
+                if remaining > 0 {
+                    continue;
+                }
+            }
             tx.execute(
                 "DELETE FROM session_interactions WHERE session_id = ?1 AND kid = ?2
                    AND IFNULL(dlg, '') = IFNULL(?3, '') AND cap = ?4 AND IFNULL(epoch, -1) = IFNULL(?5, -1)",
@@ -3325,6 +3878,10 @@ impl Store {
 
     /// A fresh agent process registered for `session`: nothing earlier runs in it.
     pub fn clear_interactions(&self, session: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM session_interaction_projects WHERE session_id = ?1",
+            [session],
+        )?;
         self.conn.execute(
             "DELETE FROM session_interactions WHERE session_id = ?1",
             [session],
@@ -3914,6 +4471,7 @@ impl Store {
                 session: session.into(),
                 cap,
                 epoch,
+                membership_epoch: None,
                 exp: None,
             };
             if super::cutover::current_denial(&snapshot, &authority, now)?.is_none() {
@@ -3968,6 +4526,7 @@ impl Store {
                 session: session.into(),
                 cap,
                 epoch,
+                membership_epoch: None,
                 exp: None,
             };
             if super::cutover::current_denial(&snapshot, &authority, now)?.is_none() {
@@ -4029,6 +4588,12 @@ impl Store {
                     )?;
                 }
             }
+            if !paired {
+                tx.execute(
+                    "INSERT INTO agent_inbox_authority(message_id, grant_epoch, membership_epoch) VALUES(?1, ?2, ?3)",
+                    params![id, op.grant_epoch, op.membership_epoch],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(id)
@@ -4043,14 +4608,20 @@ impl Store {
         now: i64,
         deadline: i64,
     ) -> Result<Option<super::cutover::Authority>> {
-        let row: Option<(String, bool, Option<i64>, bool)> = self.conn.query_row(
-            "SELECT m.kid,COALESCE(a.paired,0),e.epoch,s.message_id IS NOT NULL FROM agent_inbox m
+        type Row = (String, bool, Option<i64>, bool, Option<i64>, Option<i64>);
+        let row: Option<Row> = self.conn.query_row(
+            "SELECT m.kid,COALESCE(a.paired,0),e.epoch,s.message_id IS NOT NULL,ia.grant_epoch,ia.membership_epoch
+             FROM agent_inbox m
              LEFT JOIN local_message_audiences s USING(message_id)
+             LEFT JOIN agent_inbox_authority ia USING(message_id)
              LEFT JOIN agent_message_audit a USING(message_id)
              LEFT JOIN paired_machines p ON p.host_id=a.source_machine AND p.agent_kid=m.kid AND p.unpaired_at IS NULL
              LEFT JOIN pairing_activations e ON e.host_id=p.host_id WHERE m.session_id=?1 AND m.message_id=?2",
-            params![session,message],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((kid, paired, activation, shared)) = row else {
+            params![session,message],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        ).optional()?;
+        let Some((kid, paired, activation, shared, admitted_epoch, admitted_membership)) = row
+        else {
             return Ok(None);
         };
         let mut authority = super::cutover::Authority::sender(&kid, session, None, Some(deadline));
@@ -4061,7 +4632,15 @@ impl Store {
             if shared {
                 authority.cap = format!("{}{message}", super::cutover::LOCAL_SHARED_MESSAGE);
             }
-            authority.epoch = self.current_epoch(&authority, now)?;
+            if let Some(grant_epoch) = admitted_epoch {
+                authority.epoch = Some(grant_epoch);
+                authority.membership_epoch = admitted_membership;
+                if self.authority_denial(&authority, now)?.is_some() {
+                    return Ok(None);
+                }
+            } else {
+                authority.epoch = self.current_epoch(&authority, now)?;
+            }
         }
         Ok(authority.epoch.map(|_| authority))
     }
@@ -4117,12 +4696,30 @@ impl Store {
                         session,
                         now,
                     )?);
+            let saved_authority: Option<(i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT grant_epoch, membership_epoch FROM agent_inbox_authority WHERE message_id = ?1",
+                    [&row.message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let authority_denied = match saved_authority {
+                Some((grant_epoch, membership_epoch)) => current_grant_activation(
+                    &tx,
+                    &row.kid,
+                    Cap::SessionWrite,
+                    Some(session),
+                    false,
+                    Some(grant_epoch),
+                    membership_epoch,
+                )?
+                .is_err(),
+                None => holds_authority(&tx, &row.kid, Cap::SessionWrite, Some(session), false)?
+                    .is_some(),
+            };
             let verdict = if now - row.admitted_at > TTL_SECS {
                 Some("expired")
-            } else if sharing_denied
-                || holds_authority(&tx, &row.kid, Cap::SessionWrite, Some(session), false)?
-                    .is_some()
-            {
+            } else if sharing_denied || authority_denied {
                 Some("revoked")
             } else {
                 None
@@ -5472,9 +6069,12 @@ impl Store {
             .unwrap();
     }
 
-    #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 }
 
@@ -6332,7 +6932,15 @@ fn assert_browser_vouch_upgrade(version: i64) {
         "from schema {version}",
     );
     if version == 24 {
-        let added = ["op_journal_unsettled_starts", "local_message_audiences"];
+        let added = [
+            "op_journal_unsettled_starts",
+            "local_message_audiences",
+            "session_projects",
+            "session_projects_by_project",
+            "session_interaction_projects",
+            "agent_inbox_authority",
+            "project_sync_pending",
+        ];
         let unchanged: Vec<_> = existing_objects
             .iter()
             .filter(|(name, _)| !added.contains(&name.as_str()))
