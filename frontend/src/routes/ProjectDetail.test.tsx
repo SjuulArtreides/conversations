@@ -36,6 +36,24 @@ vi.mock("@/lib/sharedHosts", async () => {
   };
 });
 
+vi.mock("@/lib/hostStatements", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/hostStatements")>(
+    "@/lib/hostStatements",
+  );
+  return {
+    ...actual,
+    parseDescriptor: vi.fn(async (descriptor: string) => {
+      if (descriptor === "chd1.sjuulkey") {
+        return { id: "host-sjuul", key: "sjuulkey" };
+      }
+      if (descriptor === "chd1.spoofedkey") {
+        return { id: "host-attacker", key: "spoofedkey" };
+      }
+      return { id: "host-unknown", key: descriptor };
+    }),
+  };
+});
+
 vi.mock("@/lib/privateProjects", () => ({
   privateProjects: {
     list: vi.fn().mockResolvedValue([]),
@@ -370,6 +388,7 @@ describe("ProjectDetail description", () => {
     expect(
       await screen.findByText("Sjuul private session"),
     ).toBeInTheDocument();
+    expect(screen.getByText("External · sjuul@acme.dev")).toBeInTheDocument();
 
     // Host revokes project grant -> listShared returns [] -> session disappears immediately.
     vi.mocked(privateProjects.listShared).mockResolvedValue([]);
@@ -381,6 +400,69 @@ describe("ProjectDetail description", () => {
       expect(
         screen.queryByText("Sjuul private session"),
       ).not.toBeInTheDocument();
+    });
+  });
+
+  it("asks explicit confirmation showing real local name before adopting a pre-existing local project ID", async () => {
+    const user = userEvent.setup();
+    mockPairedHosts = [{ id: "host-coder", key: "coderkey", label: "Coder" }];
+    vi.mocked(api.getProject).mockResolvedValue({
+      project: {
+        ...projectDetail.project,
+        id: "p1",
+        name: "Server Harmless Name",
+      },
+      sessions: [],
+      viewer_role: "owner",
+      members: [],
+      hosts: [],
+    });
+    vi.mocked(privateProjects.list).mockResolvedValue([
+      {
+        ...projectDetail.project,
+        id: "p1",
+        name: "Secret Local Project",
+      },
+    ]);
+
+    renderDetail();
+    await user.click(await screen.findByRole("button", { name: "Link Coder" }));
+
+    const confirmBox = await screen.findByTestId("confirm-adopt-local-project");
+    expect(confirmBox).toHaveTextContent("Secret Local Project");
+    expect(api.linkProjectHost).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Confirm & link" }));
+    await waitFor(() => {
+      expect(api.linkProjectHost).toHaveBeenCalledWith(
+        "p1",
+        "chd1.coderkey",
+        "Coder",
+      );
+    });
+    expect(privateProjects.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses Connect when a server host_descriptor does not match its claimed host_id", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getProject).mockResolvedValue({
+      project: projectDetail.project,
+      sessions: [],
+      hosts: [
+        {
+          host_id: "host-sjuul",
+          owner_email: "sjuul@acme.dev",
+          host_descriptor: "chd1.spoofedkey",
+          label: "Spoofed Host",
+          linked_at: "2026-12-12T00:00:00Z",
+        },
+      ],
+    });
+
+    renderDetail();
+    await user.click(await screen.findByRole("button", { name: "Connect" }));
+    await waitFor(() => {
+      expect(saveSharedHost).not.toHaveBeenCalled();
     });
   });
 });

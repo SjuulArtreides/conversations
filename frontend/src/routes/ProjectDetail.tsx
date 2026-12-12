@@ -130,6 +130,11 @@ function ProjectDetailContent({ id }: { id: string }) {
         removedEmail.toLowerCase() === user.email.toLowerCase()
       ) {
         navigate("/projects", { replace: true });
+      } else {
+        toast(
+          `Removed ${removedEmail} from project. If you granted them access on a linked machine, revoke it under Manage host access.`,
+          "default",
+        );
       }
     },
     onError: (err: Error) =>
@@ -533,7 +538,7 @@ function ProjectDetailContent({ id }: { id: string }) {
                     <Badge variant="outline">
                       {item.ownHost
                         ? item.hostLabel
-                        : `${item.ownerEmail ?? item.hostLabel}`}
+                        : `External · ${item.ownerEmail ?? item.hostLabel}`}
                     </Badge>
                   </span>
                 </Link>
