@@ -155,6 +155,19 @@ fn remember_terminal_prs(conn: &Connection, session: &str, text: &str) -> Result
 
 impl History {
     /// Retain discoveries across repaints and host restarts, with a hard per-session cap.
+    pub(super) fn discover_screen_prs(
+        &self,
+        session: &str,
+        screen: &super::protocol::SharedScreen,
+    ) -> Result<()> {
+        if self.prs(session)?.len() < conversations_core::terminal_prs::MAX_TERMINAL_PR_URLS {
+            let (normal, alternate) = screen.lock().unwrap().discovery_screens();
+            let urls = conversations_core::terminal_prs::discover(normal, alternate);
+            self.remember_prs(session, &urls)?;
+        }
+        Ok(())
+    }
+
     pub fn remember_prs(&self, session: &str, urls: &[String]) -> Result<()> {
         for url in urls {
             self.conn.execute(

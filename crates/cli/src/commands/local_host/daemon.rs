@@ -499,6 +499,9 @@ pub async fn run(
         launch_env,
         web: web_server.as_ref().map(|server| server.state()),
     });
+    if let Some(web) = &host.web {
+        web.attach_host(&host);
+    }
     if let (Some(parent), Some(parent_dir)) = (
         std::env::var_os("CONVERSATIONS_WRAPPED"),
         std::env::var_os("CONVERSATIONS_HOST_DIR"),
@@ -835,6 +838,15 @@ pub(super) fn launch_from_saved_session(
 }
 
 impl Host {
+    pub(super) fn shell_screen(&self, id: &str) -> Option<super::protocol::SharedScreen> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(id)?;
+        if session.registration.launch.agent != conversations_core::AgentKind::Zsh {
+            return None;
+        }
+        session.screen.clone()
+    }
+
     pub(super) fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(cookie) = &self.cookie {
             request.header(reqwest::header::COOKIE, cookie)
@@ -6652,6 +6664,99 @@ esac
             !host.reopen_existing(&id).await.unwrap(),
             "exited wrapper blocked replacement"
         );
+    }
+
+    #[tokio::test]
+    async fn localhost_pr_read_discovers_running_shell_urls() {
+        use super::super::{history::History, web};
+
+        if checkpoint_test_child("localhost_pr_read_discovers_running_shell_urls").is_some() {
+            return;
+        }
+        let host = Arc::new(checkpoint_test_host("http://unused.invalid".into()));
+        let id = uuid::Uuid::new_v4().to_string();
+        let pr = "https://github.com/octo/repo/pull/42";
+        let screen = Screen::new(80, 24);
+        screen.lock().unwrap().output(pr.as_bytes());
+        authz::store::Store::open(&host.dir)
+            .unwrap()
+            .insert_session(
+                &authz::sessions::LocalSession {
+                    session_id: id.clone(),
+                    agent: AgentKind::Zsh,
+                    cwd: host.cwd.to_string_lossy().into_owned(),
+                    resume_id: None,
+                    launcher: Default::default(),
+                    adk_statusline: false,
+                },
+                "adopted",
+            )
+            .unwrap();
+        host.sessions.lock().unwrap().insert(
+            id.clone(),
+            Session {
+                exited: watch::channel(false).1,
+                local_input_bytes: 0,
+                readiness: Default::default(),
+                local_input_dropped_chunks: 0,
+                registration: Registration {
+                    launch: Launch {
+                        id: id.clone(),
+                        agent: AgentKind::Zsh,
+                        cwd: host.cwd.clone(),
+                        command: vec!["zsh".into()],
+                    },
+                    workspace: None,
+                    surface: None,
+                    local_terminal: true,
+                    reconnecting: false,
+                    file_receiver: false,
+                    transfer_gate: false,
+                    effect_gate: true,
+                    paired_end_gate: false,
+                    in_place: false,
+                },
+                resume_published: None,
+                opencode_title_published: None,
+                commands: mpsc::channel(1).0,
+                pid: None,
+                screen: Some(screen),
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let web = web::WebState::for_test(&host.dir, &host.server, address.port(), "test-owner");
+        web.attach_host(&host);
+        let app = web::router(web);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let history = History::open(&host.dir).unwrap();
+        assert!(history.prs(&id).unwrap().is_empty());
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/api/local/sessions/{id}/prs");
+        for _ in 0..2 {
+            let response: serde_json::Value = client
+                .get(&url)
+                .header("Cookie", "ac_local_owner=test-owner")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let snapshot: serde_json::Value = serde_json::from_slice(
+                &STANDARD.decode(response["b64"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let prs = snapshot["prs"].as_array().unwrap();
+            assert_eq!(prs.len(), 1);
+            assert_eq!(prs[0]["url"], pr);
+            assert_eq!(prs[0]["detected"], true);
+        }
+        assert_eq!(history.prs(&id).unwrap(), [pr]);
+        server.abort();
     }
 
     fn checkpoint_test_host(server: String) -> Host {
