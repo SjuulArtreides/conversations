@@ -23,6 +23,17 @@ pub(super) async fn list(
 ) -> Response {
     match tokio::task::spawn_blocking(move || -> Result<_> {
         known(&state, &id)?;
+        if cursor.offset == 0 {
+            let screen = state
+                .host
+                .get()
+                .and_then(Weak::upgrade)
+                .and_then(|host| host.shell_screen(&id));
+            if let Some(screen) = screen {
+                super::super::history::History::open(&state.dir)?
+                    .discover_screen_prs(&id, &screen)?;
+            }
+        }
         let (b64, sha256, next) =
             pr_metadata::chunk(&state.dir, &id, cursor.offset, cursor.sha256.as_deref())?;
         Ok(conversations_core::private_channel::ReplyBody::PrCache { b64, sha256, next })

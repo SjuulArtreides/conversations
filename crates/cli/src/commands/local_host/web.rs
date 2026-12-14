@@ -31,7 +31,7 @@ include!(concat!(env!("OUT_DIR"), "/frontend_assets.rs"));
 use super::browser_pairing::DirectoryKey;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use super::protocol::{
@@ -65,6 +65,7 @@ use super::authz::{
 };
 
 pub(super) struct WebState {
+    host: OnceLock<Weak<super::daemon::Host>>,
     pub(super) cwd: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) server: String,
@@ -98,6 +99,10 @@ fn owner_database(dir: &Path) -> Result<rusqlite::Connection> {
 }
 
 impl WebState {
+    pub(super) fn attach_host(&self, host: &Arc<super::daemon::Host>) {
+        assert!(self.host.set(Arc::downgrade(host)).is_ok());
+    }
+
     fn new(dir: &Path, server: &str, port: u16, cwd: &Path) -> Result<Arc<Self>> {
         let db = owner_database(dir)?;
         db.execute(
@@ -106,6 +111,7 @@ impl WebState {
         )?;
         Ok(Arc::new(Self {
             cwd: cwd.to_owned(),
+            host: OnceLock::new(),
             dir: dir.to_owned(),
             server: server.trim_end_matches('/').to_owned(),
             pending_token: Mutex::new(None),

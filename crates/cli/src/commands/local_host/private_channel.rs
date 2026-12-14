@@ -1662,15 +1662,11 @@ async fn read(
                 if include_fit {
                     session.headless = headless.get(&session.id).copied();
                 }
-                if session.agent != "zsh"
-                    || session.prs.len() >= conversations_core::terminal_prs::MAX_TERMINAL_PR_URLS
-                {
+                if session.agent != "zsh" {
                     continue;
                 }
                 if let Some(screen) = screens.get(&session.id) {
-                    let (normal, alternate) = screen.lock().unwrap().discovery_screens();
-                    let urls = conversations_core::terminal_prs::discover(normal, alternate);
-                    history.remember_prs(&session.id, &urls)?;
+                    history.discover_screen_prs(&session.id, screen)?;
                     session.prs = history.listed_prs(&session.id)?;
                 }
             }
