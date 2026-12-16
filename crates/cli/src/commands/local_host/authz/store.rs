@@ -754,6 +754,17 @@ pub struct Revocation {
     pub browser_keys: Vec<String>,
 }
 
+/// The result of [`Store::rotate_agent_key`].
+#[derive(Debug)]
+pub struct AgentKeyRotation {
+    pub old: Option<String>,
+    pub new: String,
+    /// `None` when the old key was not approved here (already revoked or never used).
+    pub revoked: Option<Revocation>,
+    /// Paired machines, `(host id, label)`, that still trust the old key.
+    pub machines: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct InboxRow {
     pub message_id: String,
@@ -1602,6 +1613,44 @@ pub(super) fn local_agent_key_id(conn: &Connection) -> Result<Option<String>> {
         .map(|key| key_id(&key)))
 }
 
+fn agent_key_in(conn: &Connection) -> Result<(Vec<u8>, Vec<u8>)> {
+    if let Some(row) = conn
+        .query_row(
+            "SELECT pkcs8, public_key FROM agent_key WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?
+    {
+        return Ok(row);
+    }
+    let (pkcs8, public) = generate_agent_key()?;
+    conn.execute(
+        "INSERT INTO agent_key(id, pkcs8, public_key, created_at) VALUES(1, ?1, ?2, ?3)",
+        params![pkcs8, public, now_secs()],
+    )?;
+    Ok((pkcs8, public))
+}
+
+fn generate_agent_key() -> Result<(Vec<u8>, Vec<u8>)> {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow::anyhow!("key generation failed"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow::anyhow!("key generation failed"))?;
+    Ok((pkcs8.as_ref().to_vec(), pair.public_key().as_ref().to_vec()))
+}
+
+fn credential_active(conn: &Connection, cred_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM credentials WHERE cred_id=?1 AND revoked_at IS NULL)",
+        [cred_id],
+        |r| r.get(0),
+    )?)
+}
+
+const ROTATE_AGENT_KEY: &str = "Run `conversations credential rotate-agent-key` to replace it.";
+
 fn guest_writes_draining(conn: &Connection, session: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_interactions WHERE session_id=?1 AND drain_pending=1)",
@@ -2238,6 +2287,11 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if local_agent_key_id(&tx)?.as_deref() == Some(key_id(public_key).as_str()) {
+            bail!(
+                "This is this machine's own agent key. Sessions on this machine are approved to message each other automatically, so it needs no approval here. If their messages are refused because the key was revoked, run `conversations credential rotate-agent-key` instead."
+            );
+        }
         Self::check_project_grants_exist(&tx, &self.dir, grants)?;
         let cred_id = if kind == Kind::Owner && alg == Alg::Es256 {
             match super::vouch::approve_independently(&tx, public_key, label, grants, now_secs())? {
@@ -3597,9 +3651,20 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::revoke_in(&tx, cred_id, now, expected)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn revoke_in(
+        tx: &rusqlite::Transaction<'_>,
+        cred_id: &str,
+        now: i64,
+        expected: Option<&[String]>,
+    ) -> Result<Revocation> {
         if let Some(expected) = expected {
             ensure!(
-                Self::preview_in(&tx, cred_id)? == expected,
+                Self::preview_in(tx, cred_id)? == expected,
                 "affected approvals changed; review the revocation again"
             );
         }
@@ -3611,9 +3676,7 @@ impl Store {
             params![cred_id, now],
         )?;
         tx.execute("DELETE FROM vouch_reapproval WHERE cred_id=?1", [cred_id])?;
-        let result = Self::revoke_tree(&tx, cred_id, now)?;
-        tx.commit()?;
-        Ok(result)
+        Self::revoke_tree(tx, cred_id, now)
     }
 
     fn collect_tree(tx: &rusqlite::Transaction<'_>, cred_id: &str) -> Result<()> {
@@ -4872,28 +4935,63 @@ impl Store {
 
     /// This host's agent signing key (generated once, 0600 with the database).
     pub fn agent_key(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
-        if let Some(row) = self
+        agent_key_in(&self.conn)
+    }
+
+    /// What replacing this machine's agent key would revoke: empty unless the
+    /// key is still approved here.
+    pub fn agent_key_rotation_preview(&mut self) -> Result<Vec<String>> {
+        let tx = self
             .conn
-            .query_row(
-                "SELECT pkcs8, public_key FROM agent_key WHERE id = 1",
-                [],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?
-        {
-            return Ok(row);
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match local_agent_key_id(&tx)? {
+            Some(old) if credential_active(&tx, &old)? => Self::preview_in(&tx, &old),
+            _ => Ok(Vec::new()),
         }
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|_| anyhow::anyhow!("key generation failed"))?;
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| anyhow::anyhow!("key generation failed"))?;
-        let public = pair.public_key().as_ref().to_vec();
-        self.conn.execute(
-            "INSERT INTO agent_key(id, pkcs8, public_key, created_at) VALUES(1, ?1, ?2, ?3)",
-            params![pkcs8.as_ref(), public, now_secs()],
+    }
+
+    /// Replace this machine's agent key in one transaction. The old credential
+    /// is revoked (and kept) if still active, so anything signed with the old
+    /// key stays refused here. The next same-host message approves the new key.
+    pub fn rotate_agent_key(&mut self, now: i64, expected: &[String]) -> Result<AgentKeyRotation> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = local_agent_key_id(&tx)?;
+        let revoked = match &old {
+            Some(old) if credential_active(&tx, old)? => {
+                Some(Self::revoke_in(&tx, old, now, Some(expected))?)
+            }
+            _ => {
+                ensure!(
+                    expected.is_empty(),
+                    "affected approvals changed; review the revocation again"
+                );
+                None
+            }
+        };
+        let (pkcs8, public) = generate_agent_key()?;
+        tx.execute(
+            "INSERT INTO agent_key(id, pkcs8, public_key, created_at) VALUES(1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET pkcs8=excluded.pkcs8, public_key=excluded.public_key, created_at=excluded.created_at",
+            params![pkcs8, public, now],
         )?;
-        Ok((pkcs8.as_ref().to_vec(), public))
+        let machines = {
+            let mut stmt = tx.prepare(
+                "SELECT host_id, label FROM paired_machines WHERE unpaired_at IS NULL ORDER BY label, host_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        tx.commit()?;
+        Ok(AgentKeyRotation {
+            old,
+            new: key_id(&public),
+            revoked,
+            machines,
+        })
     }
 
     pub fn target_add(
@@ -5635,12 +5733,13 @@ impl Store {
     ) -> Result<()> {
         let host_key = self.host_public_key()?;
         let host_id = key_id(&host_key);
-        let (_, agent_public) = self.agent_key()?;
-        let agent_id = key_id(&agent_public);
         let now = now_secs();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read inside the transaction: a concurrent rotation is seen whole.
+        let (_, agent_public) = agent_key_in(&tx)?;
+        let agent_id = key_id(&agent_public);
         if let Some(source) = source {
             for (target, _) in recipients {
                 ensure!(
@@ -5673,6 +5772,20 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        // A handoff still starts; its first message gets this refusal.
+        if source.is_some() {
+            match &credential {
+                Some((_, _, Some(revoked))) => bail!(
+                    "This machine's agent key ({agent_id}) was revoked on {}, so sessions on this machine cannot message each other. {ROTATE_AGENT_KEY}",
+                    chrono::DateTime::from_timestamp(*revoked, 0)
+                        .map_or_else(|| "an unknown date".into(), |t| t.format("%-d %b %Y").to_string())
+                ),
+                Some((kind, _, None)) if Kind::parse(kind) != Some(Kind::Agent) => bail!(
+                    "This machine's agent key ({agent_id}) is approved here as a {kind} credential instead of this machine's agents, so sessions on this machine cannot message each other. {ROTATE_AGENT_KEY}"
+                ),
+                _ => {}
+            }
+        }
         let grants: Vec<_> = recipients
             .iter()
             .map(|(session, _)| Grant {

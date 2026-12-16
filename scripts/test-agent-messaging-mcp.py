@@ -153,14 +153,11 @@ class ManagedHost:
                     (session, native, int(time.time())))
 
     def approve_messages(self, sessions):
+        # The host approves its own agent key for same-host messages; returns that key's id.
         descriptor = self.credential("descriptor").strip()
-        public = self.credential("agent-key").splitlines()[0].split(": ", 1)[1]
-        grants = [arg for session in sessions for arg in ("--grant", f"session.write:{session}")]
-        approved = self.credential("add", "--kind", "agent", "--public-key", public,
-            "--label", "MCP process fixture", *grants)
         for session in sessions:
             self.credential("pair-peer", "--host", descriptor, "--session", session, "--label", "MCP peer")
-        return approved.splitlines()[0].split()[-1]
+        return self.credential("agent-key").splitlines()[1].split(": ", 1)[1]
 
     def close(self):
         for sock in self.registrations.values():

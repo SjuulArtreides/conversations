@@ -459,6 +459,9 @@ pub enum ClientMessage {
     /// re-reads its own database and interrupts interactions whose authority no
     /// longer holds.
     AuthorityChanged,
+    /// Sent on the owner-only host socket after `credential rotate-agent-key`:
+    /// publish the new agent public key and machine card to the server now.
+    AgentKeyChanged,
     /// Same-machine handoff, accepted only from the owner-only host socket.
     Handoff {
         source: String,
@@ -637,6 +640,12 @@ pub enum ServerMessage {
     /// Answer to `ClientMessage::AuthorityChanged`: what happened per session.
     Interruptions {
         sessions: Vec<Interruption>,
+    },
+    /// Answer to `ClientMessage::AgentKeyChanged`: whether the relay reattached
+    /// with the new machine card, and why publishing the key failed, if it did.
+    AgentKeyChangeResult {
+        reattached: bool,
+        publish_error: Option<String>,
     },
     Resize {
         cols: u16,
