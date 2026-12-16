@@ -169,6 +169,7 @@ impl Fixture {
             peer_inputs: Mutex::new(HashMap::new()),
             interactions: Interactions::default(),
             stream: super::StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             launch_env: super::LaunchEnv::default(),
@@ -6299,7 +6300,11 @@ exit 0
                     .await
                     .unwrap_err()
             );
-            assert!(refused.contains("refused"), "{refused}");
+            assert!(
+                refused.contains("This machine's agent key")
+                    && refused.contains("conversations credential rotate-agent-key"),
+                "{refused}"
+            );
             assert_eq!(inbox_of(machine.dir(), B).len(), 0, "a revoked key's messages are withheld");
         });
     }
@@ -7795,6 +7800,7 @@ exit 0
                 let Some(Lookup::Sent {
                     row,
                     query: Some(q),
+                    ..
                 }) = link::lookup(m.sender.dir(), B, &id, now).unwrap()
                 else {
                     panic!("not a pinned sent message")

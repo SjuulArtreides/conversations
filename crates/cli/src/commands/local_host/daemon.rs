@@ -162,6 +162,8 @@ pub(super) struct Host {
     peer_inputs: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     interactions: Interactions,
     stream: StreamState,
+    /// Reattach the relay, so the server gets this machine's current card.
+    relay_refresh: relay::RelayRefresh,
     transfers: super::transfers::TransferLedger,
     tuning: LaunchTuning,
     /// Resolved startup recipe. The daemon reads it once from the local
@@ -494,6 +496,7 @@ pub async fn run(
         peer_inputs: Mutex::new(HashMap::new()),
         interactions: Interactions::default(),
         stream: StreamState::default(),
+        relay_refresh: Default::default(),
         transfers: Default::default(),
         tuning: Default::default(),
         launch_env,
@@ -1737,6 +1740,20 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                             .into(),
                     }
                 }
+            };
+            write_message(&mut socket, &reply).await
+        }
+        ClientMessage::AgentKeyChanged => {
+            let kid = authz::store::Store::open(&host.dir)?
+                .local_agent_key_id()?
+                .unwrap_or_default();
+            let reattached = host
+                .relay_refresh
+                .reattach(kid, Duration::from_secs(10))
+                .await;
+            let reply = ServerMessage::AgentKeyChangeResult {
+                reattached: reattached.is_some(),
+                publish_error: reattached.and_then(Result::err),
             };
             write_message(&mut socket, &reply).await
         }
@@ -6151,6 +6168,7 @@ else: print('{}')
             peer_inputs: Mutex::new(HashMap::new()),
             interactions: Interactions::default(),
             stream: StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             launch_env: LaunchEnv::default(),
@@ -6229,6 +6247,7 @@ else: print('{}')
             peer_inputs: Mutex::new(HashMap::new()),
             interactions: Interactions::default(),
             stream: StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             launch_env: LaunchEnv::default(),
@@ -6487,6 +6506,7 @@ esac
                     peer_inputs: Mutex::new(HashMap::new()),
                     interactions: Interactions::default(),
         stream: StreamState::default(),
+        relay_refresh: Default::default(),
         transfers: Default::default(),
         tuning: Default::default(),
         launch_env: LaunchEnv::default(),
@@ -6593,6 +6613,7 @@ esac
             peer_inputs: Mutex::new(HashMap::new()),
             interactions: Interactions::default(),
             stream: StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             launch_env: LaunchEnv::default(),
@@ -6785,6 +6806,7 @@ esac
             peer_inputs: Mutex::new(HashMap::new()),
             interactions: Interactions::default(),
             stream: StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             launch_env: LaunchEnv::default(),
@@ -7599,6 +7621,7 @@ esac
             pending: Mutex::new(HashMap::new()),
             peer_inputs: Mutex::new(HashMap::new()),
             stream: StreamState::default(),
+            relay_refresh: Default::default(),
             transfers: Default::default(),
             tuning: Default::default(),
             interactions: Default::default(),

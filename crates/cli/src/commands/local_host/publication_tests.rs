@@ -1127,6 +1127,7 @@ fn host_on(dir: &Path, server: &str, cookie: Option<String>) -> Host {
         pending: Mutex::new(HashMap::new()),
         peer_inputs: Mutex::new(HashMap::new()),
         stream: StreamState::default(),
+        relay_refresh: Default::default(),
         transfers: Default::default(),
         tuning: Default::default(),
         interactions: Default::default(),

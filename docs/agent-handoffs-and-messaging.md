@@ -153,8 +153,18 @@ scope, whether it may edit files, the checks it must run, and how to report
 completion. A handoff child and its source can message each other right
 away: starting the handoff pins both sessions on this machine and approves
 the machine's own agent key for exactly those two sessions. If you revoked
-that agent key, it stays revoked and their messages are refused. Any other
-pair of sessions needs the trust setup below.
+that agent key, it stays revoked and their messages are refused with an error
+that says so. To replace it, run:
+
+```sh
+conversations credential rotate-agent-key
+```
+
+This revokes the old key here if it is still approved and creates a new one.
+Messages signed with the old key stay refused. Your other paired machines
+must pair this machine again (the command prints how), and teammates who
+approved this machine's agents must approve the new key. Any other pair of
+sessions needs the trust setup below.
 
 When the work is finished, review the result before assigning more work. If
 you use a one-task-at-a-time workflow, wait for the child's completed turn

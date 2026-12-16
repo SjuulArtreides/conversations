@@ -187,6 +187,141 @@ async fn private_sessions_on_the_same_host_can_message_with_an_offline_pair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_machine_agent_key_is_refused_by_name_until_it_is_rotated() {
+    let temp = tempfile::tempdir().unwrap();
+    let central = start_central(&temp.path().join("central")).await;
+    let transport = json!({"candidate_ips": ["127.0.0.1"]});
+    let mut host = NativeHost::new(&temp.path().join("a"), &central.url, transport.clone());
+    let mut peer = NativeHost::new(&temp.path().join("b"), &central.url, transport);
+    host.start().await;
+    host.start_session(S).await;
+    host.start_session(T).await;
+    peer.start().await;
+    let (host_id, peer_id) = (host.id(), peer.id());
+    host.cli(&["machine", "pair", &peer_id]);
+    peer.cli(&["machine", "pair", &host_id]);
+    let mut sender = host.mcp(S, false, &[]).await;
+    let mut recipient = host.mcp(T, false, &[]).await;
+
+    let sent = sender
+        .send_message(T, SECRET, "before", None)
+        .await
+        .unwrap();
+    assert_eq!(sent["status"], "queued");
+    let first_id = sent["id"].as_str().unwrap().to_owned();
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"][0]["text"], SECRET);
+    let pending = sender
+        .send_message(T, "signed with the first key", "pending", None)
+        .await
+        .unwrap();
+
+    // Replacing a key that is still approved revokes it, and what it signed.
+    let first = host.agent_key().1;
+    let rotated = host.cli(&["credential", "rotate-agent-key", "--yes"]);
+    assert!(
+        rotated.contains(&format!("Old key id: {first} (revoked here: ")),
+        "{rotated}"
+    );
+    assert!(
+        rotated.contains("Paired machines still trust the old key. Now, run this on each one:")
+            && rotated.contains(&format!(": conversations machine pair {host_id}")),
+        "{rotated}"
+    );
+    assert!(
+        rotated.contains("The host reconnected to the server with the new key"),
+        "{rotated}"
+    );
+    let (second_public, second) = host.agent_key();
+    assert_ne!(second, first);
+    assert!(
+        !central.recorded.containing(&second_public).is_empty(),
+        "the host was not asked to publish the new key"
+    );
+    assert_eq!(
+        recipient.receive(&[&first_id]).await.unwrap()["messages"],
+        json!([])
+    );
+    let sent = sender.send_message(T, REPLY, "after", None).await.unwrap();
+    assert_eq!(sent["status"], "queued");
+    let status = sender
+        .status(pending["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    // Same host: this host's own inbox answers for the replaced key.
+    assert_eq!(status["status"], "revoked", "{status}");
+    assert_eq!(status["stale"], false, "{status}");
+    let inbox = recipient.receive(&[]).await.unwrap();
+    assert_eq!(inbox["messages"][0]["text"], REPLY);
+    let reply_id = inbox["messages"][0]["id"].as_str().unwrap().to_owned();
+
+    // The paired machine refuses the new key until the printed step is run.
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(
+        listed["unreachable_machines"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    peer.cli(&["machine", "pair", &host_id]);
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(
+        listed["reachable_machines"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+
+    // A revoked key is refused by name before anything is signed or stored.
+    host.revoke(&second);
+    let sends = host.authz_count("SELECT COUNT(*) FROM agent_sends");
+    let refused = sender
+        .send_message(T, REVOKED, "revoked", None)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains(&format!(
+            "This machine's agent key ({second}) was revoked on"
+        )),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("Run `conversations credential rotate-agent-key`"),
+        "{refused}"
+    );
+    assert_eq!(host.authz_count("SELECT COUNT(*) FROM agent_sends"), sends);
+
+    // Approving the machine's own key by hand cannot bring it back.
+    let added = host
+        .command()
+        .args(["--server", &central.url, "credential", "--runtime-dir"])
+        .arg(&host.runtime)
+        .args(["add", "--kind", "agent", "--public-key", &second_public])
+        .args(["--label", "again", "--grant", &format!("session.write:{T}")])
+        .output()
+        .unwrap();
+    assert!(!added.status.success());
+    assert!(
+        String::from_utf8_lossy(&added.stderr).contains("rotate-agent-key"),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    let rotated = host.cli(&["credential", "rotate-agent-key", "--yes"]);
+    assert!(
+        rotated.contains(&format!("Old key id: {second}\n")),
+        "{rotated}"
+    );
+    let sent = sender
+        .send_message(T, GRANTED, "rotated", None)
+        .await
+        .unwrap();
+    assert_eq!(sent["status"], "queued");
+    assert_eq!(
+        recipient.receive(&[&reply_id]).await.unwrap()["messages"][0]["text"],
+        GRANTED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn codex_in_a_wrapped_zsh_binds_one_thread_and_exchanges_local_messages() {
     let temp = tempfile::tempdir().unwrap();
     let central = start_central(&temp.path().join("central")).await;

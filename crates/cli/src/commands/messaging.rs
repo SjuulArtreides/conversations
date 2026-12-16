@@ -728,20 +728,29 @@ impl MessagingClient {
             Some(link::Lookup::Received { state, source }) => Ok(json!({
                 "id": id, "status": state, "direction": "received", "session_id": source,
             })),
-            Some(link::Lookup::Sent { row, query }) => {
+            Some(link::Lookup::Sent {
+                row,
+                query,
+                unavailable,
+                answered,
+            }) => {
                 let target = row.target.clone();
-                let answer = match &query {
-                    Some(query) => self.exchange(query).await,
-                    None => Err(anyhow::anyhow!(
-                        "the recipient is no longer paired with the host this message went to"
-                    )),
+                let previous_key = query.is_none() && unavailable == link::PREVIOUS_AGENT_KEY;
+                let answer = match (&query, answered) {
+                    (_, Some(state)) => Ok(("executed".to_owned(), Some(state))),
+                    (Some(query), None) => self.exchange(query).await,
+                    (None, None) => Err(anyhow::anyhow!(unavailable)),
                 };
                 let status = link::after_query(&self.local_dir, *row, answer, now_secs())?;
                 Ok(json!({
                     "id": id, "status": status.state, "direction": "sent", "session_id": target,
                     "stale": status.unavailable.is_some(), "unavailable": status.unavailable,
                     "checked_at": status.checked_at.map(link::iso),
-                    "note": state_note(&status.state),
+                    "note": if previous_key && status.state != "revoked" {
+                        link::PREVIOUS_AGENT_KEY
+                    } else {
+                        state_note(&status.state)
+                    },
                 }))
             }
         }

@@ -27,6 +27,40 @@ use crate::commands::local_host::authz::{
 const CONCURRENT: usize = 1;
 const MAX_LINE: usize = MAX_REQUEST_BYTES * 2;
 
+/// Reattach the relay after the agent key changed, and report once it attached
+/// with that key's machine card and published the key.
+#[derive(Default)]
+pub(super) struct RelayRefresh {
+    reattach: tokio::sync::Notify,
+    /// The agent key id awaited, and where to send whether it was published.
+    waiting: std::sync::Mutex<Option<(String, PublishResult)>>,
+}
+
+type PublishResult = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+impl RelayRefresh {
+    /// `None` when the relay did not reattach in time; otherwise whether the
+    /// key was also published.
+    pub(super) async fn reattach(&self, kid: String, wait: Duration) -> Option<Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.waiting.lock().unwrap() = Some((kid, tx));
+        self.reattach.notify_one();
+        tokio::time::timeout(wait, rx).await.ok()?.ok()
+    }
+
+    fn attached(&self, kid: &str, result: Result<(), String>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        if waiting
+            .as_ref()
+            .is_some_and(|(expected, _)| expected == kid)
+        {
+            if let Some((_, tx)) = waiting.take() {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
 pub(super) async fn relay_loop(host: Arc<Host>) {
     let host_id = match host_id_blocking(&host).await {
         Ok(id) => id,
@@ -37,11 +71,18 @@ pub(super) async fn relay_loop(host: Arc<Host>) {
     };
     let mut delay = Duration::from_secs(2);
     loop {
-        match consume(&host, &host_id).await {
-            Ok(()) => return, // superseded; do not start an eviction war
-            Err(error) => {
-                eprintln!("Browser relay: {error:#}");
-                delay = (delay * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            result = consume(&host, &host_id) => match result {
+                Ok(()) => return, // superseded; do not start an eviction war
+                Err(error) => {
+                    eprintln!("Browser relay: {error:#}");
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            },
+            // The agent key changed: drop this stream and attach with the new card.
+            () = host.relay_refresh.reattach.notified() => {
+                delay = Duration::from_secs(2);
+                continue;
             }
         }
         tokio::time::sleep(delay).await;
@@ -70,13 +111,14 @@ pub(super) async fn consume(host: &Arc<Host>, host_id: &str) -> Result<()> {
         .as_str()
         .context("relay gave no challenge")?
         .to_owned();
-    let (public, sig, card) = {
+    let (public, sig, card_kid, card) = {
         let (dir, nonce) = (host.dir.clone(), nonce.clone());
         tokio::task::spawn_blocking(move || -> Result<_> {
             let (public, sig) = authz::attest::attach_proof(&dir, &nonce)?;
             Ok((
                 public,
                 sig,
+                crate::commands::local_host::agent_link::agent_public(&dir)?.1,
                 crate::commands::local_host::machines::card(&dir)?,
             ))
         })
@@ -117,9 +159,11 @@ pub(super) async fn consume(host: &Arc<Host>, host_id: &str) -> Result<()> {
                 {
                     *reply_token.lock().unwrap() = token;
                 }
-                let host = host.clone();
+                let (host, card_kid) = (host.clone(), card_kid.clone());
                 tokio::spawn(async move {
-                    let _ = publish_agent_key(&host).await;
+                    let result = publish_agent_key(&host).await;
+                    host.relay_refresh
+                        .attached(&card_kid, result.map_err(|e| format!("{e:#}")));
                 });
                 continue;
             }

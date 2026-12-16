@@ -359,10 +359,20 @@ pub enum CredentialCommand {
     Identity,
     /// Print the pairing descriptor (public key) to paste into the browser.
     Descriptor,
-    /// Print THIS machine's agent signing key. The recipient approves it once with
-    /// `credential add --kind agent --public-key <this>` and grants it
-    /// `session.write:<session>` per session it may message.
+    /// Print THIS machine's agent signing key, for messaging a session on ANOTHER
+    /// machine: that machine's owner approves it with `credential add --kind agent
+    /// --public-key <this>` and a `session.write:<session>` grant per session.
+    /// Sessions on this machine need no approval.
     AgentKey,
+    /// Replace THIS machine's agent signing key, for example after it was
+    /// revoked here. Revokes the old key if it is still approved; anything
+    /// signed with it stays refused. Paired machines must pair again and
+    /// teammates must approve the new key.
+    RotateAgentKey {
+        /// Confirm the displayed revocation scope without reading stdin.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Pin a recipient session for agent messages: its host descriptor (from
     /// `credential descriptor` on that machine) and session id. Messages are
     /// signed for exactly that host; discovery never chooses a destination.
@@ -920,6 +930,7 @@ pub fn credential(args: &CredentialArgs) -> Result<()> {
             let (public, kid) = agent_link::agent_public(&dir)?;
             println!("Agent public key (standard base64): {public}\nKey id: {kid}");
         }
+        CredentialCommand::RotateAgentKey { yes } => rotate_agent_key(&dir, *yes)?,
         CredentialCommand::PairPeer {
             host,
             session,
@@ -1371,6 +1382,115 @@ fn confirm_revocation(expected: &[String], yes: bool) -> Result<()> {
     Ok(())
 }
 
+fn rotate_agent_key(dir: &Path, yes: bool) -> Result<()> {
+    authz::ensure_dir(dir)?;
+    let mut store = authz::store::Store::open(dir)?;
+    let expected = store.agent_key_rotation_preview()?;
+    if !expected.is_empty() {
+        eprintln!("The current key is still approved here. Replacing it revokes:");
+    }
+    for item in &expected {
+        eprintln!("  {item}");
+    }
+    if !yes {
+        eprintln!("Replace this machine's agent key? Type yes to confirm.");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        anyhow::ensure!(answer.trim() == "yes", "rotation cancelled");
+    }
+    let rotation = store.rotate_agent_key(authz::store::now_secs(), &expected)?;
+    let host_id = store.host_id()?;
+    drop(store);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (host_running, interrupted, reattached) = runtime.block_on(async {
+        let running = host_sock_present(dir).await;
+        let interrupted = match request(dir, ClientMessage::AuthorityChanged).await {
+            Ok(ServerMessage::Interruptions { sessions }) => Some(sessions),
+            _ => None,
+        };
+        let reattached = match request(dir, ClientMessage::AgentKeyChanged).await {
+            Ok(ServerMessage::AgentKeyChangeResult {
+                reattached,
+                publish_error,
+            }) => Some((reattached, publish_error)),
+            _ => None,
+        };
+        (running, interrupted, reattached)
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+
+    println!("Replaced this machine's agent key.");
+    match (&rotation.old, &rotation.revoked) {
+        (Some(old), Some(revoked)) => println!(
+            "Old key id: {old} (revoked here: {} grant(s), {} queued message(s))",
+            revoked.grants, revoked.messages
+        ),
+        (Some(old), None) => println!("Old key id: {old}"),
+        (None, _) => {}
+    }
+    println!("New key id: {}", rotation.new);
+    if rotation.revoked.is_some() {
+        print_interruptions(interrupted);
+    }
+    let when = match (&reattached, host_running) {
+        (Some((true, None)), _) => {
+            println!("The host gave the server the new key.");
+            "Now"
+        }
+        (Some((true, Some(error))), _) => {
+            println!(
+                "The host reconnected to the server with the new key, but could not publish it for teammates yet: {error}"
+            );
+            "Now"
+        }
+        (Some((false, _)), _) => {
+            println!("The host has not reconnected to the server with the new key yet.");
+            "Once this host is connected to the server again"
+        }
+        (None, true) => {
+            println!(
+                "The running host did not take the new key. It may be older than this command; restart the local host so the server gets the new key."
+            );
+            "After restarting the local host"
+        }
+        (None, false) => {
+            println!(
+                "No local host is running. The server gets the new key when the host next starts."
+            );
+            "After starting the local host"
+        }
+    };
+    if !rotation.machines.is_empty() {
+        println!("Paired machines still trust the old key. {when}, run this on each one:");
+        for (_, label) in &rotation.machines {
+            println!("  {label}: conversations machine pair {host_id}");
+        }
+    }
+    println!(
+        "If teammates approved this machine's agents, they need to approve the new key. Their share dialog will show a new 6-word code."
+    );
+    Ok(())
+}
+
+fn print_interruptions(interrupted: Option<Vec<protocol::Interruption>>) {
+    match interrupted {
+        None => println!(
+            "Interruption unavailable: the local host is not running. Queued work stays refused; an interaction already running was not interrupted."
+        ),
+        Some(sessions) if sessions.is_empty() => {
+            println!("No running interaction used this credential")
+        }
+        Some(sessions) => {
+            for interruption in sessions {
+                let outcome = protocol::CancelOutcome::describe(interruption.outcome);
+                println!("Session {}: {outcome}", interruption.session);
+            }
+        }
+    }
+}
+
 fn revoke_credential(dir: &Path, credential_id: &str, json: bool, yes: bool) -> Result<()> {
     let expected = authz::store::Store::open(dir)?.revocation_preview(credential_id)?;
     confirm_revocation(&expected, yes)?;
@@ -1400,20 +1520,7 @@ fn revoke_credential(dir: &Path, credential_id: &str, json: bool, yes: bool) -> 
             revoked.grants, revoked.delegations, revoked.messages
         );
     }
-    match interrupted {
-        None => println!(
-            "Interruption unavailable: the local host is not running. Queued work stays refused; an interaction already running was not interrupted."
-        ),
-        Some(sessions) if sessions.is_empty() => {
-            println!("No running interaction used this credential")
-        }
-        Some(sessions) => {
-            for interruption in sessions {
-                let outcome = protocol::CancelOutcome::describe(interruption.outcome);
-                println!("Session {}: {outcome}", interruption.session);
-            }
-        }
-    }
+    print_interruptions(interrupted);
     Ok(())
 }
 

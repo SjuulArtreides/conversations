@@ -449,6 +449,9 @@ pub fn begin_send(
             "the recipient pairing changed since this message was prepared; use a new idempotency key"
         );
         return Ok(match row.state.as_str() {
+            "prepared" if store.local_agent_key_id()?.as_deref() != Some(row.kid.as_str()) => {
+                bail!(PREVIOUS_AGENT_KEY)
+            }
             "prepared" if now <= row.exp => Begin::Post(prepared_from(&row, host_key)),
             "prepared" => bail!(
                 "delivery unknown for message {}; the signed request expired. Use messages_status with this message_id before deciding whether to send a new message",
@@ -884,12 +887,19 @@ pub enum Lookup {
     /// A message `session` received: this host's own inbox record.
     Received { state: String, source: String },
     /// A message `session` sent: ask its recipient host with `query`, which is
-    /// `None` when that host is no longer the one paired for the recipient.
+    /// `None`, for the reason in `unavailable`, when it cannot be asked.
+    /// `answered` is this host's own inbox state for a same-host message
+    /// signed with a replaced key.
     Sent {
         row: Box<SendRow>,
         query: Option<Prepared>,
+        unavailable: &'static str,
+        answered: Option<String>,
     },
 }
+
+/// The recipient host only answers about messages from the key that asks.
+pub const PREVIOUS_AGENT_KEY: &str = "This message was signed with this machine's previous agent key, so its status can no longer be checked. If it still matters, send it again with a new idempotency_key.";
 
 pub fn lookup(dir: &Path, session: &str, id: &str, now: i64) -> Result<Option<Lookup>> {
     let mut store = open(dir)?;
@@ -902,7 +912,21 @@ pub fn lookup(dir: &Path, session: &str, id: &str, now: i64) -> Result<Option<Lo
         } else {
             store.target(&row.target)?
         };
+        let mut unavailable =
+            "the recipient is no longer paired with the host this message went to";
+        let mut answered = None;
         let query = match route {
+            _ if store.local_agent_key_id()?.as_deref() != Some(row.kid.as_str()) => {
+                unavailable = PREVIOUS_AGENT_KEY;
+                if row.host_id == store.host_id()?
+                    && payload_field(&row.payload, "/op").as_deref() == Some("agent.message")
+                {
+                    let jti = payload_field(&row.payload, "/jti")
+                        .context("stored envelope has no operation id")?;
+                    answered = Some(store.inbox_state(&row.kid, &row.target, &jti, None)?);
+                }
+                None
+            }
             Some((host_id, host_key, _))
                 if host_id == row.host_id && !store.machine_unpaired(&host_id)? =>
             {
@@ -913,6 +937,8 @@ pub fn lookup(dir: &Path, session: &str, id: &str, now: i64) -> Result<Option<Lo
         return Ok(Some(Lookup::Sent {
             row: Box::new(row),
             query,
+            unavailable,
+            answered,
         }));
     }
     Ok(store
