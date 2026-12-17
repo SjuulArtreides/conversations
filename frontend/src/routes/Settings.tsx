@@ -12,6 +12,7 @@ import { LocalMachines } from "@/components/LocalMachines";
 import { PairMyMachines } from "@/components/PairMyMachines";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
 import { BrowserKeyDirectory } from "@/components/BrowserKeyDirectory";
+import { PublishedKeys } from "@/components/PublishedKeys";
 import { HostPairing } from "@/components/HostPairing";
 import { HostSetup } from "@/components/HostSetup";
 import { ConnectDevice } from "@/components/ConnectDevice";
@@ -644,6 +645,11 @@ export function Settings() {
             <Card>
               <div className="p-5">
                 <HostSetup active={activeSection === "access"} />
+              </div>
+            </Card>
+            <Card>
+              <div className="p-5">
+                <PublishedKeys />
               </div>
             </Card>
             {pairing.hosts.filter(isPinned).length >= 2 && (

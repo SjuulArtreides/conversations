@@ -179,6 +179,54 @@ pub struct MachineCard {
     pub label: String,
 }
 
+/// A machine card whose signature was checked against its host's identity key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCard {
+    /// `base64url(SHA-256(identity key))`.
+    pub host_id: String,
+    /// Raw Ed25519 agent public key.
+    pub agent_key: Vec<u8>,
+    /// As signed; callers normalize it for display or storage.
+    pub label: String,
+}
+
+/// Check that `signed` is a machine card signed by the raw Ed25519 identity
+/// key `host_key`, for that same host, naming an Ed25519 agent key.
+pub fn verify_machine_card(host_key: &[u8], signed: &Signed) -> Result<VerifiedCard, &'static str> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use sha2::Digest;
+    if host_key.len() != 32 {
+        return Err("machine identity keys are Ed25519");
+    }
+    let payload = B64
+        .decode(&signed.p)
+        .map_err(|_| "machine card is not base64url")?;
+    let sig = B64
+        .decode(&signed.s)
+        .map_err(|_| "machine card is not base64url")?;
+    let mut message = HOST_DOMAIN.to_vec();
+    message.extend_from_slice(&payload);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, host_key)
+        .verify(&message, &sig)
+        .map_err(|_| "machine card is not signed by that machine")?;
+    let card: MachineCard =
+        serde_json::from_slice(&payload).map_err(|_| "machine card is malformed")?;
+    let host_id = B64.encode(sha2::Sha256::digest(host_key));
+    if card.v != 1 || card.typ != "machine_card" || card.host != host_id {
+        return Err("machine card is for another machine");
+    }
+    let agent_key = B64
+        .decode(&card.agent_key)
+        .ok()
+        .filter(|k| k.len() == 32)
+        .ok_or("machine card names no Ed25519 agent key")?;
+    Ok(VerifiedCard {
+        host_id,
+        agent_key,
+        label: card.label,
+    })
+}
+
 /// Longest machine card a host may present (payload + signature, base64url).
 pub const MAX_MACHINE_CARD_BYTES: usize = 1024;
 

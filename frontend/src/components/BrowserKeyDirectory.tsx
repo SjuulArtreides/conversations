@@ -5,6 +5,7 @@ import { useAuth } from "@/lib/useAuth";
 import { useBrowserPublication } from "@/lib/browserPublication";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { keyStatus } from "@/components/PublishedKeys";
 
 /** Public discovery candidates, never an authorization decision. */
 export function BrowserKeyDirectory({
@@ -135,6 +136,10 @@ export function BrowserKeyDirectory({
                       Coding agent · MCP
                     </span>
                   )}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {keyStatus(published)} · published{" "}
+                  {published.created_at.slice(0, 10)}
                 </p>
                 <code className="block break-all select-all text-xs">
                   {published.kid}

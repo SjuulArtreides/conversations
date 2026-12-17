@@ -599,7 +599,7 @@ impl Repository for PostgresRepo {
     }
 
     async fn browser_keys(&self, email: &str) -> Result<Vec<crate::user_keys::BrowserKey>> {
-        let rows = sqlx::query("SELECT kid, alg, public_key, label, created_at FROM browser_keys WHERE user_email = $1 ORDER BY created_at, kid")
+        let rows = sqlx::query("SELECT kid, alg, public_key, label, created_at, host_id IS NOT NULL AS linked FROM browser_keys WHERE user_email = $1 ORDER BY created_at, kid")
             .bind(email).fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
@@ -609,6 +609,7 @@ impl Repository for PostgresRepo {
                 public_key: r.get("public_key"),
                 label: r.get("label"),
                 created_at: r.get("created_at"),
+                linked: r.get("linked"),
             })
             .collect())
     }
@@ -653,18 +654,40 @@ impl Repository for PostgresRepo {
         &self,
         c: &crate::user_keys::Challenge,
         key: &crate::user_keys::BrowserKey,
+        host_id: Option<&str>,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let mut tx = self.pool.begin().await?;
         let removed = sqlx::query("DELETE FROM browser_key_challenges WHERE challenge=$1 AND user_email=$2 AND payload=$3 AND expires_at >= $4")
             .bind(&c.challenge).bind(&c.user_email).bind(&c.payload).bind(now).execute(&mut *tx).await?.rows_affected();
         if removed != 1 {
-            return Ok(false);
+            return Ok(None);
         }
-        sqlx::query("INSERT INTO browser_keys(user_email,kid,alg,public_key,label,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label")
-            .bind(&c.user_email).bind(&key.kid).bind(&key.alg).bind(&key.public_key).bind(&key.label).bind(key.created_at).execute(&mut *tx).await?;
+        let (tied, created): (Option<String>, chrono::DateTime<chrono::Utc>) = sqlx::query_as("INSERT INTO browser_keys(user_email,kid,alg,public_key,label,created_at,host_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label, host_id=COALESCE(browser_keys.host_id, excluded.host_id) RETURNING host_id, created_at")
+            .bind(&c.user_email).bind(&key.kid).bind(&key.alg).bind(&key.public_key).bind(&key.label).bind(key.created_at).bind(host_id).fetch_one(&mut *tx).await?;
+        if let Some(host_id) = host_id {
+            sqlx::query("DELETE FROM browser_keys WHERE user_email=$1 AND alg='ed25519' AND host_id=$2 AND kid<>$3 AND created_at < $4")
+                .bind(&c.user_email).bind(host_id).bind(&key.kid).bind(created).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(tied.is_some()))
+    }
+
+    async fn agent_key_linked(&self, email: &str, kid: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM browser_keys WHERE user_email=$1 AND kid=$2 AND alg='ed25519' AND host_id IS NOT NULL)")
+            .bind(email).bind(kid).fetch_one(&self.pool).await?)
+    }
+
+    async fn delete_browser_key(&self, email: &str, kid: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("DELETE FROM browser_keys WHERE user_email=$1 AND kid=$2")
+                .bind(email)
+                .bind(kid)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
     }
 
     async fn search_users(&self, q: Option<&str>, limit: i64) -> Result<Vec<User>> {

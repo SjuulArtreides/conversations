@@ -4,6 +4,8 @@ export interface PublishedBrowserKey {
   public_key: string;
   label: string;
   created_at: string;
+  /** Tied to its machine: that machine's current coding agent key. */
+  linked?: boolean;
 }
 export interface KeyDirectoryUser {
   email: string;
@@ -375,6 +377,7 @@ export const api = {
         body: JSON.stringify({ public_key, label }),
       },
     ),
+  removePublishedKey: (kid: string) => del(`/api/user-keys/${enc(kid)}`),
   publishBrowserKey: (challenge: string, signature: string) =>
     request<{ key: PublishedBrowserKey }>("/api/user-keys", {
       method: "POST",

@@ -153,15 +153,23 @@ pub(super) async fn consume(host: &Arc<Host>, host_id: &str) -> Result<()> {
             };
             let data = data.trim();
             if data.contains(r#""attached""#) {
-                if let Some(token) = serde_json::from_str::<serde_json::Value>(data)
-                    .ok()
+                let attached = serde_json::from_str::<serde_json::Value>(data).ok();
+                if let Some(token) = attached
+                    .as_ref()
                     .and_then(|v| v["reply_token"].as_str().map(str::to_owned))
                 {
                     *reply_token.lock().unwrap() = token;
                 }
+                // Newer servers say whether this host's current agent key is
+                // listed and tied to a host; publish only when it is not.
+                let listed = attached.and_then(|v| v["agent_key_published"].as_bool());
                 let (host, card_kid) = (host.clone(), card_kid.clone());
                 tokio::spawn(async move {
-                    let result = publish_agent_key(&host).await;
+                    let result = match listed {
+                        Some(true) => Ok(()),
+                        Some(false) => publish_agent_key(&host, true).await,
+                        None => publish_agent_key(&host, false).await,
+                    };
                     host.relay_refresh
                         .attached(&card_kid, result.map_err(|e| format!("{e:#}")));
                 });
@@ -220,7 +228,7 @@ static PUBLISHED_AGENT_KEYS: std::sync::OnceLock<
 /// Best-effort publication of this host's public Ed25519 agent key to
 /// `/api/user-keys` so teammates can discover and approve it in the web Share
 /// dialog without CLI commands. Publication never grants authority on any host.
-async fn publish_agent_key(host: &Host) -> Result<()> {
+async fn publish_agent_key(host: &Host, again: bool) -> Result<()> {
     let dir = host.dir.clone();
     let (public_key, expected_kid, label) = tokio::task::spawn_blocking(move || -> Result<_> {
         let (public_key, kid) = crate::commands::local_host::agent_link::agent_public(&dir)?;
@@ -230,11 +238,12 @@ async fn publish_agent_key(host: &Host) -> Result<()> {
     })
     .await??;
     let cache_key = (host.server.clone(), expected_kid.clone());
-    if PUBLISHED_AGENT_KEYS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .contains(&cache_key)
+    if !again
+        && PUBLISHED_AGENT_KEYS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&cache_key)
     {
         return Ok(());
     }
