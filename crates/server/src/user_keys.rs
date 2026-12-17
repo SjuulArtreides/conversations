@@ -5,8 +5,9 @@ use crate::{
     AppState,
 };
 use axum::{
-    extract::{Query, State},
-    routing::{get, post},
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::{
@@ -14,6 +15,7 @@ use base64::{
     Engine,
 };
 use chrono::{DateTime, Utc};
+use conversations_core::host_relay::verify_machine_card;
 use ring::{digest, signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -183,14 +185,52 @@ async fn finish(
         label: statement.label,
         created_at: Utc::now(),
     };
-    if !state.repo.publish_browser_key(&c, &key, now).await? {
+    let host_id = (key.alg == "ed25519")
+        .then(|| card_host(&state, &email, &public))
+        .flatten();
+    if !state
+        .repo
+        .publish_browser_key(&c, &key, host_id.as_deref(), now)
+        .await?
+    {
         return Err(invalid());
     }
     Ok(Json(json!({"key":key})))
+}
+
+/// The one host connected for `email` right now whose machine card, signed by
+/// the identity key it proved when connecting, carries `agent_key`. A card
+/// proves only what its host signed, so two hosts naming the key tie it to none.
+fn card_host(state: &AppState, email: &str, agent_key: &[u8]) -> Option<String> {
+    let mut hosts = state
+        .host_relay
+        .attached_by(email)
+        .into_iter()
+        .filter_map(|host| {
+            let key = URL_SAFE_NO_PAD.decode(&host.key).ok()?;
+            let card = verify_machine_card(&key, host.card.as_ref()?).ok()?;
+            (card.host_id == host.id && card.agent_key == agent_key).then_some(host.id)
+        });
+    let host = hosts.next()?;
+    hosts.next().is_none().then_some(host)
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(kid): Path<String>,
+) -> Result<StatusCode> {
+    let email = owner(user)?;
+    if state.repo.delete_browser_key(&email, &kid).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/user-keys", get(directory).post(finish))
         .route("/api/user-keys/challenge", post(begin))
+        .route("/api/user-keys/{kid}", delete(remove))
 }

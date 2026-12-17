@@ -653,6 +653,7 @@ impl Repository for PostgresRepo {
         &self,
         c: &crate::user_keys::Challenge,
         key: &crate::user_keys::BrowserKey,
+        host_id: Option<&str>,
         now: i64,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
@@ -661,10 +662,26 @@ impl Repository for PostgresRepo {
         if removed != 1 {
             return Ok(false);
         }
-        sqlx::query("INSERT INTO browser_keys(user_email,kid,alg,public_key,label,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label")
-            .bind(&c.user_email).bind(&key.kid).bind(&key.alg).bind(&key.public_key).bind(&key.label).bind(key.created_at).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO browser_keys(user_email,kid,alg,public_key,label,created_at,host_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_email,kid) DO UPDATE SET label=excluded.label, host_id=COALESCE(excluded.host_id, browser_keys.host_id)")
+            .bind(&c.user_email).bind(&key.kid).bind(&key.alg).bind(&key.public_key).bind(&key.label).bind(key.created_at).bind(host_id).execute(&mut *tx).await?;
+        if let Some(host_id) = host_id {
+            sqlx::query("DELETE FROM browser_keys WHERE user_email=$1 AND alg='ed25519' AND host_id=$2 AND kid<>$3")
+                .bind(&c.user_email).bind(host_id).bind(&key.kid).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn delete_browser_key(&self, email: &str, kid: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("DELETE FROM browser_keys WHERE user_email=$1 AND kid=$2")
+                .bind(email)
+                .bind(kid)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
     }
 
     async fn search_users(&self, q: Option<&str>, limit: i64) -> Result<Vec<User>> {

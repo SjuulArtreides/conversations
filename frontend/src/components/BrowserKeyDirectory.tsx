@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/useAuth";
 import { useBrowserPublication } from "@/lib/browserPublication";
@@ -23,6 +23,27 @@ export function BrowserKeyDirectory({
     queryFn: () => api.userKeyDirectory(query),
     enabled: !!user,
   });
+  const remove = useMutation({
+    mutationFn: (kid: string) => api.removePublishedKey(kid),
+    onSuccess: () => {
+      setMessage("Key removed. Hosts that already trust it are not changed.");
+      void directory.refetch();
+    },
+    onError: (error) => setMessage(error.message),
+  });
+  const confirmRemove = (published: {
+    kid: string;
+    label: string;
+    created_at: string;
+  }) => {
+    setMessage("");
+    if (
+      window.confirm(
+        `Remove "${published.label}" (fingerprint ${published.kid.slice(0, 8)}…, published ${published.created_at.slice(0, 10)}) from your published keys?\n\nPeople can no longer find it to share with you. Hosts that already trust it are not changed. A machine that is still running publishes its current key again the next time its host starts.`,
+      )
+    )
+      remove.mutate(published.kid);
+  };
   const publishKey = () => {
     setMessage("");
     setPublicationMessage("");
@@ -146,6 +167,18 @@ export function BrowserKeyDirectory({
                 >
                   Copy fingerprint
                 </Button>
+                {user?.email === person.email && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="ml-2"
+                    disabled={remove.isPending}
+                    aria-label={`Remove ${published.label} (${published.kid})`}
+                    onClick={() => confirmRemove(published)}
+                  >
+                    Remove
+                  </Button>
+                )}
               </div>
             ))}
           </li>

@@ -254,3 +254,219 @@ async fn publication_requires_possession_owner_and_fresh_challenge() {
 
     task.abort();
 }
+
+/// A signed machine card for `host` naming `agent` as its agent key.
+fn card(
+    host: &Ed25519KeyPair,
+    host_id: &str,
+    agent: &Ed25519KeyPair,
+) -> conversations_core::host_relay::Signed {
+    let payload = serde_json::to_vec(&conversations_core::host_relay::MachineCard {
+        v: 1,
+        typ: "machine_card".into(),
+        host: host_id.into(),
+        agent_key: URL_SAFE_NO_PAD.encode(agent.public_key().as_ref()),
+        label: "Mac".into(),
+    })
+    .unwrap();
+    let mut message = conversations_core::host_relay::HOST_DOMAIN.to_vec();
+    message.extend_from_slice(&payload);
+    conversations_core::host_relay::Signed {
+        p: URL_SAFE_NO_PAD.encode(&payload),
+        s: URL_SAFE_NO_PAD.encode(host.sign(&message).as_ref()),
+    }
+}
+
+async fn publish_agent(http: &reqwest::Client, base: &str, agent: &Ed25519KeyPair) {
+    let public = STANDARD.encode(agent.public_key().as_ref());
+    let challenge: Value = http
+        .post(format!("{base}/api/user-keys/challenge"))
+        .header("x-demo-user", "alice@example.com")
+        .json(&json!({"public_key": public, "label": "Mac (agent)", "alg": "ed25519"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let payload = challenge["payload"].as_str().unwrap();
+    let signature = URL_SAFE_NO_PAD.encode(
+        agent
+            .sign(format!("conversations-browser-key/v1\n{payload}").as_bytes())
+            .as_ref(),
+    );
+    let status = http
+        .post(format!("{base}/api/user-keys"))
+        .header("x-demo-user", "alice@example.com")
+        .json(&json!({"challenge": challenge["challenge"], "signature": signature}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 200);
+}
+
+fn ed25519() -> Ed25519KeyPair {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+}
+
+fn id_of(key: &Ed25519KeyPair) -> String {
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        key.public_key().as_ref(),
+    ))
+}
+
+#[tokio::test]
+async fn an_agent_key_replaces_older_keys_from_its_host_and_owners_can_remove_keys() {
+    let repo = SqliteRepo::connect("sqlite::memory:").await.unwrap();
+    for (email, name) in [("alice@example.com", "Alice"), ("bob@example.com", "Bob")] {
+        repo.upsert_user(email, Some(name)).await.unwrap();
+    }
+    let state = AppState::new(
+        Arc::new(repo),
+        Arc::new(Config {
+            auth_enabled: false,
+            ..Config::default()
+        }),
+    );
+    let relay = state.host_relay.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task =
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let publish = |agent| publish_agent(&http, &base, agent);
+    let listed = || {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let directory: Value = http
+                .get(format!("{base}/api/user-keys?q=Alice"))
+                .header("x-demo-user", "bob@example.com")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut kids: Vec<String> = directory["users"][0]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["kid"].as_str().unwrap().to_owned())
+                .collect();
+            kids.sort();
+            kids
+        }
+    };
+    let sorted = |mut kids: Vec<String>| {
+        kids.sort();
+        kids
+    };
+    let attach = |host: &Ed25519KeyPair, card| {
+        relay
+            .attach(
+                "alice@example.com",
+                &id_of(host),
+                &URL_SAFE_NO_PAD.encode(host.public_key().as_ref()),
+                Some(card),
+            )
+            .unwrap()
+    };
+
+    // A host's new agent key replaces the one it published before.
+    let (host_a, host_b) = (ed25519(), ed25519());
+    let (first, second) = (ed25519(), ed25519());
+    let _a = attach(&host_a, card(&host_a, &id_of(&host_a), &first));
+    publish(&first).await;
+    assert_eq!(listed().await, vec![id_of(&first)]);
+    let _a = attach(&host_a, card(&host_a, &id_of(&host_a), &second));
+    publish(&second).await;
+    assert_eq!(listed().await, vec![id_of(&second)]);
+
+    // Another host's key is kept.
+    let other = ed25519();
+    let _b = attach(&host_b, card(&host_b, &id_of(&host_b), &other));
+    publish(&other).await;
+    assert_eq!(listed().await, sorted(vec![id_of(&second), id_of(&other)]));
+
+    // A card that does not carry the key, or claims another host, ties it to
+    // no host, so nothing is replaced.
+    let (loose, forged) = (ed25519(), ed25519());
+    publish(&loose).await;
+    let impostor = ed25519();
+    let _c = attach(&impostor, card(&impostor, &id_of(&host_a), &forged));
+    publish(&forged).await;
+    let all = sorted(vec![
+        id_of(&second),
+        id_of(&other),
+        id_of(&loose),
+        id_of(&forged),
+    ]);
+    assert_eq!(listed().await, all);
+
+    // Two hosts whose cards both name a key tie it to neither.
+    drop((_b, _c));
+    let (host_d, host_e, shared) = (ed25519(), ed25519(), ed25519());
+    let _d = attach(&host_d, card(&host_d, &id_of(&host_d), &shared));
+    let _e = attach(&host_e, card(&host_e, &id_of(&host_e), &shared));
+    publish(&shared).await;
+    let next = ed25519();
+    let _d = attach(&host_d, card(&host_d, &id_of(&host_d), &first));
+    publish(&first).await;
+    let _e = attach(&host_e, card(&host_e, &id_of(&host_e), &next));
+    publish(&next).await;
+    let all = sorted(vec![
+        id_of(&second),
+        id_of(&other),
+        id_of(&loose),
+        id_of(&forged),
+        id_of(&shared),
+        id_of(&first),
+        id_of(&next),
+    ]);
+    assert_eq!(listed().await, all);
+
+    // Only the owner can remove a key; an unknown key looks the same.
+    let remove = |owner: &str, kid: String| {
+        http.delete(format!("{base}/api/user-keys/{kid}"))
+            .header("x-demo-user", owner)
+            .send()
+    };
+    assert_eq!(
+        remove("bob@example.com", id_of(&loose))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        remove("alice@example.com", id_of(&ed25519()))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(listed().await, all);
+    assert_eq!(
+        remove("alice@example.com", id_of(&loose))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        listed().await,
+        sorted(vec![
+            id_of(&second),
+            id_of(&other),
+            id_of(&forged),
+            id_of(&shared),
+            id_of(&first),
+            id_of(&next)
+        ])
+    );
+
+    task.abort();
+}

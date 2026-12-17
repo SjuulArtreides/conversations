@@ -893,13 +893,18 @@ pub trait Repository:
         email: &str,
         now: i64,
     ) -> Result<Option<crate::user_keys::Challenge>>;
-    /// Atomically consume a fresh challenge and publish its verified key.
+    /// Atomically consume a fresh challenge and publish its verified key. With
+    /// `host_id`, older agent keys the same account published for that host
+    /// are removed in the same transaction.
     async fn publish_browser_key(
         &self,
         challenge: &crate::user_keys::Challenge,
         key: &crate::user_keys::BrowserKey,
+        host_id: Option<&str>,
         now: i64,
     ) -> Result<bool>;
+    /// Remove one of `email`'s own published keys. `false` when it has none with that id.
+    async fn delete_browser_key(&self, email: &str, kid: &str) -> Result<bool>;
 
     /// Replace a session's sharing settings. Validates `visibility`. For
     /// `restricted`, `emails` becomes the share list; for `organization` the

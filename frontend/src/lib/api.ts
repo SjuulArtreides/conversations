@@ -375,6 +375,7 @@ export const api = {
         body: JSON.stringify({ public_key, label }),
       },
     ),
+  removePublishedKey: (kid: string) => del(`/api/user-keys/${enc(kid)}`),
   publishBrowserKey: (challenge: string, signature: string) =>
     request<{ key: PublishedBrowserKey }>("/api/user-keys", {
       method: "POST",

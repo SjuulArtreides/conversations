@@ -19,13 +19,12 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use conversations_core::host_relay::{MachineCard, Signed, HOST_DOMAIN};
-use ring::signature;
+use conversations_core::host_relay::{verify_machine_card, MachineCard, Signed};
 use serde::Serialize;
 
 use super::authz::{
     self,
-    envelope::{key_id, HOST_SCOPE},
+    envelope::HOST_SCOPE,
     store::{now_secs, PairedMachine, RefusedMachine, Revocation, Store},
 };
 
@@ -84,34 +83,11 @@ pub fn card(dir: &Path) -> Result<Signed> {
 
 /// Check `signed` against the identity key `host_key` the caller trusts.
 pub fn verify_card(host_key: &[u8], signed: &Signed) -> Result<Card> {
-    ensure!(host_key.len() == 32, "machine identity keys are Ed25519");
-    let payload = B64
-        .decode(&signed.p)
-        .context("machine card is not base64url")?;
-    let sig = B64
-        .decode(&signed.s)
-        .context("machine card is not base64url")?;
-    let mut message = HOST_DOMAIN.to_vec();
-    message.extend_from_slice(&payload);
-    signature::UnparsedPublicKey::new(&signature::ED25519, host_key)
-        .verify(&message, &sig)
-        .map_err(|_| anyhow::anyhow!("machine card is not signed by that machine"))?;
-    let card: MachineCard =
-        serde_json::from_slice(&payload).context("machine card is malformed")?;
-    let host_id = key_id(host_key);
-    ensure!(
-        card.v == 1 && card.typ == "machine_card" && card.host == host_id,
-        "machine card is for another machine"
-    );
-    let agent_key = B64
-        .decode(&card.agent_key)
-        .ok()
-        .filter(|k| k.len() == 32)
-        .context("machine card names no Ed25519 agent key")?;
+    let card = verify_machine_card(host_key, signed).map_err(|e| anyhow::anyhow!(e))?;
     Ok(Card {
-        host_id,
+        host_id: card.host_id,
         host_key: host_key.to_vec(),
-        agent_key,
+        agent_key: card.agent_key,
         label: authz::store::machine_label(&card.label),
         display_label: super::untrusted::label(&card.label),
         signed: signed.clone(),
