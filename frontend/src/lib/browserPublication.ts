@@ -70,6 +70,7 @@ export function useBrowserPublication(enabled = true): {
       await cache.cancelQueries({ queryKey: registrationKey, exact: true });
       cache.setQueryData(registrationKey, true);
       await cache.invalidateQueries({ queryKey: ["user-key-directory"] });
+      await cache.invalidateQueries({ queryKey: ["own-published-keys"] });
     },
   });
   return { key, registration, publish };

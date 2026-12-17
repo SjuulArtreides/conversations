@@ -28,6 +28,10 @@ pub struct BrowserKey {
     pub public_key: String,
     pub label: String,
     pub created_at: DateTime<Utc>,
+    /// Tied to the host whose signed machine card named it: that host's
+    /// current agent key. Older keys and browser keys are not tied.
+    #[serde(default)]
+    pub linked: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Challenge {
@@ -184,17 +188,17 @@ async fn finish(
         public_key: statement.public_key,
         label: statement.label,
         created_at: Utc::now(),
+        linked: false,
     };
     let host_id = (key.alg == "ed25519")
         .then(|| card_host(&state, &email, &public))
         .flatten();
-    if !state
+    let linked = state
         .repo
         .publish_browser_key(&c, &key, host_id.as_deref(), now)
         .await?
-    {
-        return Err(invalid());
-    }
+        .ok_or_else(invalid)?;
+    let key = BrowserKey { linked, ..key };
     Ok(Json(json!({"key":key})))
 }
 
@@ -222,6 +226,7 @@ async fn remove(
 ) -> Result<StatusCode> {
     let email = owner(user)?;
     if state.repo.delete_browser_key(&email, &kid).await? {
+        tracing::info!(kid = %kid, "published key removed by its owner");
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)

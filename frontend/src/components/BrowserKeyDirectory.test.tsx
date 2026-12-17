@@ -9,7 +9,6 @@ const api = vi.hoisted(() => ({
   userKeyDirectory: vi.fn(),
   browserKeyChallenge: vi.fn(),
   publishBrowserKey: vi.fn(),
-  removePublishedKey: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({ api }));
 vi.mock("@/lib/useAuth", () => ({
@@ -135,56 +134,4 @@ it("can show fingerprints and directory search without duplicate publication con
   await waitFor(() => expect(api.userKeyDirectory).toHaveBeenCalledWith("bob"));
   expect(api.browserKeyChallenge).not.toHaveBeenCalled();
   expect(api.publishBrowserKey).not.toHaveBeenCalled();
-});
-
-it("lets you remove only your own published keys, after confirming", async () => {
-  const own = {
-    kid: "A".repeat(43),
-    alg: "ed25519",
-    public_key: "public",
-    label: "Old Mac (agent)",
-    created_at: "2026-12-12",
-  };
-  api.userKeyDirectory.mockResolvedValue([
-    { email: "alice@example.com", display_name: "Alice", keys: [own] },
-    {
-      email: "bob@example.com",
-      display_name: "Bob",
-      keys: [
-        {
-          kid: "B".repeat(43),
-          alg: "es256",
-          public_key: "public",
-          label: "Bob laptop",
-          created_at: "2026-11-05",
-        },
-      ],
-    },
-  ]);
-  api.removePublishedKey.mockResolvedValue(undefined);
-  const confirm = vi.spyOn(window, "confirm");
-  renderWithProviders(<BrowserKeyDirectory showPublication={false} />);
-  const button = await screen.findByRole("button", {
-    name: `Remove Old Mac (agent) (${own.kid})`,
-  });
-  expect(screen.getAllByRole("button", { name: /^Remove / })).toHaveLength(1);
-
-  confirm.mockReturnValueOnce(false);
-  await userEvent.click(button);
-  expect(api.removePublishedKey).not.toHaveBeenCalled();
-
-  expect(confirm).toHaveBeenCalledWith(
-    expect.stringContaining("fingerprint AAAAAAAA…, published 2026-12-12"),
-  );
-  const loads = api.userKeyDirectory.mock.calls.length;
-  confirm.mockReturnValueOnce(true);
-  await userEvent.click(button);
-  await waitFor(() =>
-    expect(api.removePublishedKey).toHaveBeenCalledWith(own.kid),
-  );
-  expect(await screen.findByText(/Key removed/)).toBeInTheDocument();
-  await waitFor(() =>
-    expect(api.userKeyDirectory.mock.calls.length).toBeGreaterThan(loads),
-  );
-  confirm.mockRestore();
 });

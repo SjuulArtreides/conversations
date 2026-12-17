@@ -4,6 +4,8 @@ export interface PublishedBrowserKey {
   public_key: string;
   label: string;
   created_at: string;
+  /** Tied to its machine: that machine's current coding agent key. */
+  linked?: boolean;
 }
 export interface KeyDirectoryUser {
   email: string;

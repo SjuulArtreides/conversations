@@ -395,13 +395,16 @@ async fn an_agent_key_replaces_older_keys_from_its_host_and_owners_can_remove_ke
     // no host, so nothing is replaced.
     let (loose, forged) = (ed25519(), ed25519());
     publish(&loose).await;
-    let impostor = ed25519();
+    let (impostor, impostor_key) = (ed25519(), ed25519());
+    let _c = attach(&impostor, card(&impostor, &id_of(&impostor), &impostor_key));
+    publish(&impostor_key).await;
     let _c = attach(&impostor, card(&impostor, &id_of(&host_a), &forged));
     publish(&forged).await;
     let all = sorted(vec![
         id_of(&second),
         id_of(&other),
         id_of(&loose),
+        id_of(&impostor_key),
         id_of(&forged),
     ]);
     assert_eq!(listed().await, all);
@@ -421,12 +424,29 @@ async fn an_agent_key_replaces_older_keys_from_its_host_and_owners_can_remove_ke
         id_of(&second),
         id_of(&other),
         id_of(&loose),
+        id_of(&impostor_key),
         id_of(&forged),
         id_of(&shared),
         id_of(&first),
         id_of(&next),
     ]);
     assert_eq!(listed().await, all);
+
+    // A key tied to one host is never moved to another that names it later,
+    // so that host's older keys stay.
+    drop((_d, _e));
+    let (host_f, f_key) = (ed25519(), ed25519());
+    let _f = attach(&host_f, card(&host_f, &id_of(&host_f), &f_key));
+    publish(&f_key).await;
+    let _f = attach(&host_f, card(&host_f, &id_of(&host_f), &other));
+    publish(&other).await;
+    // When host F then publishes a newer key, only F's own older key goes.
+    let f_next = ed25519();
+    let _f = attach(&host_f, card(&host_f, &id_of(&host_f), &f_next));
+    publish(&f_next).await;
+    let all = sorted([all, vec![id_of(&f_next)]].concat());
+    assert_eq!(listed().await, all);
+    drop(_f);
 
     // Only the owner can remove a key; an unknown key looks the same.
     let remove = |owner: &str, kid: String| {
@@ -458,15 +478,165 @@ async fn an_agent_key_replaces_older_keys_from_its_host_and_owners_can_remove_ke
     );
     assert_eq!(
         listed().await,
-        sorted(vec![
-            id_of(&second),
-            id_of(&other),
-            id_of(&forged),
-            id_of(&shared),
-            id_of(&first),
-            id_of(&next)
-        ])
+        all.iter()
+            .filter(|kid| **kid != id_of(&loose))
+            .cloned()
+            .collect::<Vec<_>>()
     );
 
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_late_publish_never_removes_a_newer_key_of_its_host() {
+    use conversations_server::user_keys::{BrowserKey, Challenge};
+    let repo = SqliteRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_user("alice@example.com", None).await.unwrap();
+    let now = chrono::Utc::now();
+    let publish = |name: &str, minutes: i64| {
+        let (repo, name) = (&repo, name.to_owned());
+        async move {
+            let c = Challenge {
+                challenge: name.clone(),
+                user_email: "alice@example.com".into(),
+                payload: name.clone(),
+                expires_at: now.timestamp() + 300,
+            };
+            repo.save_browser_key_challenge(&c).await.unwrap();
+            let key = BrowserKey {
+                kid: name.clone(),
+                alg: "ed25519".into(),
+                public_key: name,
+                label: "Mac (agent)".into(),
+                created_at: now + chrono::Duration::minutes(minutes),
+                linked: false,
+            };
+            repo.publish_browser_key(&c, &key, Some("host"), now.timestamp())
+                .await
+                .unwrap()
+        }
+    };
+    let kids = || async {
+        let mut kids: Vec<String> = repo
+            .browser_keys("alice@example.com")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| k.kid)
+            .collect();
+        kids.sort();
+        kids
+    };
+    assert_eq!(publish("newer", 2).await, Some(true));
+    // The older key's publish finishes last: it must not remove the newer one.
+    assert_eq!(publish("older", 1).await, Some(true));
+    assert_eq!(kids().await, vec!["newer".to_owned(), "older".to_owned()]);
+    // Publishing it again keeps its first date, so it still removes nothing.
+    assert_eq!(publish("older", 5).await, Some(true));
+    assert_eq!(kids().await, vec!["newer".to_owned(), "older".to_owned()]);
+    assert_eq!(publish("newest", 3).await, Some(true));
+    assert_eq!(kids().await, vec!["newest".to_owned()]);
+    assert!(repo
+        .browser_keys("alice@example.com")
+        .await
+        .unwrap()
+        .iter()
+        .all(|k| k.linked));
+}
+
+/// Attach `host` like a real host does, presenting a card for `agent`. Returns
+/// the `agent_key_published` flag of the first event, and the open stream so
+/// the host stays connected.
+async fn connect_host(
+    http: &reqwest::Client,
+    base: &str,
+    host: &Ed25519KeyPair,
+    agent: &Ed25519KeyPair,
+) -> (Value, impl futures::Stream) {
+    use futures::StreamExt;
+    let id = id_of(host);
+    let signed = card(host, &id, agent);
+    let public = URL_SAFE_NO_PAD.encode(host.public_key().as_ref());
+    let nonce: Value = http
+        .post(format!("{base}/api/host-relay/{id}/challenge"))
+        .header("x-demo-user", "alice@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nonce = nonce["nonce"].as_str().unwrap();
+    let sig = URL_SAFE_NO_PAD.encode(
+        host.sign(&conversations_core::host_relay::attach_message(&id, nonce))
+            .as_ref(),
+    );
+    let response = http
+        .get(format!(
+            "{base}/api/host-relay/{id}/stream?nonce={nonce}&pub={public}&sig={sig}&card_p={}&card_s={}",
+            signed.p, signed.s
+        ))
+        .header("x-demo-user", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut events = response.bytes_stream();
+    let mut buffer = String::new();
+    loop {
+        buffer.push_str(&String::from_utf8_lossy(
+            &events.next().await.unwrap().unwrap(),
+        ));
+        if let Some(line) = buffer.lines().find_map(|l| l.strip_prefix("data:")) {
+            let first: Value = serde_json::from_str(line.trim()).unwrap();
+            return (first["agent_key_published"].clone(), events);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_relay_tells_a_host_whether_its_agent_key_is_listed() {
+    let repo = SqliteRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_user("alice@example.com", Some("Alice"))
+        .await
+        .unwrap();
+    let state = AppState::new(
+        Arc::new(repo),
+        Arc::new(Config {
+            auth_enabled: false,
+            ..Config::default()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task =
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let host = ed25519();
+    let connect = |agent| connect_host(&http, &base, &host, agent);
+    let (key, next) = (ed25519(), ed25519());
+    // Published while no host names it: listed but not tied, so publish again.
+    publish_agent(&http, &base, &key).await;
+    let (flag, _stream) = connect(&key).await;
+    assert_eq!(flag, false);
+    publish_agent(&http, &base, &key).await;
+    let (flag, _stream) = connect(&key).await;
+    assert_eq!(flag, true);
+    // Another host naming the same key is told it is listed, so it does not
+    // publish on every reconnect.
+    let (flag, _other) = connect_host(&http, &base, &ed25519(), &key).await;
+    assert_eq!(flag, true);
+    let (flag, _stream) = connect(&next).await;
+    assert_eq!(flag, false);
+    // Once removed, the host is told to publish its key again.
+    let removed = http
+        .delete(format!("{base}/api/user-keys/{}", id_of(&key)))
+        .header("x-demo-user", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+    let (flag, _stream) = connect(&key).await;
+    assert_eq!(flag, false);
     task.abort();
 }

@@ -551,6 +551,18 @@ appears.
 - If the host refuses a browser as *unknown, revoked or expired credential*,
   that exact browser key isn't approved on this host.
 
+**Several keys with the same name.** Each machine lists one coding agent key:
+when it publishes a new one, for example after
+`conversations credential rotate-agent-key`, the server removes that
+machine's older key. Keys published before server 0.96.0 aren't linked to a
+machine and stay listed. In **Settings → Host access → Your published keys**,
+each key shows whether it is the current key of its machine and when it was
+published. To be sure which key a machine uses, run
+`conversations credential agent-key` on it and compare the key id. Choose
+**Remove** next to an old key. Removing a key doesn't change hosts that already
+trust it. If you remove a machine's current key, it is listed again the next
+time that machine connects (with CLI 0.95.0 or older, when its host restarts).
+
 **The wrong machine is selected.** When a browser is connected to more than one
 machine, the hosted setup shows a **Machine** selector. Choose the machine
 that you want to use. Each host checks this browser's approval. Paired hosts

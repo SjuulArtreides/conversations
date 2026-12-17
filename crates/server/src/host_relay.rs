@@ -34,9 +34,10 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use conversations_core::host_relay::{
-    valid_host_id, RelayAnswer, RelayEnvelope, RelayReply, RelayRequest, Signed,
-    REQUEST_TIMEOUT_SECS,
+    valid_host_id, verify_machine_card, RelayAnswer, RelayEnvelope, RelayReply, RelayRequest,
+    Signed, REQUEST_TIMEOUT_SECS,
 };
 use futures::Stream;
 use serde_json::json;
@@ -487,12 +488,27 @@ pub async fn stream(
         return Err(RelayError::BadRequest("host identity proof failed"));
     }
     let card = presented_card(proof.card_p, proof.card_s)?;
-    let (mut host, token) =
-        state
-            .host_relay
-            .attach(&owner_of(viewer), &host_id, &proof.public, card)?;
+    let agent_key = card.as_ref().and_then(|card| {
+        let key = URL_SAFE_NO_PAD.decode(&proof.public).ok()?;
+        Some(verify_machine_card(&key, card).ok()?.agent_key)
+    });
+    let owner = owner_of(viewer);
+    let (mut host, token) = state
+        .host_relay
+        .attach(&owner, &host_id, &proof.public, card)?;
+    let mut first = serde_json::json!({"type": "attached", "reply_token": token});
+    // Tells the host whether its current agent key is listed and tied to a
+    // host, so it publishes again only when it is not. "A host" rather than
+    // "this host": a key that cannot be tied here would otherwise make the
+    // host publish on every reconnect.
+    if let Some(agent_key) = agent_key.filter(|_| !owner.is_empty()) {
+        let kid = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &agent_key));
+        if let Ok(linked) = state.repo.agent_key_linked(&owner, &kid).await {
+            first["agent_key_published"] = linked.into();
+        }
+    }
+    let first = first.to_string();
     let (tx, rx) = mpsc::channel::<Event>(QUEUE);
-    let first = serde_json::json!({"type": "attached", "reply_token": token}).to_string();
     let _ = tx.send(Event::default().data(first)).await;
     tokio::spawn(async move {
         loop {

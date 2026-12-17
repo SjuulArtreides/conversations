@@ -893,16 +893,21 @@ pub trait Repository:
         email: &str,
         now: i64,
     ) -> Result<Option<crate::user_keys::Challenge>>;
-    /// Atomically consume a fresh challenge and publish its verified key. With
-    /// `host_id`, older agent keys the same account published for that host
-    /// are removed in the same transaction.
+    /// Atomically consume a fresh challenge and publish its verified key.
+    /// `None` when the challenge is no longer valid; otherwise whether the key
+    /// is tied to a host. A key keeps the host it was first tied to. With
+    /// `host_id`, whose card names this key, that host's agent keys published
+    /// before this one are removed in the same transaction, so a late publish
+    /// never removes a newer key.
     async fn publish_browser_key(
         &self,
         challenge: &crate::user_keys::Challenge,
         key: &crate::user_keys::BrowserKey,
         host_id: Option<&str>,
         now: i64,
-    ) -> Result<bool>;
+    ) -> Result<Option<bool>>;
+    /// Whether `email` has published the agent key `kid`, tied to a host.
+    async fn agent_key_linked(&self, email: &str, kid: &str) -> Result<bool>;
     /// Remove one of `email`'s own published keys. `false` when it has none with that id.
     async fn delete_browser_key(&self, email: &str, kid: &str) -> Result<bool>;
 
