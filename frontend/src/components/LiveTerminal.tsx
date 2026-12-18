@@ -2158,15 +2158,14 @@ export function LiveTerminal({
     return () => query.removeEventListener("change", update);
   }, []);
   const compactToolbar = isTouch || narrowViewport;
-  const fullscreenTabPosition: FullscreenTabPosition =
-    fullscreen &&
+  const tabPosition: FullscreenTabPosition =
     !narrowViewport &&
     !userSettingsError &&
     (userSettings?.fullscreen_tab_position === "left" ||
       userSettings?.fullscreen_tab_position === "right")
       ? userSettings.fullscreen_tab_position
       : "top";
-  const verticalTabs = fullscreenTabPosition !== "top";
+  const verticalTabs = tabPosition !== "top";
   const currentPrivateEntry =
     privateSessions.find((entry) => entry.id === id) ?? null;
   const activeProjectId = currentPrivateEntry?.project_id ?? null;
@@ -2257,8 +2256,8 @@ export function LiveTerminal({
         <div className="flex min-w-0 max-w-full grow basis-max items-center gap-2 md:basis-0">
           {/* Tabs identify the active session (name + live-activity dot +
               private marker for private tabs), carry the working-directory
-              tooltip, and are the primary switcher. In fullscreen with vertical
-              tabs enabled on desktop, they move into the side rail below. */}
+              tooltip, and are the primary switcher. Desktop users can place
+              them in the side rail below. */}
           {!verticalTabs && (
             <AllHostSessionTabs
               key={privateHostId}
@@ -2436,7 +2435,7 @@ export function LiveTerminal({
             : "flex gap-1 sm:gap-3"
         }
       >
-        {fullscreenTabPosition === "left" && (
+        {tabPosition === "left" && (
           <AllHostSessionTabs
             key={privateHostId}
             sessions={privateSessions}
@@ -2564,7 +2563,7 @@ export function LiveTerminal({
           )}
           <CommunicationRail sessionId={id} hostId={privateHostId} />
         </div>
-        {fullscreenTabPosition === "right" && (
+        {tabPosition === "right" && (
           <AllHostSessionTabs
             key={privateHostId}
             sessions={privateSessions}
