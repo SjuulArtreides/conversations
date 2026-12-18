@@ -1357,11 +1357,11 @@ export function Settings() {
           </div>
         </Row>
         <Row
-          label="Fullscreen tabs"
-          hint="Place session tabs along the top, or in a collapsible, resizable vertical column on the left or right in fullscreen on desktop screens."
+          label="Session tabs"
+          hint="Choose where session tabs appear while the terminal is open. On narrow screens, tabs appear at the top."
         >
           <RadioGroup
-            aria-label="Fullscreen tab position"
+            aria-label="Session tab position"
             value={fullscreenTabPosition}
             onValueChange={(value) =>
               setFullscreenTabPosition(value as FullscreenTabPosition)

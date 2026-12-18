@@ -1029,7 +1029,8 @@ function SessionTabs({
               });
             }}
             className={cn(
-              "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden",
+              // Keep a long tab list from determining the windowed terminal's height.
+              "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden [contain:size]",
               collapsed && "mt-2 w-full items-center",
             )}
           >
