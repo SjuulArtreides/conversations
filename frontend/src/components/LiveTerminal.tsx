@@ -75,6 +75,7 @@ import { localRequest, useLocalHost } from "@/lib/localHost";
 import { api } from "@/lib/api";
 import { useTerminalFileDrop } from "@/lib/useTerminalFileDrop";
 import { prCommentPreviewsKey } from "@/lib/prCommentCache";
+import { decodeOsc52 } from "@/lib/osc52";
 import type {
   AgentKind,
   FullscreenTabPosition,
@@ -1046,6 +1047,10 @@ export function LiveTerminal({
     (conn === "live" || conn === "connecting");
   const canWheelRef = React.useRef(false);
   canWheelRef.current = canCapture;
+  // Clipboard writes from the host (OSC 52) follow the same grant: a read-only
+  // viewer's clipboard is never set by someone else's session.
+  const canCopyFromHostRef = React.useRef(false);
+  canCopyFromHostRef.current = active && (viewerIsAuthor || viewerCanWrite);
   // Dropping a file is itself explicit input, so keyboard capture is not needed,
   // but the viewer must be able to write and the session must be live.
   const dropBlockedReason = !active
@@ -1504,7 +1509,47 @@ export function LiveTerminal({
       });
     };
 
-    const applyFrame = (cols: number, rows: number, bytes: Uint8Array) => {
+    // True only while xterm parses a frame that arrived live. Raw history
+    // replayed on mount still contains old OSC 52 copies; those must not
+    // overwrite the clipboard again. The operation queue runs one write at a
+    // time, so the flag covers exactly the bytes of that write.
+    let parsingLiveFrame = false;
+    const oscCopy = term.parser?.registerOscHandler?.(52, (data) => {
+      if (
+        !parsingLiveFrame ||
+        !canCopyFromHostRef.current ||
+        !terminalForeground()
+      ) {
+        return true;
+      }
+      const text = decodeOsc52(data);
+      if (text === null) return true;
+      if (!navigator.clipboard?.writeText) {
+        toastRef.current(
+          "The session copied text, but this browser has no clipboard access.",
+          "error",
+        );
+        return true;
+      }
+      // The program on the host already confirms its own copy; only report
+      // the browser refusing it.
+      navigator.clipboard
+        .writeText(text)
+        .catch(() =>
+          toastRef.current(
+            "The session copied text, but the browser blocked clipboard access.",
+            "error",
+          ),
+        );
+      return true;
+    });
+
+    const applyFrame = (
+      cols: number,
+      rows: number,
+      bytes: Uint8Array,
+      live: boolean,
+    ) => {
       terminalOperations.frame(
         { cols, rows, bytes },
         ({ cols, rows, bytes }, _count, done) => {
@@ -1520,7 +1565,9 @@ export function LiveTerminal({
             }
             observeSourceGridRef.current(cols, rows);
             const pinned = isPinnedToBottom(term);
+            parsingLiveFrame = live;
             term.write(bytes, () => {
+              parsingLiveFrame = false;
               if (!terminalDisposed) {
                 if (dimsChanged) rescale();
                 if (pinned) term.scrollToBottom?.();
@@ -1554,7 +1601,7 @@ export function LiveTerminal({
           }
           return;
         }
-        applyFrame(event.cols, event.rows, event.bytes);
+        applyFrame(event.cols, event.rows, event.bytes, true);
         return;
       }
 
@@ -1562,7 +1609,7 @@ export function LiveTerminal({
       const replay = authoritativeReplay;
       authoritativeReplay = [];
       replay.forEach((frame) =>
-        applyFrame(frame.cols, frame.rows, frame.bytes),
+        applyFrame(frame.cols, frame.rows, frame.bytes, false),
       );
       const completingAttempt = connectAttempt;
       enqueueTerminalOperation((done) => {
@@ -1720,6 +1767,7 @@ export function LiveTerminal({
       attachedRef.current = false;
       controller.abort();
       terminalDisposed = true;
+      oscCopy?.dispose();
       terminalOperations.dispose();
       readingView.dispose();
       readerHost?.remove();
