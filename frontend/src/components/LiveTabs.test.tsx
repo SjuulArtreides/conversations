@@ -2164,6 +2164,89 @@ describe("PrivateSessionTabs project tab groups", () => {
     expect(assignSpy).not.toHaveBeenCalled();
   });
 
+  it("promotes a private project on cross-host drop and groups both tabs", async () => {
+    const user = userEvent.setup();
+    const mac = { id: "A".repeat(43), key: "a", label: "MacBook" };
+    const coder = { id: "B".repeat(43), key: "b", label: "Coder" };
+    const email = "owner@example.com";
+    localStorage.setItem("conversations.hosts", JSON.stringify({ hosts: [mac, coder] }));
+    const project = { ...sampleProjects[1], owner_email: email };
+    const source = { ...groupedSessions[0] };
+    const origin = groupedSessions[2];
+    const linked: import("@/lib/types").ProjectHost[] = [];
+    function link(host: typeof mac) {
+      const row = {
+        host_id: host.id, owner_email: email, host_descriptor: host.key,
+        label: host.label, linked_at: project.created_at,
+      };
+      linked.push(row);
+      return row;
+    }
+    vi.spyOn(api, "authConfig").mockResolvedValue({
+      google_enabled: false, password_enabled: true, user: { email, display_name: null },
+    });
+    vi.spyOn(api, "projects").mockImplementation(async () => linked.length ? [project] : []);
+    vi.spyOn(api, "getProject").mockImplementation(async () => ({ project, hosts: [...linked], sessions: [] }));
+    vi.spyOn(privateProjects, "shareClaim").mockResolvedValue({ host_key: "a", op: "claim", sig: "signature" });
+    const promote = vi.spyOn(api, "createSharedProject").mockImplementation(async () => {
+      link(mac);
+      return project;
+    });
+    const linkHost = vi.spyOn(api, "linkProjectHost").mockImplementation(async () => link(coder));
+    let createdOnCoder = false;
+    vi.spyOn(privateProjects, "list").mockImplementation(async (id) => id === mac.id || createdOnCoder ? [project] : []);
+    const create = vi.spyOn(privateProjects, "create").mockImplementation(async () => {
+      createdOnCoder = true;
+      return project;
+    });
+    const assign = vi.spyOn(privateProjects, "assign").mockImplementation(async (_host, _session, id) => {
+      source.project_id = id;
+      return { project_id: id };
+    });
+
+    try {
+      renderWithProviders(
+        <PrivateSessionTabs
+          sessions={[origin]}
+          hostId={mac.id}
+          hostLabel={mac.label}
+          currentId={origin.id}
+          otherHosts={[{ hostId: coder.id, label: coder.label, sessions: [source] }]}
+          orientation="vertical"
+        />,
+      );
+      await waitFor(() => expect(api.projects).toHaveBeenCalled());
+      const header = within(await screen.findByTestId("tab-group-proj-alpha"))
+        .getByRole("button", { name: "Collapse Alpha UI group" });
+      const tab = screen.getByRole("tab", { name: /Ad-hoc notes/i }).closest("[draggable]")!;
+      const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+      fireEvent.dragStart(tab, { dataTransfer });
+      fireEvent.dragOver(header, { dataTransfer });
+      fireEvent.drop(header, { dataTransfer });
+
+      expect(await screen.findByRole("dialog", { name: /Use Alpha UI across machines/ })).toBeVisible();
+      expect(promote).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Move session" }));
+
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(coder.id, source.id, project.id));
+      expect(privateProjects.shareClaim).toHaveBeenCalledWith(mac.id, project.id, email);
+      expect(linkHost).toHaveBeenCalledWith(project.id, expect.stringContaining(coder.key), coder.label);
+      expect(create).toHaveBeenCalledWith(coder.id, expect.objectContaining({ id: project.id }));
+      await waitFor(() => {
+        const group = within(screen.getByTestId("tab-group-proj-alpha"));
+        expect(group.getByRole("tab", { name: /Ad-hoc notes/i })).toBeVisible();
+        expect(group.getByRole("tab", { name: /Tab groups layout/i })).toBeVisible();
+        expect(group.getByRole("link", { name: "Open project Alpha UI" }))
+          .toHaveAttribute("href", "/projects/proj-alpha");
+      });
+      await user.click(screen.getByRole("tab", { name: /Ad-hoc notes/i }));
+      expect(navigate).toHaveBeenLastCalledWith(`/private/${source.id}?host=${coder.id}`);
+    } finally {
+      localStorage.removeItem("conversations.hosts");
+    }
+  });
+
   it("groups a colleague host's granted project through the guest-readable list", async () => {
     const guestHost = "G".repeat(43);
     localStorage.setItem(

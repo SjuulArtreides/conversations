@@ -7,13 +7,17 @@ import { ProjectAssign } from "./ProjectAssign";
 
 vi.mock("@/lib/api", () => ({
   api: {
+    authConfig: vi.fn(),
     projects: vi.fn(),
+    getProject: vi.fn(),
+    linkProjectHost: vi.fn(),
     createProject: vi.fn(),
     setSessionProject: vi.fn().mockResolvedValue({ project_id: null }),
   },
 }));
 
 import { api } from "@/lib/api";
+import { privateProjects } from "@/lib/privateProjects";
 
 const projects = [
   {
@@ -38,6 +42,7 @@ const projects = [
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(api.authConfig).mockResolvedValue(null);
   vi.mocked(api.projects).mockResolvedValue(projects);
 });
 
@@ -63,6 +68,66 @@ describe("ProjectAssign combobox", () => {
       expect(api.setSessionProject).toHaveBeenCalledWith("s1", "p2"),
     );
     expect(api.createProject).not.toHaveBeenCalled();
+  });
+
+  it("links the paired machine and retries setup before assigning a shared project", async () => {
+    const user = userEvent.setup();
+    const host = { id: "H".repeat(43), key: "verified-key", label: "Coder" };
+    const email = "owner@example.com";
+    const project = { ...projects[0], visibility: "organization" as const };
+    const linkedHost = {
+      host_id: host.id, owner_email: email, host_descriptor: host.key,
+      label: host.label, linked_at: project.created_at,
+    };
+    localStorage.setItem("conversations.hosts", JSON.stringify({ hosts: [host] }));
+    const list = vi.spyOn(privateProjects, "list")
+      .mockResolvedValue([{ ...project, id: "local-atreides" }]);
+    const create = vi.spyOn(privateProjects, "create")
+      .mockRejectedValueOnce(new Error("Host went offline"))
+      .mockResolvedValueOnce(project);
+    const assign = vi.spyOn(privateProjects, "assign").mockResolvedValue({ project_id: project.id });
+    vi.mocked(api.authConfig).mockResolvedValue({
+      google_enabled: false, password_enabled: true, user: { email, display_name: null },
+    });
+    let linked = false;
+    vi.mocked(api.projects).mockResolvedValue([project]);
+    vi.mocked(api.getProject).mockImplementation(async () => ({
+      project, hosts: linked ? [linkedHost] : [], sessions: [],
+    }));
+    vi.mocked(api.linkProjectHost).mockImplementation(async () => {
+      linked = true;
+      return linkedHost;
+    });
+
+    try {
+      renderWithProviders(<ProjectAssign sessionId="s1" hostId={host.id} projectId={null} />);
+      const input = screen.getByRole("combobox");
+      await waitFor(() => expect(input).toBeEnabled());
+      await user.click(input);
+      const hosted = await screen.findByRole("button", { name: /Atreides.*Across machines/ });
+      await user.type(input, "Atreides{Enter}");
+      const save = screen.getByRole("button", { name: "Save" });
+      expect(save).toBeDisabled();
+      expect(screen.getByRole("button", { name: /Atreides.*This machine/ })).toBeVisible();
+      await user.click(hosted);
+      await user.click(save);
+      expect(await screen.findByText(/Anyone signed in/)).toBeVisible();
+      expect(api.linkProjectHost).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Link and move session" }));
+      expect(await screen.findByText(/Host went offline/)).toBeVisible();
+      expect(assign).not.toHaveBeenCalled();
+      await user.click(save);
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(host.id, "s1", project.id));
+      expect(api.linkProjectHost).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenLastCalledWith(host.id, expect.objectContaining({ id: project.id }));
+      expect(api.setSessionProject).not.toHaveBeenCalled();
+    } finally {
+      localStorage.removeItem("conversations.hosts");
+      vi.mocked(api.authConfig).mockReset();
+      list.mockRestore();
+      create.mockRestore();
+      assign.mockRestore();
+    }
   });
 
   it("typing an exact existing name + Enter assigns it (no create)", async () => {

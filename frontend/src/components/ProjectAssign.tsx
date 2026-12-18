@@ -3,6 +3,12 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import { api } from "@/lib/api";
+import { isPinned, usePairedHosts } from "@/lib/hostPairing";
+import {
+  ensureSharedProjectOnHost,
+  ProjectHostLinkRequired,
+} from "@/lib/sharedProjects";
+import { useAuth } from "@/lib/useAuth";
 import { cn } from "@/lib/utils";
 import { useToast } from "./ui/toast";
 import {
@@ -14,6 +20,8 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { ConfirmProjectHostLink } from "./ConfirmProjectHostLink";
+import type { Visibility } from "@/lib/types";
 import { ProjectDot } from "./ProjectColorPicker";
 
 interface ProjectAssignProps {
@@ -48,12 +56,33 @@ export function ProjectAssign({
     queryFn: () => (hostId ? privateProjects.list(hostId) : api.projects()),
   });
 
+  const { user } = useAuth();
+  const { hosts } = usePairedHosts();
+  const pairedHost = hosts.filter(isPinned).find((host) => host.id === hostId);
+  const [hostLink, setHostLink] =
+    React.useState<ProjectHostLinkRequired | null>(null);
+  const sharedProjectsQuery = useQuery({
+    queryKey: ["projects-explicit", user?.email],
+    queryFn: () => api.projects(),
+    enabled: !!(user && pairedHost),
+  });
+  const localProjects = projectsQuery.data ?? [];
+  const localIds = new Set(localProjects.map((project) => project.id));
+  const sharedProjects = user && pairedHost
+    ? (sharedProjectsQuery.data ?? []).filter((project) => !localIds.has(project.id))
+    : [];
+  const sharedIds = new Set(sharedProjects.map((project) => project.id));
+
   // Shared query-key invalidation: the session detail carries project_id;
   // project details carry the member list and session_count — refresh both.
   const invalidate = React.useCallback(
     () =>
       hostId
-        ? queryClient.invalidateQueries({ queryKey: ["private", hostId] })
+        ? Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["private", hostId] }),
+            queryClient.invalidateQueries({ queryKey: ["shared-project"] }),
+            queryClient.invalidateQueries({ queryKey: ["project"] }),
+          ])
         : Promise.all([
             queryClient.invalidateQueries({ queryKey: ["session", sessionId] }),
             queryClient.invalidateQueries({
@@ -70,17 +99,39 @@ export function ProjectAssign({
   );
 
   const assign = useMutation({
-    mutationFn: (next: string | null) =>
-      hostId
-        ? privateProjects.assign(hostId, sessionId, next)
-        : api.setSessionProject(sessionId, next),
+    mutationFn: async ({
+      next,
+      approvedVisibility,
+    }: {
+      next: string | null;
+      approvedVisibility?: Visibility;
+    }) => {
+      if (!hostId) return api.setSessionProject(sessionId, next);
+      if (next && sharedIds.has(next) && user && pairedHost) {
+        await ensureSharedProjectOnHost(
+          next,
+          pairedHost,
+          user.email,
+          approvedVisibility,
+        );
+      }
+      return privateProjects.assign(hostId, sessionId, next);
+    },
     onSuccess: async () => {
+      setHostLink(null);
       await invalidate();
       setSelection(undefined);
       onSaved?.();
     },
-    onError: (err: Error) =>
-      toast(`Could not update project: ${err.message}`, "error"),
+    onError: (err: Error) => {
+      if (err instanceof ProjectHostLinkRequired) {
+        setHostLink(err);
+        return;
+      }
+      setHostLink(null);
+      void invalidate();
+      toast(`Could not update project: ${err.message}`, "error");
+    },
   });
 
   const createAndAssign = useMutation({
@@ -109,7 +160,7 @@ export function ProjectAssign({
       toast(`Could not create project: ${err.message}`, "error"),
   });
 
-  const projects = projectsQuery.data ?? [];
+  const projects = [...localProjects, ...sharedProjects];
 
   const [query, setQuery] = React.useState("");
   const [open, setOpen] = React.useState(false);
@@ -132,9 +183,19 @@ export function ProjectAssign({
         p.name.toLowerCase().includes(trimmed.toLowerCase()),
       )
     : projects;
-  const exactMatch = projects.find(
+  const exactMatches = projects.filter(
     (p) => p.name.toLowerCase() === trimmed.toLowerCase(),
   );
+  const selectedName = currentProject?.name;
+  const nameCounts = new Map<string, number>();
+  for (const project of projects) {
+    const name = project.name.toLowerCase();
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const nameIsAmbiguous = (name: string) => (nameCounts.get(name.toLowerCase()) ?? 0) > 1;
+  const selectedLabel = selectedName && nameIsAmbiguous(selectedName)
+    ? `${selectedName} · ${sharedIds.has(selection ?? "") ? "Across machines" : "This machine"}`
+    : selectedName;
 
   const saving = assign.isPending || createAndAssign.isPending;
 
@@ -149,12 +210,13 @@ export function ProjectAssign({
     if (e.key === "Enter") {
       e.preventDefault();
       if (!trimmed) return;
-      if (exactMatch) {
-        select(exactMatch.id);
-        return;
+      if (exactMatches.length === 1) {
+        select(exactMatches[0].id);
+      } else if (exactMatches.length === 0) {
+        setPendingName(trimmed);
+      } else {
+        setOpen(true);
       }
-      // No matching project — confirm creating it.
-      setPendingName(trimmed);
     } else if (e.key === "Escape") {
       setOpen(false);
     }
@@ -188,7 +250,7 @@ export function ProjectAssign({
           aria-controls={listId}
           aria-label="Assign to project"
           autoComplete="off"
-          placeholder={newName ?? currentProject?.name ?? "No project"}
+          placeholder={newName ?? selectedLabel ?? "No project"}
           value={query}
           disabled={saving || projectsQuery.isLoading}
           onChange={(e) => {
@@ -215,6 +277,16 @@ export function ProjectAssign({
           )}
         />
 
+        {open && !!(user && pairedHost) && sharedProjectsQuery.isLoading && (
+          <p role="status" className="mt-1 text-xs text-muted-foreground">
+            Loading projects across machines…
+          </p>
+        )}
+        {open && !!(user && pairedHost) && sharedProjectsQuery.isError && (
+          <p role="status" className="mt-1 text-xs text-muted-foreground">
+            Could not load projects across machines.
+          </p>
+        )}
         {open && (
           <ul
             id={listId}
@@ -244,10 +316,15 @@ export function ProjectAssign({
                 >
                   {p.color && <ProjectDot color={p.color} className="size-2" />}
                   <span className="truncate">{p.name}</span>
+                  {(sharedIds.has(p.id) || nameIsAmbiguous(p.name)) && (
+                    <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+                      {sharedIds.has(p.id) ? "Across machines" : "This machine"}
+                    </span>
+                  )}
                 </button>
               </li>
             ))}
-            {trimmed && !exactMatch && (
+            {trimmed && exactMatches.length === 0 && (
               <li role="option" aria-selected={false}>
                 <button
                   type="button"
@@ -273,7 +350,7 @@ export function ProjectAssign({
         onClick={() =>
           newName != null
             ? createAndAssign.mutate(newName)
-            : assign.mutate(selection)
+            : assign.mutate({ next: selection })
         }
       >
         {saving ? "Saving…" : "Save"}
@@ -293,6 +370,19 @@ export function ProjectAssign({
         <span className="mt-2 text-xs text-muted-foreground">Saving…</span>
       )}
 
+      {hostLink && (
+        <ConfirmProjectHostLink
+          link={hostLink}
+          saving={assign.isPending}
+          onCancel={() => setHostLink(null)}
+          onConfirm={() =>
+            assign.mutate({
+              next: hostLink.project.id,
+              approvedVisibility: hostLink.project.visibility ?? "restricted",
+            })
+          }
+        />
+      )}
       <Dialog
         open={pendingName != null}
         onOpenChange={(o) => {

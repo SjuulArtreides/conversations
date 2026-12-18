@@ -4,9 +4,10 @@ export const TAB_GROUPS_COLLAPSED_KEY = "conversations.tabs.collapsed-groups";
 export const UNGROUPED_GROUP_KEY = "__ungrouped__";
 
 export interface TabProjectGroup {
-  /** Host-scoped stable key: `${hostId}:${projectId}`. */
+  /** Shared projects use their project ID across linked hosts. */
   key: string;
   hostId: string;
+  shared?: boolean;
   projectId: string;
   name: string;
   color: ProjectColor | null;
