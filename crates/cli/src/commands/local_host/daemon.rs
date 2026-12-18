@@ -3496,6 +3496,7 @@ async fn execute_signed_operation(
         authz::envelope::Operation::ProjectCreate { .. }
         | authz::envelope::Operation::ProjectUpdate { .. }
         | authz::envelope::Operation::ProjectDelete { .. }
+        | authz::envelope::Operation::ProjectShareClaim { .. }
         | authz::envelope::Operation::SessionProjectSet { .. }
         | authz::envelope::Operation::ProjectPeerAdd { .. }
         | authz::envelope::Operation::ProjectPeerRemove { .. } => {

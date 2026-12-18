@@ -21,13 +21,13 @@ use super::nul::{scrub_opt, scrub_session, scrub_str};
 use super::publication::SourceContext;
 use super::session::SessionBackend;
 use super::{
-    validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, LiveSession, LiveShare,
-    LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project, ProjectColor,
-    ProjectCount, ProjectDetail, ProjectHost, ProjectMember, ProjectRole, RepoLinkInput, RepoPath,
-    Repository, SessionLinearDoc, SessionPr, SessionPrWithStatus, SessionSummary, StoredPrComment,
-    StoredRepoLink, StoredSession, StoredSummary, UpsertOutcome, User, LIVE_STATUS_ABANDONED,
-    LIVE_STATUS_GRADUATED, LIVE_STATUS_LIVE, USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION,
-    VISIBILITY_RESTRICTED,
+    validate_visibility, Chat, ChatMessage, ChatParent, ChatWithMessages, ClaimedHost, LiveSession,
+    LiveShare, LiveStoredMessage, NewLiveSession, PasswordResetToken, PrWatchTarget, Project,
+    ProjectColor, ProjectCount, ProjectDetail, ProjectHost, ProjectMember, ProjectRole,
+    RepoLinkInput, RepoPath, Repository, SessionLinearDoc, SessionPr, SessionPrWithStatus,
+    SessionSummary, StoredPrComment, StoredRepoLink, StoredSession, StoredSummary, UpsertOutcome,
+    User, LIVE_STATUS_ABANDONED, LIVE_STATUS_GRADUATED, LIVE_STATUS_LIVE, PROJECT_ID_TAKEN,
+    USER_SEARCH_MAX_LIMIT, VISIBILITY_ORGANIZATION, VISIBILITY_RESTRICTED,
 };
 use uuid::Uuid;
 
@@ -1447,6 +1447,81 @@ impl Repository for SqliteRepo {
         })
     }
 
+    async fn create_claimed_project(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+        visibility: &str,
+        host: &ClaimedHost,
+    ) -> Result<Project> {
+        let id = host.project_id.as_str();
+        let owner_email = host.owner_email.as_str();
+        validate_visibility(visibility)?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let owner = owner_email.trim().to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO projects (id, name, description, color, owner_email, visibility, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            "#,
+        )
+        .bind(id)
+        .bind(name)
+        .bind(description)
+        .bind(color.map(ProjectColor::as_str))
+        .bind(&owner)
+        .bind(visibility)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let deleted: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM deleted_project_ids WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if inserted == 0 || deleted.is_some() {
+            return Err(AppError::Conflict(PROJECT_ID_TAKEN.into()));
+        }
+        sqlx::query(
+            "INSERT INTO project_members (project_id, email, role, added_at) VALUES (?, ?, 'owner', ?)",
+        )
+        .bind(id)
+        .bind(&owner)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO project_hosts (project_id, host_id, owner_email, host_descriptor, label, linked_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&host.host_id)
+        .bind(&owner)
+        .bind(&host.host_descriptor)
+        .bind(&host.label)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Project {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            color,
+            owner_email: Some(owner),
+            visibility: Some(visibility.to_string()),
+            host_count: Some(1),
+            session_count: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
     async fn list_projects_detailed(&self, viewer: Option<&str>) -> Result<Vec<Project>> {
         let mut binds: Vec<String> = Vec::new();
         let count_filter = match viewer {
@@ -1490,6 +1565,7 @@ impl Repository for SqliteRepo {
     }
 
     async fn get_project(&self, viewer: Option<&str>, id: &str) -> Result<Option<ProjectDetail>> {
+        let mut tx = self.pool.begin().await?;
         let norm_viewer = viewer.map(|e| e.trim().to_lowercase());
         let mut count_binds: Vec<String> = Vec::new();
         let count_filter = match viewer {
@@ -1527,7 +1603,7 @@ impl Repository for SqliteRepo {
         for bind in count_binds {
             count_query = count_query.bind(bind);
         }
-        let row = count_query.fetch_optional(&self.pool).await?;
+        let row = count_query.fetch_optional(&mut *tx).await?;
 
         let Some(row) = row else {
             return Ok(None);
@@ -1563,27 +1639,15 @@ impl Repository for SqliteRepo {
         for bind in member_binds {
             member_query = member_query.bind(bind);
         }
-        let session_rows = member_query.fetch_all(&self.pool).await?;
+        let session_rows = member_query.fetch_all(&mut *tx).await?;
         let mut sessions: Vec<StoredSummary> = session_rows.iter().map(summary_from_row).collect();
-
-        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-        let mut by_session: std::collections::HashMap<String, Vec<StoredRepoLink>> = self
-            .get_repos_for_sessions(&ids)
-            .await?
-            .into_iter()
-            .collect();
-        for s in &mut sessions {
-            if let Some(repos) = by_session.remove(&s.id) {
-                s.repos = repos;
-            }
-        }
 
         let member_rows = sqlx::query(
             "SELECT email, role, added_at FROM project_members WHERE project_id = ? \
              ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, added_at ASC, email ASC",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let members: Vec<ProjectMember> = member_rows
             .iter()
@@ -1602,7 +1666,7 @@ impl Repository for SqliteRepo {
              FROM project_hosts WHERE project_id = ? ORDER BY linked_at ASC, host_id ASC",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let hosts: Vec<ProjectHost> = host_rows
             .iter()
@@ -1614,6 +1678,20 @@ impl Repository for SqliteRepo {
                 linked_at: str_to_ts(r.get("linked_at")).unwrap_or_else(Utc::now),
             })
             .collect();
+
+        tx.commit().await?;
+
+        let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        let mut by_session: std::collections::HashMap<String, Vec<StoredRepoLink>> = self
+            .get_repos_for_sessions(&ids)
+            .await?
+            .into_iter()
+            .collect();
+        for s in &mut sessions {
+            if let Some(repos) = by_session.remove(&s.id) {
+                s.repos = repos;
+            }
+        }
 
         let viewer_role = match &norm_viewer {
             None => Some(ProjectRole::Owner),
@@ -2152,10 +2230,18 @@ impl Repository for SqliteRepo {
                 ));
             }
         }
-        sqlx::query("DELETE FROM projects WHERE id = ?")
+        let removed = sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+        if removed > 0 {
+            sqlx::query("INSERT OR IGNORE INTO deleted_project_ids (id, deleted_at) VALUES (?, ?)")
+                .bind(id)
+                .bind(Utc::now().to_rfc3339())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

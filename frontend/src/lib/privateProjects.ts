@@ -1,12 +1,13 @@
 import { hostControl } from "./hostControl";
 import { HOST_SCOPE, type OperationName } from "./hostAuth";
 import { checkBody, type ProjectPeerEntry } from "./privateChannel";
-import type { Project, ProjectColor } from "./types";
+import type { Project, ProjectClaim, ProjectColor } from "./types";
 
 const WRITE_OPS = new Set<OperationName>([
   "projects.create",
   "projects.update",
   "projects.delete",
+  "projects.share_claim",
   "session.project.set",
   "project.peer.add",
   "project.peer.remove",
@@ -24,6 +25,11 @@ async function operation(
     { allowUnlock: WRITE_OPS.has(op) },
   );
   if (result.status !== "executed" && result.status !== "replayed") {
+    if (result.detail === "unknown operation" && op === "projects.share_claim") {
+      throw new Error(
+        "Your host is on an older version. Update it, then try again.",
+      );
+    }
     if (
       result.detail === "unknown operation" &&
       (op === "projects.update" || op === "projects.delete")
@@ -42,6 +48,17 @@ async function operation(
     throw new Error(result.detail ?? "The host could not update projects.");
   }
   return result;
+}
+
+function parseClaim(detail: string | null): ProjectClaim | null {
+  try {
+    const claim = JSON.parse(detail ?? "null") as Partial<ProjectClaim> | null;
+    return claim?.host_key && claim.op && claim.sig
+      ? (claim as ProjectClaim)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface PrivateProjectInput {
@@ -168,6 +185,27 @@ export const privateProjects = {
       args,
     );
     return parseProjectDetail(result.detail);
+  },
+  /** Ask the host to sign a short-lived claim to create the shared project with this id. */
+  async shareClaim(
+    hostId: string,
+    id: string,
+    owner: string,
+  ): Promise<ProjectClaim> {
+    // An exact replay of a request is answered from the host's journal with a
+    // generic success and no claim. Ask once more: a new request id signs a
+    // fresh claim.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await operation(
+        hostId,
+        "projects.share_claim",
+        HOST_SCOPE,
+        { project: id, owner },
+      );
+      const claim = parseClaim(result.detail);
+      if (claim) return claim;
+    }
+    throw new Error("The host returned an unreadable claim.");
   },
   async delete(hostId: string, id: string): Promise<void> {
     await operation(hostId, "projects.delete", HOST_SCOPE, { id });

@@ -62,6 +62,8 @@ To delegate work to another agent or exchange messages between sessions, see
 [handoffs and agent-to-agent communication](docs/agent-handoffs-and-messaging.md).
 To let your own machines control each other, pair them once: see
 [Pair your own machines](docs/pair-your-machines.md).
+To turn a private project into a shared one, see
+[Shared projects](docs/shared-projects.md).
 
 The CLI executable is `conversations`. Its configuration and data
 directories keep their existing `arrakis-conversations` names, so existing

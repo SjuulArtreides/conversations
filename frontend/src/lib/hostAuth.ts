@@ -225,6 +225,7 @@ export type OperationName =
   | "projects.create"
   | "projects.update"
   | "projects.delete"
+  | "projects.share_claim"
   | "project.grant.add"
   | "project.grant.remove"
   | "project.peer.list"

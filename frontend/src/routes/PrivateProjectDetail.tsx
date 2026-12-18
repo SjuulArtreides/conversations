@@ -1,6 +1,8 @@
 import * as React from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, ApiError } from "@/lib/api";
+import { useAuth } from "@/lib/useAuth";
 import { privateProjects } from "@/lib/privateProjects";
 import { hostControl, HostControlError, unlockAgain } from "@/lib/hostControl";
 import { isPinned, usePairedHosts } from "@/lib/hostPairing";
@@ -78,6 +80,25 @@ function PrivateProjectDetailContent({
 
   const sessionsQuery = useHostSessions(hostId || null);
 
+  const { user } = useAuth();
+  const ownHost = local.local
+    ? undefined
+    : pinnedHosts.find((h) => h.id === hostId);
+  // A shared project keeps this project's id, so it is shared from here only
+  // when a visible server project has this id and lists this machine.
+  const sharedQuery = useQuery({
+    queryKey: ["project", projectId, "linked-host", hostId],
+    queryFn: async () => {
+      const visible = await api.projects();
+      if (!visible.some((p) => p.id === projectId)) return false;
+      const detail = await api.getProject(projectId);
+      return detail.hosts?.some((h) => h.host_id === hostId) ?? false;
+    },
+    enabled: !!ownHost && !!user,
+    retry: false,
+  });
+  const alreadyShared = sharedQuery.data === true;
+
   const project = projectsQuery.data?.find((p) => p.id === projectId) ?? null;
 
   const [editing, setEditing] = React.useState(false);
@@ -89,6 +110,9 @@ function PrivateProjectDetailContent({
   const [reopeningId, setReopeningId] = React.useState<string | null>(null);
   const [startingSession, setStartingSession] = React.useState(false);
   const [unlocking, setUnlocking] = React.useState(false);
+  const [confirmShare, setConfirmShare] = React.useState(false);
+  const [makingShared, setMakingShared] = React.useState(false);
+  const makingSharedRef = React.useRef(false);
 
   React.useEffect(() => {
     if (project && !editing) {
@@ -134,6 +158,79 @@ function PrivateProjectDetailContent({
     onError: (err: Error) =>
       toast(`Could not remove session: ${err.message}`, "error"),
   });
+
+  const handleMakeShared = async () => {
+    if (!project || !ownHost || !user || makingSharedRef.current) return;
+    makingSharedRef.current = true;
+    setMakingShared(true);
+    let sharedId: string | null = null;
+    let failure: string | null = null;
+    try {
+      const claim = await privateProjects.shareClaim(
+        hostId,
+        project.id,
+        user.email,
+      );
+      const created = await api.createSharedProject(
+        project.name,
+        project.description ?? undefined,
+        project.color ?? null,
+        claim,
+        // The server counts characters, up to 64.
+        Array.from(ownHost.label).slice(0, 64).join("").trim() || "My machine",
+      );
+      sharedId = created.id;
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = err instanceof ApiError ? err.status : null;
+      if (status === 404 || status === 405) {
+        failure =
+          "The server is on an older version. Try again after it's updated.";
+      } else if (message.startsWith("Your host is on an older version")) {
+        failure = message;
+      } else if (status === null || status === 409) {
+        // A lost reply or a repeat click may mean this account already shared
+        // it from this machine: check before reporting a failure.
+        const mine = (email: string | null | undefined) =>
+          email?.toLowerCase() === user.email.toLowerCase();
+        const linked = await api
+          .getProject(project.id)
+          .then(
+            (d) =>
+              mine(d.project.owner_email) &&
+              (d.hosts?.some(
+                (h) => h.host_id === hostId && mine(h.owner_email),
+              ) ??
+                false),
+          )
+          .catch(() => false);
+        if (linked) sharedId = project.id;
+        else
+          failure =
+            status === 409
+              ? message
+              : `Could not make ${project.name} shared: ${message}`;
+      } else {
+        failure = `Could not make ${project.name} shared: ${message}`;
+      }
+    }
+    setConfirmShare(false);
+    makingSharedRef.current = false;
+    setMakingShared(false);
+    if (sharedId === null) {
+      toast(failure ?? "Could not make the project shared.", "error");
+      return;
+    }
+    navigate(`/projects/${encodeURIComponent(sharedId)}`);
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["projects-explicit"] }),
+      queryClient.invalidateQueries({ queryKey: ["project"] }),
+    ]);
+    toast(
+      `${project.name} is now shared. Add members to invite teammates.`,
+      "default",
+    );
+  };
 
   const handleStartInProject = async () => {
     if (!hostId || startingSession) return;
@@ -383,6 +480,26 @@ function PrivateProjectDetailContent({
               >
                 Share
               </Button>
+              {ownHost &&
+                user &&
+                (alreadyShared ? (
+                  <Link
+                    to={`/projects/${encodeURIComponent(project.id)}`}
+                    className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  >
+                    Shared project: {project.name}
+                  </Link>
+                ) : (
+                  sharedQuery.isFetched && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setConfirmShare(true)}
+                    >
+                      Make shared
+                    </Button>
+                  )
+                ))}
               <Button
                 size="sm"
                 variant="outline"
@@ -530,6 +647,38 @@ function PrivateProjectDetailContent({
               onClick={() => remove.mutate()}
             >
               {remove.isPending ? "Deleting…" : "Delete project"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={confirmShare} onOpenChange={setConfirmShare}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Make {project.name} a shared project?</DialogTitle>
+            <DialogDescription>
+              Teammates you add as members can link their own machines and start
+              sessions in it. Your sessions stay on {ownHost?.label}. The server
+              stores the project’s name, description, colour, members and which
+              machines are linked. People you’ve already given access to this
+              project keep it.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={makingShared}
+              onClick={() => setConfirmShare(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={makingShared}
+              onClick={() => void handleMakeShared()}
+            >
+              {makingShared ? "Sharing…" : "Make shared"}
             </Button>
           </DialogFooter>
         </DialogContent>

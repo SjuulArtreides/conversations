@@ -1,6 +1,11 @@
 //! Persistent local project metadata shared by owner HTTP and signed private operations.
 use super::authz::store::open_private;
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use conversations_core::project_share::{
+    claim_signed_message, ProjectClaim, ProjectClaimOp, PROJECT_CLAIM_TTL_SECS,
+    PROJECT_CLAIM_VERSION,
+};
 use conversations_core::{Project, ProjectColor};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
@@ -491,6 +496,27 @@ pub(super) fn execute(dir: &Path, op: &super::authz::envelope::Verified) -> Resu
         Operation::ProjectDelete { id } => {
             anyhow::ensure!(projects.delete(id)?, "project not found");
             Ok(serde_json::json!({"deleted": id}).to_string())
+        }
+        Operation::ProjectShareClaim { project, owner } => {
+            anyhow::ensure!(projects.get(project)?.is_some(), "project not found");
+            let mut store = super::authz::store::Store::open(dir)?;
+            let host_key = store.host_public_key()?;
+            let now = super::authz::store::now_secs();
+            let claim_op = ProjectClaimOp {
+                v: PROJECT_CLAIM_VERSION,
+                host: super::authz::envelope::key_id(&host_key),
+                owner: owner.clone(),
+                project: project.clone(),
+                iat: now as u64,
+                exp: now as u64 + PROJECT_CLAIM_TTL_SECS,
+            };
+            let op_bytes = serde_json::to_vec(&claim_op)?;
+            let sig = store.host_sign(&claim_signed_message(&op_bytes))?;
+            Ok(serde_json::to_string(&ProjectClaim {
+                host_key: B64.encode(&host_key),
+                op: B64.encode(&op_bytes),
+                sig: B64.encode(sig),
+            })?)
         }
         Operation::SessionProjectSet {
             session,

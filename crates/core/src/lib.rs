@@ -28,6 +28,7 @@ mod parser;
 mod projects;
 pub use projects::{Project, ProjectColor};
 pub mod private_channel;
+pub mod project_share;
 pub mod publication;
 mod repos;
 pub mod terminal;

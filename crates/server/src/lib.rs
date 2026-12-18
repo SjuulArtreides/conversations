@@ -17,6 +17,7 @@ pub mod identity;
 pub mod linear;
 pub mod live;
 pub mod llm;
+pub mod project_claim;
 pub mod publication;
 pub mod reaper;
 pub mod state;
