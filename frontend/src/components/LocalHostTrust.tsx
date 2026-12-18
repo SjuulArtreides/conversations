@@ -366,12 +366,13 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                       credential.kind === "owner" &&
                       credential.passkey &&
                       (REMOTE_APPROVAL_CAPS.every((cap) => held.has(cap)) ? (
-                        <span className="inline-block rounded bg-muted px-2 py-0.5 text-xs">
+                        <span className="mr-2 inline-block rounded bg-muted px-2 py-0.5 text-xs">
                           Can approve browsers remotely
                         </span>
                       ) : (
                         <Button
                           size="sm"
+                          className="mr-2"
                           disabled={upgrade.isPending}
                           onClick={() =>
                             upgrade.mutate({
