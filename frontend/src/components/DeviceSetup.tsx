@@ -11,6 +11,7 @@ export function DeviceSetup() {
   const [link, setLink] = React.useState("");
   const [message, setMessage] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [remoteApproval, setRemoteApproval] = React.useState(true);
   const pending = useQuery({
     queryKey: ["device-pending"],
     queryFn: () => localRequest<{ devices: Pending[] }>("/api/devices/pending"),
@@ -46,7 +47,9 @@ export function DeviceSetup() {
     try {
       await localRequest(`/api/devices/${approve ? "approve" : "reject"}`, {
         method: "POST",
-        body: JSON.stringify({ cred_id }),
+        body: JSON.stringify(
+          approve ? { cred_id, remote_approval: remoteApproval } : { cred_id },
+        ),
       });
       setMessage(
         approve
@@ -128,6 +131,16 @@ export function DeviceSetup() {
                 Approval lets this device read private sessions, type in
                 terminals, and start or reopen sessions.
               </p>
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={remoteApproval}
+                  disabled={busy}
+                  onChange={(event) => setRemoteApproval(event.target.checked)}
+                />
+                Also let this passkey approve browsers from other machines
+              </label>
               <div className="flex flex-wrap gap-2">
                 <Button
                   disabled={busy}

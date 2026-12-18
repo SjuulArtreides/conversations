@@ -23,6 +23,9 @@ export function useLocalHost() {
     localHostState,
   );
 }
+let remoteApprovalFocus: string | null = null;
+/** The credential a remote request asked this page to bring into view, if any. */
+export const remoteApprovalFocusKid = () => remoteApprovalFocus;
 const loopback = () =>
   ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
@@ -32,6 +35,12 @@ export async function initializeLocalHost(): Promise<void> {
   const token = window.location.hash.startsWith("#token=")
     ? (new URLSearchParams(window.location.hash.slice(1)).get("token") ?? "")
     : "";
+  if (token) {
+    // `remote_approval` is the name hosts used before any credential could be focused.
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const focus = params.get("focus") ?? params.get("remote_approval");
+    if (focus && /^[A-Za-z0-9_-]{43}$/.test(focus)) remoteApprovalFocus = focus;
+  }
   if (token)
     history.replaceState(
       history.state,

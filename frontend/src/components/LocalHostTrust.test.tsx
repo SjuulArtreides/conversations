@@ -7,9 +7,11 @@ import { localRequest, useLocalHost } from "@/lib/localHost";
 import { api } from "@/lib/api";
 import { hostControl } from "@/lib/hostControl";
 
+let focusedKid: string | null = null;
 vi.mock("@/lib/localHost", () => ({
   localRequest: vi.fn(),
   useLocalHost: vi.fn(),
+  remoteApprovalFocusKid: () => focusedKid,
 }));
 const first = {
   kid: "A".repeat(43),
@@ -75,6 +77,96 @@ async function chooseFirst(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("local host trust in shared Settings", () => {
+  it("brings any focused credential into view, not only a passkey", async () => {
+    focusedKid = "G".repeat(43);
+    try {
+      vi.mocked(localRequest).mockImplementation(async (path) => {
+        if (path === "/api/status")
+          return {
+            descriptor: "ac-host-v1:public-host-key",
+            server: "https://hosted.example",
+            credentials: [
+              {
+                kid: "H".repeat(43),
+                label: "Other",
+                alg: "es256",
+                kind: "agent",
+                revoked: false,
+                grants: [],
+              },
+              {
+                kid: focusedKid,
+                label: "bob@example.test: Chrome",
+                alg: "es256",
+                kind: "agent",
+                revoked: false,
+                grants: [],
+              },
+            ],
+          } as never;
+        if (path === "/api/waiting-keys")
+          return { email: "me@example.com", keys: [] } as never;
+        throw new Error("Unexpected local endpoint");
+      });
+      renderWithProviders(<LocalHostTrust />);
+      const row = (await screen.findByText("bob@example.test: Chrome")).closest("li");
+      expect(row).toHaveClass("ring-2");
+      expect(screen.getByText("Other").closest("li")).not.toHaveClass("ring-2");
+    } finally {
+      focusedKid = null;
+    }
+  });
+
+  it("offers to turn on remote approvals for an owner passkey that cannot approve yet", async () => {
+    const user = userEvent.setup();
+    const passkey = (kid: string, label: string, caps: string[]) => ({
+      kid,
+      label,
+      alg: "es256",
+      kind: "owner",
+      revoked: false,
+      passkey: true,
+      grants: caps.map((cap) => ({ cap, session: "*" })),
+    });
+    const legacy = passkey("L".repeat(43), "Old laptop", ["history.read"]);
+    const ready = passkey("R".repeat(43), "New laptop", [
+      "history.read",
+      "passkey.manage",
+      "browser_trust.manage",
+    ]);
+    vi.mocked(localRequest).mockImplementation(async (path, init) => {
+      if (path === "/api/status")
+        return {
+          descriptor: "ac-host-v1:public-host-key",
+          server: "https://hosted.example",
+          credentials: [legacy, ready],
+        } as never;
+      if (path === "/api/waiting-keys")
+        return { email: "me@example.com", keys: [] } as never;
+      if (path === "/api/trust/upgrade")
+        return { kid: legacy.kid, added: JSON.parse(String(init?.body)).grants } as never;
+      throw new Error("Unexpected local endpoint");
+    });
+    renderWithProviders(<LocalHostTrust />);
+
+    expect(await screen.findByText("Can approve browsers remotely")).toBeInTheDocument();
+    const buttons = screen.getAllByRole("button", { name: "Turn on remote approvals" });
+    expect(buttons).toHaveLength(1);
+    await user.click(buttons[0]);
+    await waitFor(() =>
+      expect(localRequest).toHaveBeenCalledWith(
+        "/api/trust/upgrade",
+        expect.objectContaining({
+          body: JSON.stringify({
+            kid: legacy.kid,
+            grants: ["passkey.manage", "browser_trust.manage"],
+          }),
+        }),
+      ),
+    );
+    expect(await screen.findByText(/Remote approvals turned on/)).toBeInTheDocument();
+  });
+
   it("defaults to a compact view that does not query the published-key directory", async () => {
     renderWithProviders(<LocalHostTrust />);
     await screen.findByText("Access to this host");

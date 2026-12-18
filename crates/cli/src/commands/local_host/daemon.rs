@@ -3268,6 +3268,28 @@ pub(super) fn replay_outcome(
     }
 }
 
+/// Journal prefix of a recorded `host_access.open` answer.
+const HOST_ACCESS_JOURNAL: &str = "host_access:";
+
+/// The exact answer to repeat for a replayed operation whose first answer was
+/// a coded refusal or a host-access open result.
+fn replay_answer(
+    state: &str,
+    result: Option<&str>,
+) -> Option<(conversations_core::host_relay::OpStatus, String)> {
+    use conversations_core::host_relay::OpStatus;
+    let result = result?;
+    match state {
+        "failed" if result.starts_with(authz::passkey::ALREADY_TRUSTED) => {
+            Some((OpStatus::Refused, result.to_owned()))
+        }
+        "done" => result
+            .strip_prefix(HOST_ACCESS_JOURNAL)
+            .map(|state| (OpStatus::Executed, state.to_owned())),
+        _ => None,
+    }
+}
+
 /// An explicitly reviewed message for the private caller. Never wrap an
 /// internal error's display text in this type.
 #[derive(Debug)]
@@ -3353,10 +3375,31 @@ async fn execute_signed_operation(
     let op = match decided {
         Ok(Ok(Decision::Execute(op))) => op,
         Ok(Ok(Decision::Replay {
-            state, authority, ..
+            state,
+            result,
+            authority,
         })) => {
             if let Some((reply_authority, op)) = private_authority.zip(authority) {
                 *reply_authority = Some(*op);
+            }
+            // An exact retry of a refusal the caller can act on, or of a host
+            // access open, gets the same answer, but only while the signer's
+            // authority still holds: credential details are never replayed to
+            // a caller that has since lost access.
+            if let Some((status, detail)) = replay_answer(&state, result.as_deref()) {
+                let dir = host.dir.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    authz::dispatch::current_authority(&dir, &frame, now)
+                })
+                .await;
+                return match checked {
+                    Ok(Ok(None)) => (status, Some(detail)),
+                    Ok(Ok(Some(reason))) => (OpStatus::Refused, Some(reason)),
+                    _ => (
+                        OpStatus::Refused,
+                        Some("authority could not be checked".into()),
+                    ),
+                };
             }
             // Keep what actually happened the first time: a replay of a failed or
             // interrupted operation is never reported as a success.
@@ -3562,6 +3605,11 @@ async fn execute_signed_operation(
         authz::envelope::Operation::PasskeyPending => passkey_pending_signed(host, &op)
             .await
             .map(|pending| status_detail = Some(pending)),
+        authz::envelope::Operation::HostAccessOpen { cred_id } => {
+            host_access_open_signed(host, &op, cred_id.as_deref())
+                .await
+                .map(|state| status_detail = Some(state.into()))
+        }
         authz::envelope::Operation::BrowserTrustStart(_)
         | authz::envelope::Operation::BrowserTrustFinish { .. } => {
             let dir = host.dir.clone();
@@ -3645,7 +3693,17 @@ async fn execute_signed_operation(
                 .map(|_| ())
                 .map_err(authz::dispatch::outcome_error),
         );
-        tokio::task::spawn_blocking(move || authz::dispatch::finish(&dir, &op, &outcome_text)).await
+        // A replay of a host-access open must say what the first one did.
+        let done_result = match (&op.op, &status_detail) {
+            (authz::envelope::Operation::HostAccessOpen { .. }, Some(state)) => {
+                Some(format!("{HOST_ACCESS_JOURNAL}{state}"))
+            }
+            _ => None,
+        };
+        tokio::task::spawn_blocking(move || {
+            authz::dispatch::finish_with(&dir, &op, &outcome_text, done_result.as_deref())
+        })
+        .await
     };
     if !matches!(recorded, Ok(Ok(()))) {
         eprintln!("Cannot record signed operation outcome: {recorded:?}");
@@ -3664,6 +3722,7 @@ async fn execute_signed_operation(
         Ok(()) => (OpStatus::Executed, status_detail),
         Err(error)
             if authz::dispatch::is_revoked(&error)
+                || authz::dispatch::is_refusal(&error)
                 || error.downcast_ref::<UpgradeRequired>().is_some() =>
         {
             (OpStatus::Refused, Some(error.to_string()))
@@ -4446,6 +4505,25 @@ async fn passkey_enroll_start_signed(
     }
 }
 
+/// Open Host access in a browser on this machine. The one-time owner link goes
+/// only to the launched browser; the answer is `opened` or `rate_limited`.
+async fn host_access_open_signed(
+    host: &Host,
+    op: &authz::envelope::Verified,
+    cred_id: Option<&str>,
+) -> Result<&'static str> {
+    let web = host.web.clone().context(PrivateFailure(
+        "the local management page is turned off on this host",
+    ))?;
+    let (dir, op, cred_id) = (host.dir.clone(), op.clone(), cred_id.map(str::to_owned));
+    tokio::task::spawn_blocking(move || {
+        authz::dispatch::begin(&dir, &op)?;
+        let opened = web.open_host_access(cred_id.as_deref(), super::web::open_local_management)?;
+        Ok(if opened { "opened" } else { "rate_limited" })
+    })
+    .await?
+}
+
 /// List this host's pending registrations — the key offers it is holding.
 async fn passkey_pending_signed(host: &Host, op: &authz::envelope::Verified) -> Result<String> {
     match passkey_channel(host, op, authz::passkey::PasskeyRequest::Pending).await? {
@@ -4467,6 +4545,7 @@ async fn passkey_approve_signed(
         op,
         authz::passkey::PasskeyRequest::Approve {
             cred_id: cred_id.to_owned(),
+            remote_approval: false,
         },
     )
     .await?

@@ -235,9 +235,10 @@ fn setup_link_flow(dir: &Path, server: &str, theme: &ColorfulTheme) -> Result<bo
         .with_prompt("Does the browser show exactly this verification code? Approve it as an owner of this host")
         .default(false)
         .interact()?;
-    web::decide_device(dir, &id, approve)?;
+    web::decide_device(dir, &id, approve, approve)?;
     if approve {
         eprintln!("Approved. Continue in the browser.");
+        eprintln!("This passkey can also approve browsers from other machines.");
     } else {
         eprintln!("Rejected that registration. Nothing was approved.");
     }

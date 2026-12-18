@@ -72,6 +72,89 @@ const DONE = new Set(["executed", "replayed"]);
 const STALE_DELEGATION =
   /credential or delegation|delegation (revoked|expired)/i;
 
+/** Detail the host sends when the signing passkey cannot approve browsers remotely. */
+const REMOTE_APPROVAL_OFF = /^remote_approval_off (\{[\s\S]*\})$/;
+
+/** Detail the host sends when it has no approved owner passkey at all. */
+const NO_APPROVER_PASSKEY = /^no_approver_passkey \{\s*\}$/;
+
+/** Detail the host sends when the key being trusted is already trusted there. */
+const ALREADY_TRUSTED = /^already_trusted (\{[\s\S]*\})$/;
+
+export interface AlreadyTrusted {
+  label: string;
+  kind: string;
+  /** The existing key already holds every access that was requested. */
+  hasGrants: boolean;
+  /** What was requested fits what the host approved this key for. */
+  canAdd: boolean;
+}
+
+function alreadyTrusted(detail: string): AlreadyTrusted | null {
+  const match = ALREADY_TRUSTED.exec(detail);
+  if (!match) return null;
+  try {
+    const named = JSON.parse(match[1]) as {
+      label?: unknown;
+      kind?: unknown;
+      has_grants?: unknown;
+      can_add?: unknown;
+    };
+    if (
+      typeof named.label !== "string" ||
+      typeof named.kind !== "string" ||
+      typeof named.has_grants !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      label: named.label,
+      kind: named.kind,
+      hasGrants: named.has_grants,
+      canAdd: typeof named.can_add === "boolean" ? named.can_add : true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface RemoteApprovalOff {
+  /** The passkey to fix (the newest one when there are several). */
+  label: string;
+  credId: string;
+  /** How many owner passkeys this host has that cannot approve yet; one is enough. */
+  count?: number;
+  /** The host has no approved owner passkey at all; there is nothing to fix. */
+  noPasskey?: boolean;
+}
+
+function remoteApprovalOff(detail: string): RemoteApprovalOff | null {
+  if (NO_APPROVER_PASSKEY.test(detail)) {
+    return { label: "", credId: "", noPasskey: true };
+  }
+  const match = REMOTE_APPROVAL_OFF.exec(detail);
+  if (!match) return null;
+  try {
+    const named = JSON.parse(match[1]) as {
+      label?: unknown;
+      cred_id?: unknown;
+      count?: unknown;
+    };
+    if (typeof named.label !== "string" || typeof named.cred_id !== "string") {
+      return null;
+    }
+    return {
+      label: named.label,
+      credId: named.cred_id,
+      ...(typeof named.count === "number" && named.count > 1
+        ? { count: named.count }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class HostControlError extends Error {
   constructor(
     message: string,
@@ -85,6 +168,10 @@ export class HostControlError extends Error {
       | "untrusted"
       | "cancelled"
       | "uncertain",
+    /** Set when the host refused because this passkey cannot approve browsers remotely. */
+    readonly remoteApprovalOff?: RemoteApprovalOff,
+    /** Set when the host refused because that browser key is already trusted. */
+    readonly alreadyTrusted?: AlreadyTrusted,
   ) {
     super(message);
   }
@@ -445,6 +532,25 @@ async function outcomeOf(
   const detail = detailOrNull?.trim() ?? "";
   const displayDetail = clampUtf8(detail, 384);
   if (status === "refused") {
+    const off = remoteApprovalOff(detail);
+    if (off) {
+      throw new HostControlError(
+        off.noPasskey
+          ? "No passkey on this host can approve browsers from other machines yet."
+          : `Your passkey '${off.label}' can't approve browsers remotely yet.`,
+        "refused",
+        off,
+      );
+    }
+    const trusted = alreadyTrusted(detail);
+    if (trusted) {
+      throw new HostControlError(
+        `That browser is already trusted on your host as '${trusted.label}'.`,
+        "refused",
+        undefined,
+        trusted,
+      );
+    }
     if (STALE_DELEGATION.test(detail)) await forgetDelegation(hostId);
     throw new HostControlError(
       `The host refused this: ${displayDetail || "not authorized"}.`,
@@ -1395,6 +1501,42 @@ export const hostControl = {
     await channelOperation(hostId, "passkey.approve", HOST_SCOPE, {
       cred_id: credId,
     });
+  },
+
+  /**
+   * Ask the host to open its Host access page in a browser on its own machine.
+   * It changes nothing and never sends the one-time link back.
+   */
+  async openHostAccess(
+    hostId: string,
+    credId?: string,
+  ): Promise<"opened" | "rate_limited"> {
+    let detail: string | null;
+    try {
+      detail = await channelOperation(
+        hostId,
+        "host_access.open",
+        HOST_SCOPE,
+        credId ? { cred_id: credId } : {},
+      );
+    } catch (err) {
+      if (
+        err instanceof HostControlError &&
+        err.code === "refused" &&
+        /unknown operation/.test(err.message)
+      ) {
+        throw new HostControlError(
+          "Your host is on an older version that can't open this page remotely. Use the command below, or update the host.",
+          "refused",
+        );
+      }
+      throw err;
+    }
+    if (detail === "opened" || detail === "rate_limited") return detail;
+    throw new HostControlError(
+      "The host did not confirm that it opened Host access.",
+      "failed",
+    );
   },
 
   async trustPublishedBrowser(

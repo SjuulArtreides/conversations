@@ -1,7 +1,12 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { KeyDirectoryUser, PublishedBrowserKey } from "@/lib/api";
-import { hostControl, HostControlError } from "@/lib/hostControl";
+import {
+  hostControl,
+  HostControlError,
+  type AlreadyTrusted,
+  type RemoteApprovalOff,
+} from "@/lib/hostControl";
 import type { AccessCredential } from "@/lib/privateChannel";
 import { useAuth } from "@/lib/useAuth";
 import { usePairedHosts } from "@/lib/hostPairing";
@@ -20,7 +25,11 @@ import {
   hostShareProblem,
   newestEd25519Keys,
   newestEs256Keys,
+  alreadyTrustedLimit,
+  alreadyTrustedOf,
+  classifyAlreadyTrusted,
   projectGrantScope,
+  remoteApprovalOffOf,
   SHARE_EMAIL_RE,
   type ShareAccessLevel,
 } from "@/lib/shareHelpers";
@@ -33,6 +42,8 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
+import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
 import { Input } from "./ui/input";
 
 interface ProjectShareDialogProps {
@@ -160,6 +171,15 @@ export function ProjectShareDialog({
   >({});
   const [linkCopied, setLinkCopied] = React.useState(false);
   const [problem, setProblem] = React.useState<string | null>(null);
+  const [alreadyTrusted, setAlreadyTrusted] = React.useState<{
+    email: string;
+    label: string;
+    limited: boolean;
+  } | null>(null);
+  const [remoteApproval, setRemoteApproval] = React.useState<{
+    off: RemoteApprovalOff;
+    retry: () => void;
+  } | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
   const dialogGen = React.useRef(0);
@@ -270,6 +290,8 @@ export function ProjectShareDialog({
     setUpdatingKid(null);
     setTrustAnotherFor({});
     setLinkCopied(false);
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
   }, [open, hostId, projectId]);
 
   React.useEffect(() => {
@@ -522,7 +544,11 @@ export function ProjectShareDialog({
   ) => {
     setProblem(null);
     setNotice(null);
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
     setTrustingEmail(email);
+    // A refusal or success that lands after the dialog moved to another
+    // project or host must not touch the new one.
     const gen = dialogGen.current;
     try {
       const isMachineAgent = key.alg === "ed25519";
@@ -530,6 +556,7 @@ export function ProjectShareDialog({
         (credential) =>
           credential.kid === key.kid && credential.alg === key.alg,
       );
+      let hostSaidTrusted: AlreadyTrusted | null = null;
       if (!existing) {
         const label = buildTrustLabel(email, key.label, existingAgentLabels);
         const grants = isMachineAgent
@@ -548,6 +575,7 @@ export function ProjectShareDialog({
             compared: true,
           });
         } catch (error) {
+          hostSaidTrusted = alreadyTrustedOf(error);
           const mightBeEnrolled =
             error instanceof HostControlError
               ? ["failed", "refused", "transport", "uncertain"].includes(error.code)
@@ -578,6 +606,10 @@ export function ProjectShareDialog({
         }
         const missing = missingProjectCaps(existing, scope, level);
         if (missing.length > 0) {
+          if (hostSaidTrusted && !hostSaidTrusted.canAdd) {
+            setAlreadyTrusted({ email, label: existing.label, limited: true });
+            return;
+          }
           await hostControl.addProjectGrant(
             projectId,
             existing.kid,
@@ -607,7 +639,31 @@ export function ProjectShareDialog({
             : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
       );
     } catch (err) {
-      if (dialogGen.current === gen) setProblem(hostShareProblem(err));
+      if (dialogGen.current !== gen) return;
+      const refusedAsTrusted = alreadyTrustedOf(err);
+      const off = remoteApprovalOffOf(err);
+      if (refusedAsTrusted) {
+        // The host says this key is trusted but the fresh access list did not
+        // show it, so it cannot be reused here. Say so without granting.
+        const outcome = classifyAlreadyTrusted(email, refusedAsTrusted);
+        if (outcome === "has_access") {
+          removeDraftPerson(email);
+          setNotice("This key already has the requested access to this project.");
+        } else {
+          setAlreadyTrusted({
+            email,
+            label: refusedAsTrusted.label,
+            limited: outcome === "limited",
+          });
+        }
+      } else if (off) {
+        setRemoteApproval({
+          off,
+          retry: () => void trustAndAllow(email, key, level),
+        });
+      } else {
+        setProblem(hostShareProblem(err));
+      }
     } finally {
       if (dialogGen.current === gen) setTrustingEmail(null);
     }
@@ -811,7 +867,6 @@ export function ProjectShareDialog({
                 );
                 const level = draftLevelByEmail[email] ?? "read";
                 const wantTrustAnother = !!trustAnotherFor[email];
-                const mismatched = mismatchedDirCreds(email);
 
                 if (trusted.length > 0 && !wantTrustAnother) {
                   return (
@@ -949,6 +1004,12 @@ export function ProjectShareDialog({
                   (credential) =>
                     credential.kid === chosenKid && credential.alg === chosenKey?.alg,
                 );
+                const mismatched = mismatchedDirCreds(email);
+                const knownLabel =
+                  existing?.label ??
+                  (alreadyTrusted?.email === email
+                    ? alreadyTrusted.label
+                    : null);
                 const hostWideRead =
                   existing && hasHostWideCap(existing, "history.read");
                 const hostWideWrite =
@@ -970,8 +1031,8 @@ export function ProjectShareDialog({
                           {email}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {existing
-                            ? "Key already enrolled on this host"
+                          {knownLabel
+                            ? `Already trusted on your host as '${knownLabel}'`
                             : "First time sharing with this browser"}
                         </div>
                       </div>
@@ -1031,9 +1092,10 @@ export function ProjectShareDialog({
                             role="alert"
                             className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
                           >
-                            Warning: the key directory returned a key already
-                            trusted under {mismatched[0].label}. Verify the
-                            6-word code directly with {email} before trusting.
+                            This browser is already trusted on your host as
+                            &lsquo;{mismatched[0].label}&rsquo;, not as {email}.
+                            Only continue if {email} confirms the 6 words below
+                            on their own screen.
                           </p>
                         )}
                         {candidateKeys.length > 1 && (
@@ -1352,6 +1414,24 @@ export function ProjectShareDialog({
           ) : null}
 
           {notice && <p className="text-xs text-muted-foreground">{notice}</p>}
+          {alreadyTrusted && (
+            <AlreadyTrustedNotice
+              email={alreadyTrusted.email}
+              label={alreadyTrusted.label}
+              limit={
+                alreadyTrusted.limited
+                  ? alreadyTrustedLimit(alreadyTrusted.email)
+                  : undefined
+              }
+            />
+          )}
+          {remoteApproval && (
+            <RemoteApprovalNotice
+              hostId={hostId}
+              off={remoteApproval.off}
+              onRetry={remoteApproval.retry}
+            />
+          )}
           {problem && (
             <p role="alert" className="text-xs text-destructive">
               {problem}

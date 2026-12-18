@@ -65,6 +65,9 @@ pub fn decide(dir: &Path, frame: &SignedFrame, now: i64) -> Result<Decision> {
             Err(reason) => Decision::Refused(reason.into()),
         });
     }
+    if let Some(reason) = super::passkey::remote_approval_refusal(&store, &verified, now)? {
+        return Ok(Decision::Refused(reason));
+    }
     Ok(match store.admit(&mut verified, now)? {
         Admission::New {
             epoch,
@@ -157,6 +160,23 @@ impl std::fmt::Display for Revoked {
 
 impl std::error::Error for Revoked {}
 
+/// The operation is refused with this exact detail (a stable code the browser
+/// parses), not failed: nothing was changed and the caller can act on it.
+#[derive(Debug)]
+pub struct Refusal(pub String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+pub fn is_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some()
+}
+
 pub fn is_revoked(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Revoked>().is_some()
 }
@@ -194,8 +214,22 @@ pub fn outcome_error(error: &anyhow::Error) -> anyhow::Error {
 /// settled meanwhile (a start its wrapper confirmed while the launch wait was
 /// giving up) keeps its state.
 pub fn finish(dir: &Path, op: &Verified, outcome: &Result<()>) -> Result<()> {
+    finish_with(dir, op, outcome, None)
+}
+
+/// [`finish`], recording `done_result` instead of the fixed word for a
+/// successful effect whose exact answer a replay must repeat.
+pub fn finish_with(
+    dir: &Path,
+    op: &Verified,
+    outcome: &Result<()>,
+    done_result: Option<&str>,
+) -> Result<()> {
     let mut store = Store::open(dir)?;
     match outcome {
+        Ok(()) if done_result.is_some() => {
+            store.mark(&op.kid, &op.jti, JournalState::Done, done_result)
+        }
         Ok(()) => store.mark(
             &op.kid,
             &op.jti,

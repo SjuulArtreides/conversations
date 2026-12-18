@@ -72,6 +72,12 @@ pub(super) struct WebState {
     /// The one-time bootstrap token awaiting exchange. The local owner rotates
     /// it over the host socket (`open`); a successful unlock consumes it.
     pending_token: Mutex<Option<(String, String)>>,
+    /// The one-time token of a link a remote owner asked this host to open
+    /// locally. Separate, so opening it never invalidates a link from
+    /// `conversations open`; either works until it is used.
+    remote_token: Mutex<Option<(String, String)>>,
+    /// When a remote request last opened the management page on this machine.
+    last_remote_open: Mutex<Option<std::time::Instant>>,
     revoked: tokio::sync::watch::Sender<u64>,
     pub(super) port: u16,
 }
@@ -115,6 +121,8 @@ impl WebState {
             dir: dir.to_owned(),
             server: server.trim_end_matches('/').to_owned(),
             pending_token: Mutex::new(None),
+            remote_token: Mutex::new(None),
+            last_remote_open: Mutex::new(None),
             revoked: tokio::sync::watch::channel(0).0,
             port,
         }))
@@ -124,9 +132,45 @@ impl WebState {
     /// handed to the local browser — never to logs, HTTP requests or the
     /// hosted application.
     pub(super) fn rotate_bootstrap_url(&self) -> Result<String> {
+        self.bootstrap_url(&self.pending_token, "/", None)
+    }
+
+    /// How often a remote request may open the management page here.
+    const REMOTE_OPEN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Open Host access in a browser on this machine for a remote owner who
+    /// needs to change something locally. Only the local browser ever sees the
+    /// one-time link: `launch` receives it, nothing returns it. Changes no
+    /// setting. `Ok(false)` when another open was attempted too recently; a
+    /// failed launch counts as an attempt.
+    pub(super) fn open_host_access(
+        &self,
+        cred_id: Option<&str>,
+        launch: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        let mut last = self
+            .last_remote_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Self::REMOTE_OPEN_INTERVAL) {
+            return Ok(false);
+        }
+        *last = Some(std::time::Instant::now());
+        let url = self.bootstrap_url(&self.remote_token, "/settings", cred_id)?;
+        launch(&url)?;
+        Ok(true)
+    }
+
+    fn bootstrap_url(
+        &self,
+        slot: &Mutex<Option<(String, String)>>,
+        path: &str,
+        focus: Option<&str>,
+    ) -> Result<String> {
         let token = random_token()?;
-        let url = format!("http://localhost:{}/#token={token}", self.port);
-        let mut pending = self.pending_token.lock().unwrap_or_else(|e| e.into_inner());
+        let focus = focus.map(|id| format!("&focus={id}")).unwrap_or_default();
+        let url = format!("http://localhost:{}{path}#token={token}{focus}", self.port);
+        let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
         let cookie = owner_database(&self.dir)?.query_row(
             "SELECT cookie FROM browser_owner WHERE id = 1",
             [],
@@ -138,13 +182,18 @@ impl WebState {
 
     // Serialize exchange and revocation. A failed write leaves the token usable.
     fn exchange_token(&self, presented: &str) -> Result<Option<String>> {
-        let mut pending = self.pending_token.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((token, issued_cookie)) = pending.as_ref() else {
+        let mut local = self.pending_token.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remote = self.remote_token.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = if local.as_ref().is_some_and(|(token, _)| token == presented) {
+            &mut *local
+        } else if remote.as_ref().is_some_and(|(token, _)| token == presented) {
+            &mut *remote
+        } else {
             return Ok(None);
         };
-        if token != presented {
+        let Some((_, issued_cookie)) = pending.as_ref() else {
             return Ok(None);
-        }
+        };
         let mut db = owner_database(&self.dir)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let cookie: String =
@@ -165,11 +214,13 @@ impl WebState {
 
     pub(super) fn reset_browser_access(&self) -> Result<()> {
         let mut pending = self.pending_token.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remote = self.remote_token.lock().unwrap_or_else(|e| e.into_inner());
         owner_database(&self.dir)?.execute(
             "UPDATE browser_owner SET cookie = ?1, setup_complete = 0 WHERE id = 1",
             [random_token()?],
         )?;
         pending.take();
+        remote.take();
         self.revoked.send_modify(|generation| *generation += 1);
         Ok(())
     }
@@ -588,7 +639,21 @@ async fn unlock(State(state): State<Arc<WebState>>, Json(input): Json<Unlock>) -
 
 fn local_status(state: &WebState) -> Result<Value> {
     let descriptor = authz::attest::descriptor(&state.dir)?;
-    let credentials = super::access_metadata::list(&state.dir)?;
+    let mut credentials = serde_json::to_value(super::access_metadata::list(&state.dir)?)?;
+    // Only a passkey can approve browsers remotely, so the page needs to tell
+    // passkeys from raw browser keys.
+    let passkeys: std::collections::HashSet<String> = {
+        let conn = authz::store::open_private(&state.dir, "authz.db")?;
+        let mut stmt = conn.prepare("SELECT cred_id FROM credentials WHERE auth = 'passkey'")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for credential in credentials.as_array_mut().into_iter().flatten() {
+        let passkey = credential["kid"]
+            .as_str()
+            .is_some_and(|kid| passkeys.contains(kid));
+        credential["passkey"] = json!(passkey);
+    }
     Ok(json!({"descriptor":descriptor,"server":state.server,"credentials":credentials}))
 }
 async fn status(State(state): State<Arc<WebState>>) -> Response {
@@ -1070,6 +1135,74 @@ mod tests {
             self.task.abort();
         }
     }
+    fn token_of(url: &str) -> String {
+        url.rsplit("#token=")
+            .next()
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_remote_open_keeps_the_local_link_valid_and_counts_failed_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        super::super::authz::host_id(dir.path()).unwrap();
+        let state = WebState::new(dir.path(), "https://example.com", 1, dir.path()).unwrap();
+        let local = token_of(&state.rotate_bootstrap_url().unwrap());
+        // A launch that fails still counts as an attempt: the next one waits.
+        assert!(state
+            .open_host_access(None, |_| anyhow::bail!("no browser"))
+            .is_err());
+        assert!(!state.open_host_access(None, |_| Ok(())).unwrap());
+        // After the interval a launch succeeds; its link and the local one both work.
+        *state.last_remote_open.lock().unwrap() = None;
+        let mut remote = String::new();
+        assert!(state
+            .open_host_access(Some("abc"), |url| {
+                remote = token_of(url);
+                Ok(())
+            })
+            .unwrap());
+        assert!(state.exchange_token(&remote).unwrap().is_some());
+        assert!(state.exchange_token(&local).unwrap().is_some());
+        assert!(state.exchange_token(&remote).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_remote_open_can_focus_any_credential_not_only_a_passkey() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        // A coding-agent key: no passkey, no remote-approval permissions.
+        let (cred_id, _) = super::super::authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(pair.public_key().as_ref()),
+            "bob@example.test: Chrome",
+            &["history.read:11111111-1111-4111-8111-111111111111".into()],
+        )
+        .unwrap();
+        let state = WebState::new(dir.path(), "https://example.com", 7, dir.path()).unwrap();
+        let mut opened = String::new();
+        assert!(state
+            .open_host_access(Some(&cred_id), |url| {
+                opened = url.to_owned();
+                Ok(())
+            })
+            .unwrap());
+        assert!(
+            opened.starts_with("http://localhost:7/settings#token="),
+            "{opened}"
+        );
+        assert!(opened.ends_with(&format!("&focus={cred_id}")), "{opened}");
+    }
+
     async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
