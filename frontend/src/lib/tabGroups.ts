@@ -14,8 +14,16 @@ export interface TabProjectGroup {
   hostLabel?: string;
 }
 
+export const TODO_GROUP = {
+  key: "__todo__",
+  name: "TODO",
+  color: "slate",
+} as const;
+
+export type TabGroup = TabProjectGroup | typeof TODO_GROUP;
+
 export interface TabGroupBucket<T> {
-  group: TabProjectGroup | null;
+  group: TabGroup | null;
   items: T[];
 }
 
@@ -44,22 +52,27 @@ export function writeCollapsedTabGroups(keys: Set<string>): void {
 
 /**
  * Partition active tabs into project groups first (sorted deterministically by
- * project name, then host) followed by Ungrouped tabs at the end.
+ * project name, then host), then TODO, then Ungrouped.
  *
- * When no active tab belongs to a project, returns a single flat ungrouped
- * bucket so ungrouped users see the exact same chrome as before.
+ * With no groups, return a single flat bucket.
  */
 export function groupSessionTabs<T>(
   items: T[],
-  getGroup: (item: T) => TabProjectGroup | null,
+  getGroup: (item: T) => TabGroup | null,
+  showEmptyTodo = false,
 ): { grouped: boolean; buckets: TabGroupBucket<T>[] } {
   const byKey = new Map<string, TabGroupBucket<T>>();
   const ungrouped: T[] = [];
+  const todo: T[] = [];
 
   for (const item of items) {
     const group = getGroup(item);
     if (!group) {
       ungrouped.push(item);
+      continue;
+    }
+    if (group === TODO_GROUP) {
+      todo.push(item);
       continue;
     }
     const existing = byKey.get(group.key);
@@ -70,7 +83,8 @@ export function groupSessionTabs<T>(
     }
   }
 
-  if (byKey.size === 0) {
+  const showTodo = todo.length > 0 || showEmptyTodo;
+  if (byKey.size === 0 && !showTodo) {
     return {
       grouped: false,
       buckets: items.length > 0 ? [{ group: null, items }] : [],
@@ -85,6 +99,7 @@ export function groupSessionTabs<T>(
     return a.group!.key.localeCompare(b.group!.key);
   });
 
+  if (showTodo) projectBuckets.push({ group: TODO_GROUP, items: todo });
   if (ungrouped.length > 0) {
     projectBuckets.push({ group: null, items: ungrouped });
   }

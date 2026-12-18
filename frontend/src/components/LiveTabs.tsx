@@ -16,10 +16,17 @@ import {
   groupSessionTabs,
   readCollapsedTabGroups,
   TAB_GROUPS_COLLAPSED_KEY,
+  TODO_GROUP,
   UNGROUPED_GROUP_KEY,
   writeCollapsedTabGroups,
+  type TabGroup,
   type TabProjectGroup,
 } from "@/lib/tabGroups";
+import {
+  setSessionTodo,
+  todoSessionKey,
+  useTodoSessions,
+} from "@/lib/todoSessions";
 import { ProjectDot } from "./ProjectColorPicker";
 import {
   useDismissLiveSession,
@@ -135,14 +142,7 @@ export function LiveTabs({ sessions, currentId }: LiveTabsProps) {
         ),
         onContext:
           isAuthor || canRequest
-            ? (event) => {
-                event.preventDefault();
-                setContextTarget({
-                  session,
-                  x: event.clientX,
-                  y: event.clientY,
-                });
-              }
+            ? (position) => setContextTarget({ session, ...position })
             : undefined,
         close: {
           label: `${isAuthor ? "End" : "Close"} ${tabLabel(session)}`,
@@ -203,12 +203,12 @@ interface SessionTabItem {
   isPrivate?: boolean;
   hostLabel?: string;
   tabHost?: string;
-  projectGroup?: TabProjectGroup | null;
-  /** Project membership is owner-only on the host: the tab can be reordered but not regrouped. */
+  group?: TabGroup | null;
+  /** Only the host owner can change project membership. */
   projectLocked?: boolean;
   title?: string;
   context?: ReturnType<typeof sessionContext>;
-  onContext?: (event: React.MouseEvent) => void;
+  onContext?: (position: { x: number; y: number }) => void;
   close?: { label: string; title: string; pending: boolean; run: () => void };
 }
 
@@ -279,7 +279,8 @@ function SessionTabs({
   currentId,
   onSelect,
   onReorder,
-  onAssignProject,
+  onAssignGroup,
+  showTodo = false,
   onProjectMenu,
   singleRow = false,
   orientation = "horizontal",
@@ -296,13 +297,14 @@ function SessionTabs({
     group: TabProjectGroup,
     event: React.MouseEvent | React.KeyboardEvent,
   ) => void;
-  onAssignProject?: (
+  showTodo?: boolean;
+  onAssignGroup?: (
     tabId: string,
-    targetGroup: TabProjectGroup | null,
+    targetGroup: TabGroup | null,
   ) => Promise<void>;
 }) {
-  function projectMenuHandlers(group: TabProjectGroup | null) {
-    if (!group || !onProjectMenu) return;
+  function projectMenuHandlers(group: TabGroup | null) {
+    if (!group || !("projectId" in group) || !onProjectMenu) return;
     return {
       onContextMenu: (event: React.MouseEvent) => onProjectMenu(group, event),
       onKeyDown: (event: React.KeyboardEvent) => {
@@ -339,16 +341,16 @@ function SessionTabs({
     onSuccess: () => setPreview(null),
     onError: () => setPreview(null),
   });
-  const assignProject = useMutation({
+  const assignGroup = useMutation({
     mutationFn: ({
       tabId,
       targetGroup,
     }: {
       tabId: string;
-      targetGroup: TabProjectGroup | null;
+      targetGroup: TabGroup | null;
     }) =>
-      onAssignProject
-        ? onAssignProject(tabId, targetGroup)
+      onAssignGroup
+        ? onAssignGroup(tabId, targetGroup)
         : Promise.resolve(),
   });
   const [collapsedGroups, setCollapsedGroups] = React.useState<Set<string>>(
@@ -365,24 +367,28 @@ function SessionTabs({
   }, []);
   const { grouped, buckets } = groupSessionTabs(
     sessions,
-    (s) => s.projectGroup ?? null,
+    (s) => s.group ?? null,
+    showTodo,
   );
   const sessionIndexById = new Map(sessions.map((s, idx) => [s.id, idx]));
 
   function groupKeyOf(session: SessionTabItem): string {
-    return session.projectGroup?.key ?? UNGROUPED_GROUP_KEY;
+    return session.group?.key ?? UNGROUPED_GROUP_KEY;
   }
 
   function canAssignToGroup(
     sourceId: string | null,
-    targetGroup: TabProjectGroup | null,
+    targetGroup: TabGroup | null,
   ): boolean {
-    if (!sourceId || !onAssignProject || assignProject.isPending) return false;
+    if (!sourceId || !onAssignGroup || assignGroup.isPending) return false;
     if (isVertical && collapsed) return false;
     const source = sessions.find((s) => s.id === sourceId);
-    if (!source || source.projectLocked) return false;
+    if (!source) return false;
+    if (targetGroup === TODO_GROUP) return source.group !== TODO_GROUP;
+    if (source.projectLocked) return false;
     if (
-      targetGroup !== null &&
+      targetGroup &&
+      "hostId" in targetGroup &&
       source.tabHost &&
       targetGroup.hostId !== source.tabHost
     ) {
@@ -524,7 +530,20 @@ function SessionTabs({
     tabRefs.current[target]?.focus();
   }
 
+  function onTabContextMenu(event: React.MouseEvent, session: SessionTabItem) {
+    if (!session.onContext) return;
+    event.preventDefault();
+    session.onContext({ x: event.clientX, y: event.clientY });
+  }
+
   function onKeyDown(e: React.KeyboardEvent, index: number) {
+    const openContext = sessions[index].onContext;
+    if (openContext && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+      e.preventDefault();
+      const bounds = e.currentTarget.getBoundingClientRect();
+      openContext({ x: bounds.left, y: bounds.bottom });
+      return;
+    }
     if (
       e.altKey &&
       (isVertical
@@ -579,10 +598,10 @@ function SessionTabs({
     target: SessionTabItem,
   ) {
     const id = draggedId.current;
-    if (!id || reorder.isPending || assignProject.isPending) return;
+    if (!id || reorder.isPending || assignGroup.isPending) return;
     const source = sessions.find((session) => session.id === id);
     if (!source) return;
-    const targetGroup = target.projectGroup ?? null;
+    const targetGroup = target.group ?? null;
     if (groupKeyOf(source) !== groupKeyOf(target)) {
       event.stopPropagation();
       if (preview !== null) setPreview(null);
@@ -620,14 +639,14 @@ function SessionTabs({
     event.stopPropagation();
     const id = draggedId.current;
     clearDrag();
-    if (!id || reorder.isPending || assignProject.isPending) return;
+    if (!id || reorder.isPending || assignGroup.isPending) return;
     const source = sessions.find((session) => session.id === id);
     if (!source) return;
-    const targetGroup = target.projectGroup ?? null;
+    const targetGroup = target.group ?? null;
     if (groupKeyOf(source) !== groupKeyOf(target)) {
       setPreview(null);
       if (canAssignToGroup(id, targetGroup)) {
-        assignProject.mutate({ tabId: id, targetGroup });
+        assignGroup.mutate({ tabId: id, targetGroup });
       }
       return;
     }
@@ -648,7 +667,7 @@ function SessionTabs({
 
   function handleGroupDragOver(
     event: React.DragEvent,
-    targetGroup: TabProjectGroup | null,
+    targetGroup: TabGroup | null,
   ) {
     const id = draggedId.current;
     if (!id) return;
@@ -664,7 +683,7 @@ function SessionTabs({
 
   function handleGroupDrop(
     event: React.DragEvent,
-    targetGroup: TabProjectGroup | null,
+    targetGroup: TabGroup | null,
   ) {
     event.stopPropagation();
     const id = draggedId.current;
@@ -673,7 +692,7 @@ function SessionTabs({
     setPreview(null);
     if (!allowed || !id) return;
     event.preventDefault();
-    assignProject.mutate({ tabId: id, targetGroup });
+    assignGroup.mutate({ tabId: id, targetGroup });
   }
 
   function onResizePointerDown(event: React.PointerEvent<HTMLDivElement>) {
@@ -751,8 +770,8 @@ function SessionTabs({
       attention: [],
       share: null,
     };
-    const accentDot = s.projectGroup
-      ? projectColorSpec(s.projectGroup.color).dot
+    const accentDot = s.group
+      ? projectColorSpec(s.group.color).dot
       : null;
     return (
       <div
@@ -767,7 +786,7 @@ function SessionTabs({
             "bg-emerald-500/20 text-foreground shadow-xs ring-1 ring-inset ring-emerald-500/50",
           !active && attention.length === 0 && "hover:bg-muted/50",
         )}
-        draggable={!reorder.isPending && !assignProject.isPending}
+        draggable={!reorder.isPending && !assignGroup.isPending}
         onDragStart={(event) => {
           draggedId.current = s.id;
           lastDragPoint.current = null;
@@ -800,7 +819,7 @@ function SessionTabs({
             aria-description="Drag to reorder, or press Alt+Up or Alt+Down"
             tabIndex={i === focusableTabIndex ? 0 : -1}
             title={s.title ?? s.label}
-            onContextMenu={s.onContext}
+            onContextMenu={(event) => onTabContextMenu(event, s)}
             onClick={() => {
               if (!active) onSelect(s.id);
             }}
@@ -840,9 +859,9 @@ function SessionTabs({
               type="button"
               aria-selected={active}
               aria-description="Drag to reorder, or press Alt+Up or Alt+Down"
-              tabIndex={active || (currentIndex < 0 && i === 0) ? 0 : -1}
+              tabIndex={i === focusableTabIndex ? 0 : -1}
               title={s.title ?? s.label}
-              onContextMenu={s.onContext}
+              onContextMenu={(event) => onTabContextMenu(event, s)}
               onClick={() => {
                 if (!active) onSelect(s.id);
               }}
@@ -1039,6 +1058,9 @@ function SessionTabs({
               : buckets.map((bucket) => {
                   const group = bucket.group;
                   const key = group?.key ?? UNGROUPED_GROUP_KEY;
+                  const project = group && "projectId" in group ? group : null;
+                  const groupId =
+                    project?.projectId ?? (group ? "todo" : "ungrouped");
                   const isGroupCollapsed = collapsedGroups.has(key);
                   const containsActive = bucket.items.some(
                     (item) => item.id === currentId,
@@ -1048,11 +1070,7 @@ function SessionTabs({
                   return (
                     <div
                       key={key}
-                      data-testid={
-                        group
-                          ? `tab-group-${group.projectId}`
-                          : "tab-group-ungrouped"
-                      }
+                      data-testid={`tab-group-${groupId}`}
                       className="flex flex-col gap-1"
                     >
                       <div
@@ -1084,12 +1102,12 @@ function SessionTabs({
                           <span className="min-w-0 flex-1 truncate">
                             {group ? group.name : "Ungrouped"}
                           </span>
-                          {group?.hostLabel && (
+                          {project?.hostLabel && (
                             <span
-                              title={group.hostLabel}
+                              title={project.hostLabel}
                               className="max-w-14 shrink-0 truncate rounded bg-muted px-1 text-[10px] font-normal text-muted-foreground"
                             >
-                              {group.hostLabel}
+                              {project.hostLabel}
                             </span>
                           )}
                           {isGroupCollapsed && containsActive && (
@@ -1102,11 +1120,11 @@ function SessionTabs({
                             {bucket.items.length}
                           </span>
                         </button>
-                        {group && (
+                        {project && (
                           <Link
-                            to={group.href}
-                            aria-label={`Open project ${group.name}`}
-                            title={`Open project ${group.name} (view and reopen stopped sessions)`}
+                            to={project.href}
+                            aria-label={`Open project ${project.name}`}
+                            title={`Open project ${project.name} (view and reopen stopped sessions)`}
                             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <svg
@@ -1212,7 +1230,7 @@ function SessionTabs({
             attention.length === 0 &&
             "bg-emerald-500/20 text-foreground shadow-xs ring-1 ring-inset ring-emerald-500/50",
         )}
-        draggable={!reorder.isPending && !assignProject.isPending}
+        draggable={!reorder.isPending && !assignGroup.isPending}
         onDragStart={(event) => {
           draggedId.current = s.id;
           lastDragPoint.current = null;
@@ -1240,7 +1258,7 @@ function SessionTabs({
           aria-description="Drag to reorder, or press Alt+Left or Alt+Right"
           tabIndex={i === focusableTabIndex ? 0 : -1}
           title={s.title ?? s.label}
-          onContextMenu={s.onContext}
+          onContextMenu={(event) => onTabContextMenu(event, s)}
           onClick={() => {
             if (!active) {
               setMobileOpen(false);
@@ -1391,6 +1409,8 @@ function SessionTabs({
                   );
                 }
                 const key = group.key;
+                const project = "projectId" in group ? group : null;
+                const groupId = project?.projectId ?? "todo";
                 const isGroupCollapsed = collapsedGroups.has(key);
                 const containsActive = bucket.items.some(
                   (item) => item.id === currentId,
@@ -1406,7 +1426,7 @@ function SessionTabs({
                       />
                     )}
                     <div
-                      data-testid={`tab-group-pill-${group.projectId}`}
+                      data-testid={`tab-group-pill-${groupId}`}
                       onDragOver={(event) => handleGroupDragOver(event, group)}
                       onDrop={(event) => handleGroupDrop(event, group)}
                       {...projectMenuHandlers(group)}
@@ -1430,12 +1450,12 @@ function SessionTabs({
                         />
                         <ProjectDot color={group.color} className="size-1.5" />
                         <span className="truncate">{group.name}</span>
-                        {group.hostLabel && (
+                        {project?.hostLabel && (
                           <span
-                            title={group.hostLabel}
+                            title={project.hostLabel}
                             className="max-w-12 shrink-0 truncate rounded bg-background/40 px-1 text-[10px] font-normal opacity-80"
                           >
-                            {group.hostLabel}
+                            {project.hostLabel}
                           </span>
                         )}
                         {isGroupCollapsed && (
@@ -1450,30 +1470,32 @@ function SessionTabs({
                           />
                         )}
                       </button>
-                      <Link
-                        to={group.href}
-                        aria-label={`Open project ${group.name}`}
-                        title={`Open project ${group.name}`}
-                        className="inline-flex h-7 w-5 shrink-0 items-center justify-center rounded-r-md opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        <svg
-                          aria-hidden
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.6"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          className="h-3 w-3"
+                      {project && (
+                        <Link
+                          to={project.href}
+                          aria-label={`Open project ${project.name}`}
+                          title={`Open project ${project.name}`}
+                          className="inline-flex h-7 w-5 shrink-0 items-center justify-center rounded-r-md opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
                         >
-                          <path d="M5 11 11 5" />
-                          <path d="M6 5h5v5" />
-                        </svg>
-                      </Link>
+                          <svg
+                            aria-hidden
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            className="h-3 w-3"
+                          >
+                            <path d="M5 11 11 5" />
+                            <path d="M6 5h5v5" />
+                          </svg>
+                        </Link>
+                      )}
                     </div>
                     {!isGroupCollapsed && (
                       <div
-                        data-testid={`tab-group-items-${group.projectId}`}
+                        data-testid={`tab-group-items-${groupId}`}
                         className={cn(
                           "inline-flex items-center gap-1 border-t-2 pt-0.5",
                           !singleRow && "flex-wrap",
@@ -1724,7 +1746,24 @@ export function PrivateSessionTabs({
       hostLabel: multiHost ? session.hostLabel : undefined,
     };
   };
-  const running = groupSessionTabs(baseRunning, projectGroupOf).buckets.flatMap(
+  const todoSessions = useTodoSessions();
+  function updateTodo(hostId: string, sessionId: string, inTodo: boolean) {
+    try {
+      setSessionTodo(hostId, sessionId, inTodo);
+    } catch {
+      toast("Could not save the TODO group in this browser.", "error");
+    }
+  }
+  const contextInTodo = contextTarget
+    ? todoSessions.has(
+        todoSessionKey(contextTarget.hostId, contextTarget.session.id),
+      )
+    : false;
+  const groupOf = (session: (typeof baseRunning)[number]) =>
+    todoSessions.has(todoSessionKey(session.tabHost, session.nativeId))
+      ? TODO_GROUP
+      : projectGroupOf(session);
+  const running = groupSessionTabs(baseRunning, groupOf).buckets.flatMap(
     (bucket) => bucket.items,
   );
   const select = (id: string) => {
@@ -1746,6 +1785,7 @@ export function PrivateSessionTabs({
         singleRow={singleRow}
         orientation={orientation}
         side={side}
+        showTodo
         items={() =>
           running.map((session) => {
             const label = privateSessionTitle(session);
@@ -1757,14 +1797,14 @@ export function PrivateSessionTabs({
               session.nativeId,
               session.tabHost,
             );
-            const projectGroup = projectGroupOf(session);
+            const group = groupOf(session);
             return {
               id: session.id,
               context,
               label: displayLabel,
               hostLabel: session.hostLabel,
               tabHost: session.tabHost,
-              projectGroup,
+              group,
               projectLocked: isGuestHost(session.tabHost),
               agent: session.agent,
               cli_attached: true,
@@ -1778,7 +1818,7 @@ export function PrivateSessionTabs({
                 context.attention.map(
                   (item) => `${notificationSender(item)}: ${item.message}`,
                 ),
-                projectGroup?.name,
+                projectGroupOf(session)?.name,
               ),
               close: {
                 label: `End ${label}`,
@@ -1786,15 +1826,12 @@ export function PrivateSessionTabs({
                 pending: false,
                 run: () => void end(session.id),
               },
-              onContext: (event: React.MouseEvent) => {
-                event.preventDefault();
+              onContext: (position) =>
                 setContextTarget({
                   session: { ...session, id: session.nativeId },
                   hostId: session.tabHost,
-                  x: event.clientX,
-                  y: event.clientY,
-                });
-              },
+                  ...position,
+                }),
             };
           })
         }
@@ -1811,30 +1848,39 @@ export function PrivateSessionTabs({
             y: "clientY" in event ? event.clientY : (bounds?.bottom ?? 0),
           });
         }}
-        onAssignProject={async (tabId, targetGroup) => {
+        onAssignGroup={async (tabId, targetGroup) => {
           const entry = resolve(tabId);
           if (!entry) return;
-          if (targetGroup && targetGroup.hostId !== entry.tabHost) {
+          if (targetGroup === TODO_GROUP) {
+            updateTodo(entry.tabHost, entry.nativeId, true);
+            return;
+          }
+          const project =
+            targetGroup && "projectId" in targetGroup ? targetGroup : null;
+          if (project && project.hostId !== entry.tabHost) {
             toast("Move tabs only between projects on the same host.", "error");
             return;
           }
-          const nextProjectId = targetGroup?.projectId ?? null;
-          if ((entry.project_id ?? null) === nextProjectId) return;
+          const nextProjectId = project?.projectId ?? null;
           try {
-            await privateProjects.assign(
-              entry.tabHost,
-              entry.nativeId,
-              nextProjectId,
-            );
-            await queryClient.invalidateQueries({
-              queryKey: ["private", entry.tabHost],
-            });
+            if ((entry.project_id ?? null) !== nextProjectId) {
+              await privateProjects.assign(
+                entry.tabHost,
+                entry.nativeId,
+                nextProjectId,
+              );
+              await queryClient.invalidateQueries({
+                queryKey: ["private", entry.tabHost],
+              });
+            }
           } catch (err) {
             toast(
               `Could not update project: ${(err as Error).message}`,
               "error",
             );
+            return;
           }
+          updateTodo(entry.tabHost, entry.nativeId, false);
         }}
         onReorder={async (id, beforeId) => {
           const next = running
@@ -1877,7 +1923,17 @@ export function PrivateSessionTabs({
           hostId={contextTarget.hostId}
           context={contextTarget}
           onContextClose={() => setContextTarget(null)}
-        />
+        >
+          <DropdownMenu.Item
+            className={sessionMenuItemClass}
+            onSelect={() => {
+              const { hostId, session } = contextTarget;
+              updateTodo(hostId, session.id, !contextInTodo);
+            }}
+          >
+            {contextInTodo ? "Remove from TODO" : "Move to TODO"}
+          </DropdownMenu.Item>
+        </PrivateSessionActionsMenu>
       )}
     </>
   );

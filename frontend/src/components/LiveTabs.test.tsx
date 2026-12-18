@@ -1,3 +1,4 @@
+import { TODO_SESSIONS_KEY } from "@/lib/todoSessions";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -1773,6 +1774,7 @@ describe("PrivateSessionTabs project tab groups", () => {
 
   afterEach(() => {
     localStorage.removeItem(TAB_GROUPS_COLLAPSED_KEY);
+    localStorage.removeItem(TODO_SESSIONS_KEY);
     localStorage.removeItem(VERTICAL_TABS_COLLAPSED_KEY);
     vi.restoreAllMocks();
   });
@@ -1979,6 +1981,81 @@ describe("PrivateSessionTabs project tab groups", () => {
     expect(
       screen.getByRole("tab", { name: "Tab groups layout" }),
     ).toHaveAttribute("title", expect.stringContaining("Project: Alpha UI"));
+  });
+
+  it("moves a project session into TODO, restores it after reload, and returns it to its project", async () => {
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    const assign = vi.spyOn(privateProjects, "assign");
+    const tabs = (
+      <PrivateSessionTabs
+        sessions={groupedSessions}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        orientation="vertical"
+      />
+    );
+    const view = renderWithProviders(tabs);
+
+    const project = await screen.findByTestId("tab-group-proj-alpha");
+    const todo = screen.getByTestId("tab-group-todo");
+    const name = /Tab groups layout/;
+    const row = within(project)
+      .getByRole("tab", { name })
+      .closest("[draggable]") as HTMLElement;
+    const header = within(todo).getByRole("button", {
+      name: "Collapse TODO group",
+    });
+
+    expect(within(todo).queryByRole("link")).toBeNull();
+    fireEvent.dragStart(row, {
+      dataTransfer: { setData: vi.fn(), effectAllowed: "" },
+    });
+    fireEvent.dragOver(header);
+    fireEvent.drop(header);
+    expect(await within(todo).findByRole("tab", { name })).toBeVisible();
+    expect(screen.queryByTestId("tab-group-proj-alpha")).toBeNull();
+
+    view.unmount();
+    renderWithProviders(tabs);
+    const savedTodo = screen.getByTestId("tab-group-todo");
+    await userEvent.click(
+      within(savedTodo).getByRole("button", { name: "Collapse TODO group" }),
+    );
+    expect(within(savedTodo).queryByRole("tab", { name })).toBeNull();
+    await userEvent.click(
+      within(savedTodo).getByRole("button", { name: "Expand TODO group" }),
+    );
+
+    fireEvent.contextMenu(within(savedTodo).getByRole("tab", { name }));
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Remove from TODO" }),
+    );
+    const restoredProject = await screen.findByTestId("tab-group-proj-alpha");
+    expect(within(restoredProject).getByRole("tab", { name })).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("moves an ungrouped session to TODO from its session menu", async () => {
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[0]]}
+        hostId="host-a"
+        currentId="s-ungrouped"
+        orientation="vertical"
+      />,
+    );
+    const name = /Ad-hoc notes/;
+    const ungrouped = screen.getByTestId("tab-group-ungrouped");
+    fireEvent.keyDown(within(ungrouped).getByRole("tab", { name }), {
+      key: "F10",
+      shiftKey: true,
+    });
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Move to TODO" }),
+    );
+    const todo = screen.getByTestId("tab-group-todo");
+    expect(within(todo).getByRole("tab", { name })).toBeVisible();
+    expect(screen.queryByTestId("tab-group-ungrouped")).toBeNull();
   });
 
   it("assigns a dragged tab to another project group or Ungrouped via drag-and-drop", async () => {
@@ -2476,7 +2553,7 @@ describe("PrivateSessionTabs project tab groups", () => {
       />,
     );
 
-    expect(screen.queryByTestId("tab-group-ungrouped")).toBeNull();
+    expect(screen.getByTestId("tab-group-todo")).toBeVisible();
     expect(listSpy).not.toHaveBeenCalled();
   });
 });
