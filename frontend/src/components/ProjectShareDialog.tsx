@@ -24,7 +24,6 @@ import {
   newestEd25519Keys,
   newestEs256Keys,
   alreadyTrustedLimit,
-  alreadyTrustedMismatch,
   alreadyTrustedOf,
   classifyAlreadyTrusted,
   projectGrantScope,
@@ -43,6 +42,7 @@ import {
 import { Button } from "./ui/button";
 import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
 import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
+import { AliasMismatchNotice } from "./AliasMismatchNotice";
 import { Input } from "./ui/input";
 
 interface ProjectShareDialogProps {
@@ -119,6 +119,11 @@ export function ProjectShareDialog({
     level: ShareAccessLevel;
     canGive: boolean;
     limited: boolean;
+  } | null>(null);
+  const [aliasMismatch, setAliasMismatch] = React.useState<{
+    email: string;
+    kid: string;
+    label: string;
   } | null>(null);
   const [remoteApproval, setRemoteApproval] = React.useState<{
     off: RemoteApprovalOff;
@@ -235,6 +240,7 @@ export function ProjectShareDialog({
     setLinkCopied(false);
     setRemoteApproval(null);
     setAlreadyTrusted(null);
+    setAliasMismatch(null);
   }, [open, hostId, projectId]);
 
   React.useEffect(() => {
@@ -509,6 +515,7 @@ export function ProjectShareDialog({
     setNotice(null);
     setRemoteApproval(null);
     setAlreadyTrusted(null);
+    setAliasMismatch(null);
     setTrustingEmail(email);
     // A refusal or success that lands after the dialog moved to another
     // project or host must not touch the new one.
@@ -555,7 +562,7 @@ export function ProjectShareDialog({
             `${email} already has access to this project (${effective === "write" ? "can type" : "private read"}).`,
           );
         } else if (outcome === "mismatch") {
-          setProblem(alreadyTrustedMismatch(email, existing.label));
+          setAliasMismatch({ email, kid: key.kid, label: existing.label });
         } else {
           setAlreadyTrusted({
             email,
@@ -778,6 +785,13 @@ export function ProjectShareDialog({
                 const level = draftLevelByEmail[email] ?? "read";
                 const wantTrustAnother = !!trustAnotherFor[email];
                 const mismatched = mismatchedDirCreds(email);
+                const knownLabel =
+                  mismatched[0]?.label ??
+                  (aliasMismatch?.email === email
+                    ? aliasMismatch.label
+                    : alreadyTrusted?.email === email
+                      ? alreadyTrusted.label
+                      : null);
 
                 if (trusted.length > 0 && !wantTrustAnother) {
                   return (
@@ -928,7 +942,9 @@ export function ProjectShareDialog({
                           {email}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          First time sharing with this browser
+                          {knownLabel
+                            ? `Already trusted on your host as '${knownLabel}'`
+                            : "First time sharing with this browser"}
                         </div>
                       </div>
                       <button
@@ -982,16 +998,19 @@ export function ProjectShareDialog({
                       </div>
                     ) : (
                       <div className="space-y-2.5">
-                        {mismatched.length > 0 && (
-                          <p
-                            role="alert"
-                            className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
-                          >
-                            Warning: the key directory returned a key already
-                            trusted under {mismatched[0].label}. Verify the
-                            6-word code directly with {email} before trusting.
-                          </p>
-                        )}
+                        {mismatched.length > 0 &&
+                          aliasMismatch?.email !== email && (
+                            <AliasMismatchNotice
+                              hostId={hostId}
+                              email={email}
+                              label={mismatched[0].label}
+                              kid={mismatched[0].kid}
+                              onRetry={() => {
+                                void refreshAccess();
+                                void lookupDirectoryUser(email);
+                              }}
+                            />
+                          )}
                         {candidateKeys.length > 1 && (
                           <div className="space-y-1">
                             <label
@@ -1275,6 +1294,18 @@ export function ProjectShareDialog({
           ) : null}
 
           {notice && <p className="text-xs text-muted-foreground">{notice}</p>}
+          {aliasMismatch && (
+            <AliasMismatchNotice
+              hostId={hostId}
+              email={aliasMismatch.email}
+              label={aliasMismatch.label}
+              kid={aliasMismatch.kid}
+              onRetry={() => {
+                setAliasMismatch(null);
+                void refreshAccess();
+              }}
+            />
+          )}
           {alreadyTrusted && (
             <AlreadyTrustedNotice
               email={alreadyTrusted.email}

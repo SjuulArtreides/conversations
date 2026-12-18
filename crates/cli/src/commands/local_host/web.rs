@@ -165,12 +165,10 @@ impl WebState {
         &self,
         slot: &Mutex<Option<(String, String)>>,
         path: &str,
-        remote_approval: Option<&str>,
+        focus: Option<&str>,
     ) -> Result<String> {
         let token = random_token()?;
-        let focus = remote_approval
-            .map(|id| format!("&remote_approval={id}"))
-            .unwrap_or_default();
+        let focus = focus.map(|id| format!("&focus={id}")).unwrap_or_default();
         let url = format!("http://localhost:{}{path}#token={token}{focus}", self.port);
         let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
         let cookie = owner_database(&self.dir)?.query_row(
@@ -1171,6 +1169,38 @@ mod tests {
         assert!(state.exchange_token(&remote).unwrap().is_some());
         assert!(state.exchange_token(&local).unwrap().is_some());
         assert!(state.exchange_token(&remote).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_remote_open_can_focus_any_credential_not_only_a_passkey() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        // A coding-agent key: no passkey, no remote-approval permissions.
+        let (cred_id, _) = super::super::authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(pair.public_key().as_ref()),
+            "bob@example.test: Chrome",
+            &["history.read:11111111-1111-4111-8111-111111111111".into()],
+        )
+        .unwrap();
+        let state = WebState::new(dir.path(), "https://example.com", 7, dir.path()).unwrap();
+        let mut opened = String::new();
+        assert!(state
+            .open_host_access(Some(&cred_id), |url| {
+                opened = url.to_owned();
+                Ok(())
+            })
+            .unwrap());
+        assert!(
+            opened.starts_with("http://localhost:7/settings#token="),
+            "{opened}"
+        );
+        assert!(opened.ends_with(&format!("&focus={cred_id}")), "{opened}");
     }
 
     async fn fixture() -> Fixture {

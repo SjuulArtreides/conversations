@@ -1,16 +1,13 @@
 import * as React from "react";
-import {
-  hostControl,
-  unlockAgain,
-  type RemoteApprovalOff,
-} from "@/lib/hostControl";
+import { unlockAgain, type RemoteApprovalOff } from "@/lib/hostControl";
 import { allowRemoteApprovalCommand } from "@/lib/shareHelpers";
+import { OpenHostAccessButton } from "./OpenHostAccessButton";
 import { Button } from "./ui/button";
 
 /**
- * Shown when the host refused to approve someone's browser because the passkey
- * it would ask for cannot approve browsers remotely. Turning that on stays a
- * local action on the host's own machine; this only explains and points there.
+ * Shown when the host refused to approve someone's browser because no passkey
+ * it could ask can approve browsers remotely. Turning that on stays a local
+ * action on the host's own machine; this only explains and points there.
  */
 export function RemoteApprovalNotice({
   hostId,
@@ -21,38 +18,17 @@ export function RemoteApprovalNotice({
   off: RemoteApprovalOff;
   onRetry: () => void;
 }) {
-  const [copiedId, setCopiedId] = React.useState<string | null>(null);
-  const [opening, setOpening] = React.useState(false);
-  const [openMessage, setOpenMessage] = React.useState<string | null>(null);
-  const [openFailed, setOpenFailed] = React.useState(false);
-
-  const copy = async (credId: string) => {
-    try {
-      await navigator.clipboard.writeText(allowRemoteApprovalCommand(credId));
-      setCopiedId(credId);
-    } catch {
-      setCopiedId(null);
-    }
-  };
-  const openHostAccess = async () => {
-    setOpening(true);
-    setOpenMessage(null);
-    setOpenFailed(false);
-    try {
-      const state = await hostControl.openHostAccess(hostId, off.noPasskey ? undefined : off.credId);
-      setOpenMessage(
-        state === "opened"
-          ? "Check the laptop running this host: a Host access tab just opened."
-          : "Host access was opened a moment ago. Check the laptop, or wait 30 seconds to ask again.",
-      );
-    } catch (err) {
-      setOpenFailed(true);
-      setOpenMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setOpening(false);
-    }
-  };
+  const [copied, setCopied] = React.useState(false);
   const [retryError, setRetryError] = React.useState<string | null>(null);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(allowRemoteApprovalCommand(off.credId));
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  };
   const retry = async () => {
     setRetryError(null);
     try {
@@ -81,6 +57,12 @@ export function RemoteApprovalNotice({
             device to add a passkey. New passkeys can approve remotely by
             default.
           </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <OpenHostAccessButton hostId={hostId} />
+            <Button type="button" size="sm" onClick={() => void retry()}>
+              Try again
+            </Button>
+          </div>
         </>
       ) : (
         <>
@@ -88,52 +70,44 @@ export function RemoteApprovalNotice({
             Your passkey '{off.label}' can't approve browsers remotely yet.
           </p>
           <p className="text-muted-foreground">
-            On the laptop running this host, run this command, then try again:
+            Turn on remote approvals for it on the laptop running this host,
+            then try again. Either:
           </p>
-          <code className="block break-all rounded bg-muted px-2 py-1.5 select-all">
-            {allowRemoteApprovalCommand(off.credId)}
-          </code>
+          <div className="space-y-1.5">
+            <p className="text-muted-foreground">
+              Open Host access there and choose Turn on remote approvals for '
+              {off.label}'
+            </p>
+            <OpenHostAccessButton hostId={hostId} credId={off.credId} />
+          </div>
+          <div className="space-y-1.5">
+            <p className="text-muted-foreground">
+              Or run this command on that laptop:
+            </p>
+            <code className="block break-all rounded bg-muted px-2 py-1.5 select-all">
+              {allowRemoteApprovalCommand(off.credId)}
+            </code>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void copy()}
+            >
+              {copied ? "Command copied" : "Copy command"}
+            </Button>
+          </div>
           {off.count && (
             <p className="text-muted-foreground">
               This host has {off.count} passkeys that can't approve yet.
               Turning it on for this one is enough.
             </p>
           )}
-          <div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void copy(off.credId)}
-            >
-              {copiedId === off.credId ? "Command copied" : "Copy command"}
-            </Button>
-          </div>
+          <Button type="button" size="sm" onClick={() => void retry()}>
+            Try again
+          </Button>
         </>
       )}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={opening}
-          onClick={() => void openHostAccess()}
-        >
-          {opening ? "Opening…" : "Open Host access on my laptop"}
-        </Button>
-        <Button type="button" size="sm" onClick={() => void retry()}>
-          Try again
-        </Button>
-      </div>
       {retryError && <p className="text-destructive">{retryError}</p>}
-      {openMessage && (
-        <p
-          role={openFailed ? undefined : "status"}
-          className={openFailed ? "text-destructive" : "text-muted-foreground"}
-        >
-          {openMessage}
-        </p>
-      )}
     </div>
   );
 }

@@ -3036,10 +3036,7 @@ mod passkey {
                 url.starts_with(&format!("http://localhost:{port}/settings#token=")),
                 "{url}"
             );
-            assert!(
-                url.trim_end().ends_with(&format!("&remote_approval={id}")),
-                "{url}"
-            );
+            assert!(url.trim_end().ends_with(&format!("&focus={id}")), "{url}");
 
             // A second request inside the interval answers rate_limited and opens nothing.
             let second = sign(&owner, &json!({}), 4);

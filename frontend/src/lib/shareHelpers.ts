@@ -58,10 +58,6 @@ export function alreadyTrustedLimit(email: string): string {
   return `${email}'s browser was approved for less access on your host (for example read-only). Remove them in Host access, then share again to give them typing access.`;
 }
 
-export function alreadyTrustedMismatch(email: string, label: string): string {
-  return `Warning: the key directory returned a key already trusted under ${label}. Verify the 6-word code directly with ${email} before trusting. To re-trust it as ${email}, remove it from Host access first.`;
-}
-
 /** The one local command that turns remote approvals on for a passkey. */
 export function allowRemoteApprovalCommand(credId: string): string {
   const separator = credId.startsWith("-") ? "-- " : "";

@@ -781,7 +781,9 @@ describe("private session view", () => {
     it("does not offer the one-click when the label names someone else", async () => {
       await shareWith("bob@example.com: Chrome", false);
       expect(
-        await screen.findByText(/already trusted under bob@example\.com: Chrome/),
+        await screen.findByText(
+          /alice@example\.com's browser is already trusted on your host as 'bob@example\.com: Chrome'\. That name/,
+        ),
       ).toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Give session access" }),
@@ -973,7 +975,7 @@ describe("private session view", () => {
 
     const aliceRow = await screen.findByTestId("person-alice@example.com");
     expect(within(aliceRow).getByRole("alert")).toHaveTextContent(
-      /already trusted on your host under a different name \(mallory@example\.com\)/i,
+      /alice@example\.com's browser is already trusted on your host as 'mallory@example\.com'\. That name doesn't include their email/,
     );
     expect(
       within(aliceRow).queryByRole("button", { name: "Allow" }),

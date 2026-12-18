@@ -22,7 +22,6 @@ import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
 import { DESCRIPTOR_PREFIX, parseDescriptor } from "@/lib/hostStatements";
 import {
   alreadyTrustedLimit,
-  alreadyTrustedMismatch,
   alreadyTrustedOf,
   classifyAlreadyTrusted,
   remoteApprovalOffOf,
@@ -43,6 +42,7 @@ import { Input } from "./ui/input";
 import { EmailAutocomplete } from "./EmailAutocomplete";
 import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
 import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
+import { AliasMismatchNotice } from "./AliasMismatchNotice";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -253,6 +253,11 @@ export function SessionShareDialog({
     canGive: boolean;
     limited: boolean;
   } | null>(null);
+  const [aliasMismatch, setAliasMismatch] = React.useState<{
+    email: string;
+    kid: string;
+    label: string;
+  } | null>(null);
   const [remoteApproval, setRemoteApproval] = React.useState<{
     off: RemoteApprovalOff;
     retry: () => void;
@@ -350,6 +355,7 @@ export function SessionShareDialog({
     setTrustAnotherFor({});
     setRemoteApproval(null);
     setAlreadyTrusted(null);
+    setAliasMismatch(null);
     setLinkCopied(false);
     setOfflineExpanded(defaultOfflineExpanded);
     setStatus(null);
@@ -707,6 +713,7 @@ export function SessionShareDialog({
     setNote(null);
     setRemoteApproval(null);
     setAlreadyTrusted(null);
+    setAliasMismatch(null);
     const grants =
       level === "write"
         ? [`history.read:${sessionId}`, `session.write:${sessionId}`]
@@ -757,7 +764,7 @@ export function SessionShareDialog({
             `${email} already has access to this session (${level === "write" ? "can type" : "private read"}).`,
           );
         } else if (outcome === "mismatch") {
-          setProblem(alreadyTrustedMismatch(email, existing.label));
+          setAliasMismatch({ email, kid: key.kid, label: existing.label });
         } else {
           setAlreadyTrusted({
             email,
@@ -1306,14 +1313,20 @@ export function SessionShareDialog({
                       </button>
                     </div>
 
-                    {conflictingAgentCreds.length > 0 && (
-                      <p role="alert" className="text-xs text-destructive">
-                        Directory mismatch: the browser key listed for {email}{" "}
-                        is already trusted on your host under a different name (
-                        {conflictingAgentCreds[0].label}). Do not grant access
-                        without verifying with {email} directly.
-                      </p>
-                    )}
+                    {conflictingAgentCreds.length > 0 &&
+                      aliasMismatch?.email !== email && (
+                        <AliasMismatchNotice
+                          hostId={hostId}
+                          email={email}
+                          label={conflictingAgentCreds[0].label}
+                          kid={conflictingAgentCreds[0].kid}
+                          onRetry={() =>
+                            void queryClient.invalidateQueries({
+                              queryKey: ["host-access", hostId],
+                            })
+                          }
+                        />
+                      )}
 
                     {isLookingUp ? (
                       <p className="text-xs text-muted-foreground">
@@ -1664,6 +1677,20 @@ export function SessionShareDialog({
           )}
         </section>
 
+        {aliasMismatch && (
+          <AliasMismatchNotice
+            hostId={hostId}
+            email={aliasMismatch.email}
+            label={aliasMismatch.label}
+            kid={aliasMismatch.kid}
+            onRetry={() => {
+              setAliasMismatch(null);
+              void queryClient.invalidateQueries({
+                queryKey: ["host-access", hostId],
+              });
+            }}
+          />
+        )}
         {alreadyTrusted && (
           <AlreadyTrustedNotice
             email={alreadyTrusted.email}

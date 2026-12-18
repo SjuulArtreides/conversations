@@ -1303,7 +1303,7 @@ describe("signed GitHub operations", () => {
     replies.push((request) => resultFor(request, "refused", "unknown operation"));
     await expect(hostControl.openHostAccess(host.id)).rejects.toMatchObject({
       message:
-        "Your host is on an older version that can't open this page remotely. Use the command above, or update the host.",
+        "Your host is on an older version that can't open this page remotely. Use the command below, or update the host.",
     });
   });
 

@@ -191,8 +191,16 @@ describe("ProjectShareDialog", () => {
       ).toBeInTheDocument();
       expect(
         screen.getByText(
-          "On the laptop running this host, run this command, then try again:",
+          "Turn on remote approvals for it on the laptop running this host, then try again. Either:",
         ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Open Host access there and choose Turn on remote approvals for 'Robert's laptop'",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Or run this command on that laptop:"),
       ).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Copy command" })).toBeInTheDocument();
 
@@ -220,10 +228,10 @@ describe("ProjectShareDialog", () => {
       ).toBeInTheDocument();
       expect(screen.getByText(/choose Add a\s+device to add a passkey/)).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Copy command" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
       expect(
         screen.getByRole("button", { name: "Open Host access on my laptop" }),
       ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
     });
 
     it("asks the host to open Host access on the laptop", async () => {
@@ -379,8 +387,23 @@ describe("ProjectShareDialog", () => {
       await openTrust();
 
       expect(
-        await screen.findByText(/already trusted under sjuul@acme\.dev: Chrome/),
+        await screen.findByText(
+          /alex@acme\.dev's browser is already trusted on your host as 'sjuul@acme\.dev: Chrome'\. That name doesn't include their email/,
+        ),
       ).toBeInTheDocument();
+      expect(
+        screen.getByText(/Check the 6 words with them\. If they match, remove 'sjuul@acme\.dev: Chrome' in Host access/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Open Host access on my laptop" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+      // The page that opens brings that exact credential into view.
+      const open = vi.spyOn(hostControl, "openHostAccess").mockResolvedValue("opened");
+      await userEvent.click(
+        screen.getByRole("button", { name: "Open Host access on my laptop" }),
+      );
+      expect(open).toHaveBeenCalledWith(HOST_ID, "kid-alex-1");
       expect(
         screen.queryByRole("button", { name: "Give project access" }),
       ).not.toBeInTheDocument();
@@ -518,8 +541,16 @@ describe("ProjectShareDialog", () => {
     await user.click(await screen.findByText("bob@acme.dev"));
 
     expect(
-      await screen.findByText(/already trusted under alice@acme\.dev/i),
+      await screen.findByText(
+        /bob@acme\.dev's browser is already trusted on your host as 'alice@acme\.dev'/,
+      ),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText("Already trusted on your host as 'alice@acme.dev'"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("First time sharing with this browser"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText("Already trusted on this host"),
     ).not.toBeInTheDocument();

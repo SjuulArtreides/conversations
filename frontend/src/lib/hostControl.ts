@@ -1526,7 +1526,7 @@ export const hostControl = {
         /unknown operation/.test(err.message)
       ) {
         throw new HostControlError(
-          "Your host is on an older version that can't open this page remotely. Use the command above, or update the host.",
+          "Your host is on an older version that can't open this page remotely. Use the command below, or update the host.",
           "refused",
         );
       }
