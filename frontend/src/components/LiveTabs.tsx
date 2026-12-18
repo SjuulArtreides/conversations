@@ -25,7 +25,13 @@ import {
   useDismissLiveSession,
   useEndLiveSession,
 } from "@/components/HostActions";
-import { SessionActionsMenu } from "@/components/SessionActionsMenu";
+import {
+  SessionActionsMenu,
+  SessionActionsMenuFrame,
+  sessionMenuItemClass,
+} from "@/components/SessionActionsMenu";
+import { useStartProjectSession } from "./useStartProjectSession";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Chevron } from "@/components/ui/chevron";
 import { LockIcon } from "@/components/ui/lock-icon";
 import {
@@ -41,7 +47,7 @@ import {
   type SessionEntry,
 } from "@/lib/privateChannel";
 import { usePairedHosts } from "@/lib/hostPairing";
-import { useIsGuestHost } from "@/lib/sharedHosts";
+import { useIsGuestHost, useSharedHosts } from "@/lib/sharedHosts";
 import { isLocalHost } from "@/lib/localHost";
 import { filterClosing } from "@/lib/pendingClose";
 import { useLiveSwitchHotkey } from "@/lib/useLiveSwitchHotkey";
@@ -274,6 +280,7 @@ function SessionTabs({
   onSelect,
   onReorder,
   onAssignProject,
+  onProjectMenu,
   singleRow = false,
   orientation = "horizontal",
   side = "left",
@@ -285,11 +292,30 @@ function SessionTabs({
   currentId: string;
   onSelect: (id: string) => void;
   onReorder: (id: string, beforeId: string | null) => Promise<void>;
+  onProjectMenu?: (
+    group: TabProjectGroup,
+    event: React.MouseEvent | React.KeyboardEvent,
+  ) => void;
   onAssignProject?: (
     tabId: string,
     targetGroup: TabProjectGroup | null,
   ) => Promise<void>;
 }) {
+  function projectMenuHandlers(group: TabProjectGroup | null) {
+    if (!group || !onProjectMenu) return;
+    return {
+      onContextMenu: (event: React.MouseEvent) => onProjectMenu(group, event),
+      onKeyDown: (event: React.KeyboardEvent) => {
+        if (
+          event.key === "ContextMenu" ||
+          (event.shiftKey && event.key === "F10")
+        ) {
+          onProjectMenu(group, event);
+        }
+      },
+    };
+  }
+
   const isVertical = orientation === "vertical";
   const savedSessions = items();
   const draggedId = React.useRef<string | null>(null);
@@ -1033,6 +1059,7 @@ function SessionTabs({
                           handleGroupDragOver(event, group)
                         }
                         onDrop={(event) => handleGroupDrop(event, group)}
+                        {...projectMenuHandlers(group)}
                         className={cn(
                           "flex items-center gap-1 rounded-md px-1 py-1 text-xs transition-colors",
                           isDropTarget &&
@@ -1381,6 +1408,7 @@ function SessionTabs({
                       data-testid={`tab-group-pill-${group.projectId}`}
                       onDragOver={(event) => handleGroupDragOver(event, group)}
                       onDrop={(event) => handleGroupDrop(event, group)}
+                      {...projectMenuHandlers(group)}
                       className={cn(
                         "inline-flex shrink-0 items-center rounded-md border text-xs font-medium transition-colors",
                         spec.groupPill,
@@ -1486,7 +1514,7 @@ function SessionTabs({
   );
 }
 
-/** Read each paired host independently without prompting for access. */
+/** Read running sessions on paired and shared hosts without prompting for access. */
 export function AllHostSessionTabs(props: {
   singleRow?: boolean;
   orientation?: "horizontal" | "vertical";
@@ -1496,9 +1524,17 @@ export function AllHostSessionTabs(props: {
   currentId: string;
 }) {
   const { hosts } = usePairedHosts();
+  const shared = useSharedHosts();
+  const pairedIds = new Set(hosts.map((host) => host.id));
+  const remoteHosts = [
+    ...hosts,
+    ...shared
+      .filter((host) => !pairedIds.has(host.id))
+      .map((host) => ({ id: host.id, label: host.ownerEmail || host.label })),
+  ];
   const others = isLocalHost()
     ? []
-    : hosts.filter((host) => host.id !== props.hostId);
+    : remoteHosts.filter((host) => host.id !== props.hostId);
   const queries = useQueries({
     queries: others.map((host) => ({
       queryKey: ["private", host.id, "active-sessions"],
@@ -1525,7 +1561,7 @@ export function AllHostSessionTabs(props: {
           ? withoutReadiness(queries[i].data ?? [])
           : (queries[i].data ?? []),
       }))}
-      hostLabel={hosts.find((host) => host.id === props.hostId)?.label}
+      hostLabel={remoteHosts.find((host) => host.id === props.hostId)?.label}
     />
   );
 }
@@ -1553,6 +1589,14 @@ export function PrivateSessionTabs({
   const multiHost = !!hostLabel || otherHosts.length > 0;
   const currentKey = multiHost ? `${hostId}:${currentId}` : currentId;
   const closing = usePendingCloses();
+  const { start: startInProject, busy: startingProjectSession } =
+    useStartProjectSession();
+  const [projectMenu, setProjectMenu] = React.useState<{
+    group: TabProjectGroup;
+    trigger: HTMLButtonElement | null;
+    x: number;
+    y: number;
+  } | null>(null);
   const tabsByHost = [
     { hostId, label: hostLabel, sessions },
     ...otherHosts,
@@ -1754,6 +1798,18 @@ export function PrivateSessionTabs({
           })
         }
         onSelect={select}
+        onProjectMenu={(group, event) => {
+          if (isGuestHost(group.hostId)) return;
+          event.preventDefault();
+          const trigger = event.currentTarget.querySelector("button");
+          const bounds = trigger?.getBoundingClientRect();
+          setProjectMenu({
+            group,
+            trigger,
+            x: "clientX" in event ? event.clientX : (bounds?.left ?? 0),
+            y: "clientY" in event ? event.clientY : (bounds?.bottom ?? 0),
+          });
+        }}
         onAssignProject={async (tabId, targetGroup) => {
           const entry = resolve(tabId);
           if (!entry) return;
@@ -1789,6 +1845,30 @@ export function PrivateSessionTabs({
           setOrder(next);
         }}
       />
+      {projectMenu && (
+        <SessionActionsMenuFrame
+          key={projectMenu.group.key}
+          context={projectMenu}
+          onOpenChange={(open) => {
+            if (!open) setProjectMenu(null);
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            projectMenu.trigger?.focus();
+          }}
+        >
+          <DropdownMenu.Item
+            className={sessionMenuItemClass}
+            disabled={startingProjectSession}
+            onSelect={() => {
+              const { hostId, projectId } = projectMenu.group;
+              void startInProject(hostId, projectId);
+            }}
+          >
+            New session in project
+          </DropdownMenu.Item>
+        </SessionActionsMenuFrame>
+      )}
       {contextTarget && (
         <PrivateSessionActionsMenu
           key={contextTarget.session.id}

@@ -14,7 +14,8 @@ import { AgentReadinessIndicator } from "@/components/AgentReadinessIndicator";
 import { LiveBadge } from "@/components/LiveBadge";
 import { ProjectColorPicker, ProjectDot } from "@/components/ProjectColorPicker";
 import { ProjectShareDialog } from "@/components/ProjectShareDialog";
-import { defaultSettingsQuery, waitForLive } from "@/components/HostActions";
+import { waitForLive } from "@/components/HostActions";
+import { useStartProjectSession } from "@/components/useStartProjectSession";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -108,7 +109,8 @@ function PrivateProjectDetailContent({
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [shareOpen, setShareOpen] = React.useState(false);
   const [reopeningId, setReopeningId] = React.useState<string | null>(null);
-  const [startingSession, setStartingSession] = React.useState(false);
+  const { start: startInProject, busy: startingSession } =
+    useStartProjectSession();
   const [unlocking, setUnlocking] = React.useState(false);
   const [confirmShare, setConfirmShare] = React.useState(false);
   const [makingShared, setMakingShared] = React.useState(false);
@@ -230,46 +232,6 @@ function PrivateProjectDetailContent({
       `${project.name} is now shared. Add members to invite teammates.`,
       "default",
     );
-  };
-
-  const handleStartInProject = async () => {
-    if (!hostId || startingSession) return;
-    setStartingSession(true);
-    try {
-      const settings = await queryClient.fetchQuery(defaultSettingsQuery());
-      const agent = settings.default_agent ?? "claude";
-      const { sessionId } = await hostControl.startSession(
-        agent,
-        undefined,
-        hostId,
-      );
-      const fresh = await waitForLive(
-        queryClient,
-        hostId,
-        (candidate) => candidate === sessionId,
-      );
-      try {
-        await privateProjects.assign(hostId, sessionId, projectId);
-        await queryClient.invalidateQueries({ queryKey: ["private", hostId] });
-      } catch (assignErr) {
-        toast(
-          `Session started, but could not assign to project: ${(assignErr as Error).message}`,
-          "error",
-        );
-      }
-      if (fresh) {
-        const params = new URLSearchParams({ host: hostId });
-        navigate(`/private/${encodeURIComponent(fresh)}?${params}`, {
-          state: { fitNewSession: fresh },
-        });
-      } else {
-        toast("New session requested on your host.", "default");
-      }
-    } catch (err) {
-      toast((err as Error).message || "Could not start session.", "error");
-    } finally {
-      setStartingSession(false);
-    }
   };
 
   const handleReopen = async (session: SessionEntry) => {
@@ -469,7 +431,7 @@ function PrivateProjectDetailContent({
               <Button
                 size="sm"
                 disabled={startingSession}
-                onClick={() => void handleStartInProject()}
+                onClick={() => void startInProject(hostId, projectId)}
               >
                 {startingSession ? "Starting…" : "New session in project"}
               </Button>
