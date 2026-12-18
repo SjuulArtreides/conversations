@@ -1181,7 +1181,7 @@ describe("private session view", () => {
     vi.mocked(hostControl.addGrant).mockImplementation(async (session, kid, caps) => {
       credentials = credentials.map((cred) =>
         cred.kid === kid
-          ? { ...cred, grants: caps.map((cap) => ({ cap, session })) }
+          ? { ...cred, grants: (caps ?? ["session.write"]).map((cap) => ({ cap, session })) }
           : cred,
       );
     });
