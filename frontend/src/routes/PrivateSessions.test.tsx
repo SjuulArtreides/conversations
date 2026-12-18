@@ -628,7 +628,7 @@ describe("private session view", () => {
     expect(
       await screen.findByTestId(`share-code-${colleagueKey.kid}`),
     ).toHaveTextContent(expectedCode);
-    const trustButton = screen.getByRole("button", { name: "Trust & allow" });
+    const trustButton = screen.getByRole("button", { name: "Verify and share" });
     expect(trustButton).toBeDisabled();
 
     // Switch initial permission to "Can type".
@@ -696,7 +696,7 @@ describe("private session view", () => {
         name: "Confirm safety code for alice@example.com",
       }),
     );
-    await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+    await user.click(screen.getByRole("button", { name: "Verify and share" }));
 
     expect(
       await screen.findByText(
@@ -747,7 +747,7 @@ describe("private session view", () => {
           name: "Confirm safety code for alice@example.com",
         }),
       );
-      await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+      await user.click(screen.getByRole("button", { name: "Verify and share" }));
       return user;
     }
 
@@ -982,19 +982,20 @@ describe("private session view", () => {
     expect(
       row.getByText(/approved owner browser can already read and type/i),
     ).toBeVisible();
-    expect(row.queryByText("First-time safety code")).toBeNull();
+    expect(row.queryByText("Confirm who you’re sharing with")).toBeNull();
     expect(row.queryByRole("checkbox")).toBeNull();
-    expect(row.queryByRole("button", { name: "Trust & allow" })).toBeNull();
+    expect(row.queryByRole("button", { name: "Verify and share" })).toBeNull();
     expect(hostControl.addGrant).not.toHaveBeenCalled();
     expect(hostControl.trustPublishedBrowser).not.toHaveBeenCalled();
 
+    await user.click(row.getByText("Manage devices"));
     await user.click(
       row.getByRole("button", {
-        name: "Trust a different browser for alice@example.com",
+        name: "Verify a new device for alice@example.com",
       }),
     );
     expect(await row.findByTestId(`share-code-${newKey.kid}`)).toBeVisible();
-    expect(row.getByRole("button", { name: "Trust & allow" })).toBeDisabled();
+    expect(row.getByRole("button", { name: "Verify and share" })).toBeDisabled();
   });
 
   it("refuses to alias an already-trusted key onto another teammate when the directory lies", async () => {
@@ -1039,10 +1040,10 @@ describe("private session view", () => {
       /alice@example\.com's browser is already trusted on your host as 'mallory@example\.com'\. That name doesn't include their email/,
     );
     expect(
-      within(aliceRow).queryByRole("button", { name: "Allow" }),
+      within(aliceRow).queryByRole("button", { name: "Share" }),
     ).toBeNull();
     expect(
-      within(aliceRow).queryByRole("button", { name: "Trust & allow" }),
+      within(aliceRow).queryByRole("button", { name: "Verify and share" }),
     ).toBeNull();
     expect(hostControl.addGrant).not.toHaveBeenCalled();
     expect(hostControl.trustPublishedBrowser).not.toHaveBeenCalled();
@@ -1134,9 +1135,9 @@ describe("private session view", () => {
     const input = screen.getByLabelText("Add teammate");
     await user.type(input, "bob@example.com{Enter}");
     const bobRow = await screen.findByTestId("person-bob@example.com");
-    expect(within(bobRow).getByText(/no safety code needed/i)).toBeInTheDocument();
+    expect(within(bobRow).getByText(/verified on your host/i)).toBeInTheDocument();
     await user.click(within(bobRow).getByRole("button", { name: "Can type" }));
-    await user.click(within(bobRow).getByRole("button", { name: "Allow" }));
+    await user.click(within(bobRow).getByRole("button", { name: "Share" }));
     await waitFor(() =>
       expect(hostControl.addGrant).toHaveBeenCalledWith(
         SESSION,
@@ -1153,6 +1154,84 @@ describe("private session view", () => {
     expect(
       within(carolRow).getByText(/already trusted as an owner device/i),
     ).toBeInTheDocument();
+  });
+
+  it("updates and removes one teammate’s access across their approved browsers", async () => {
+    const browser = {
+      kid: "A".repeat(43),
+      label: "alice@example.com: Desktop",
+      alg: "es256",
+      kind: "agent",
+      revoked: false,
+      grants: [{ cap: "history.read", session: SESSION }],
+    };
+    const phone = {
+      ...browser,
+      kid: "B".repeat(43),
+      label: "alice@example.com: Phone",
+    };
+    const codingAgent = {
+      ...browser,
+      kid: "C".repeat(43),
+      label: "alice@example.com: Coding agent",
+      alg: "ed25519",
+    };
+    let credentials = [browser, phone, codingAgent];
+    vi.mocked(hostControl.listAccess).mockImplementation(async () => credentials);
+    vi.mocked(hostControl.addGrant).mockImplementation(async (session, kid, caps) => {
+      credentials = credentials.map((cred) =>
+        cred.kid === kid
+          ? { ...cred, grants: (caps ?? ["session.write"]).map((cap) => ({ cap, session })) }
+          : cred,
+      );
+    });
+    vi.mocked(hostControl.removeGrant).mockImplementation(async (session, kid, caps) => {
+      credentials = credentials.map((cred) =>
+        cred.kid === kid
+          ? {
+              ...cred,
+              grants: cred.grants.filter(
+                (grant) => grant.session !== session || !caps?.includes(grant.cap),
+              ),
+            }
+          : cred,
+      );
+    });
+
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+    const row = within(await screen.findByTestId("person-alice@example.com"));
+
+    expect(row.getAllByText("alice@example.com")).toHaveLength(1);
+    const canType = row.getByRole("button", { name: "Can type" });
+    await user.click(canType);
+    await waitFor(() => expect(canType).toHaveAttribute("aria-pressed", "true"));
+    expect(hostControl.addGrant).toHaveBeenCalledTimes(2);
+    for (const device of [browser, phone]) {
+      expect(hostControl.addGrant).toHaveBeenCalledWith(
+        SESSION,
+        device.kid,
+        ["history.read", "session.write"],
+        HOST,
+      );
+    }
+
+    await user.click(row.getByRole("button", { name: "Remove alice@example.com" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("person-alice@example.com")).toBeNull(),
+    );
+    expect(hostControl.removeGrant).toHaveBeenCalledTimes(2);
+    for (const device of [browser, phone]) {
+      expect(hostControl.removeGrant).toHaveBeenCalledWith(
+        SESSION,
+        device.kid,
+        ["history.read", "session.write"],
+        HOST,
+      );
+    }
   });
 
   it("refreshes a colleague who publishes their browser key while the Share dialog is open", async () => {
