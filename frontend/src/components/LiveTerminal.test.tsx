@@ -169,12 +169,19 @@ let pendingWriteCallbacks: Array<() => void> = [];
 const oscHandlers = new Map<number, (data: string) => boolean>();
 // eslint-disable-next-line no-control-regex -- terminal escape sequences
 const MOCK_OSC = /\x1b\](\d+);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+// Like xterm, keep an unterminated OSC across writes.
+let mockOscPending = "";
 function parseMockOsc(data: unknown) {
   const text =
-    typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array);
+    mockOscPending +
+    (typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+  let consumed = 0;
   for (const match of text.matchAll(MOCK_OSC)) {
     oscHandlers.get(Number(match[1]))?.(match[2]);
+    consumed = match.index + match[0].length;
   }
+  const open = text.indexOf("\x1b]", consumed);
+  mockOscPending = open < 0 ? "" : text.slice(open);
 }
 
 vi.mock("@xterm/xterm", () => ({
@@ -687,6 +694,7 @@ beforeEach(() => {
   autoCompleteWrites = true;
   pendingWriteCallbacks = [];
   oscHandlers.clear();
+  mockOscPending = "";
   try {
     localStorage.removeItem("arrakisTermCodeColors");
     localStorage.removeItem("arrakisTerminalFontSize");
@@ -7955,6 +7963,46 @@ describe("LiveTerminal host clipboard (OSC 52)", () => {
     expect(writeText).not.toHaveBeenCalled();
     act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
     expect(writeText).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("new selection");
+  });
+
+  it("does not copy a history copy whose end arrives live", () => {
+    holdReplay();
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    const copy = osc52("old selection");
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, copy.slice(0, -1));
+      capturedHandlers!.onReplayComplete?.();
+    });
+    act(() => capturedHandlers!.onFrame(80, 24, copy.slice(-1)));
+    expect(writeText).not.toHaveBeenCalled();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
+    expect(writeText).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("new selection");
+  });
+
+  it("copies normally after replayed history aborts an open copy", () => {
+    holdReplay();
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, new TextEncoder().encode("\x1b]52;c;b2xk\x18x"));
+      capturedHandlers!.onReplayComplete?.();
+    });
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
     expect(writeText).toHaveBeenCalledWith("new selection");
   });
 

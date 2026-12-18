@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decodeOsc52, OSC52_MAX_BYTES } from "./osc52";
+import { createOsc52Tracker, decodeOsc52, OSC52_MAX_BYTES } from "./osc52";
 
 const encode = (text: string) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(text)));
@@ -33,8 +33,36 @@ describe("decodeOsc52", () => {
     expect(decodeOsc52(`c;${btoa("a".repeat(OSC52_MAX_BYTES))}`)).toBe(
       "a".repeat(OSC52_MAX_BYTES),
     );
-    expect(
-      decodeOsc52(`c;${btoa("a".repeat(OSC52_MAX_BYTES + 3))}`),
-    ).toBeNull();
+    for (const extra of [1, 2, 3]) {
+      expect(
+        decodeOsc52(`c;${btoa("a".repeat(OSC52_MAX_BYTES + extra))}`),
+      ).toBeNull();
+    }
+  });
+});
+
+describe("createOsc52Tracker", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+
+  it("reports a copy left open across writes until it ends", () => {
+    const tracker = createOsc52Tracker();
+    expect(tracker.feed(bytes("text \x1b]52;c;b2"))).toBe(true);
+    expect(tracker.feed(bytes("xk"))).toBe(true);
+    expect(tracker.feed(bytes("\x07more"))).toBe(false);
+  });
+
+  it("treats ST, CAN and a new escape as the end of the copy", () => {
+    for (const end of ["\x1b\\", "\x18", "\x1b[0m"]) {
+      const tracker = createOsc52Tracker();
+      tracker.feed(bytes("\x1b]52;c;b2xk"));
+      expect(tracker.feed(bytes(end))).toBe(false);
+    }
+  });
+
+  it("ignores other OSC sequences", () => {
+    const tracker = createOsc52Tracker();
+    expect(tracker.feed(bytes("\x1b]8;;https://example.com"))).toBe(false);
+    expect(tracker.feed(bytes("\x07\x1b]5"))).toBe(true);
+    expect(tracker.feed(bytes("3;"))).toBe(false);
   });
 });

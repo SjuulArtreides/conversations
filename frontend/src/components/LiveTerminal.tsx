@@ -75,7 +75,7 @@ import { localRequest, useLocalHost } from "@/lib/localHost";
 import { api } from "@/lib/api";
 import { useTerminalFileDrop } from "@/lib/useTerminalFileDrop";
 import { prCommentPreviewsKey } from "@/lib/prCommentCache";
-import { decodeOsc52 } from "@/lib/osc52";
+import { createOsc52Tracker, decodeOsc52 } from "@/lib/osc52";
 import type {
   AgentKind,
   FullscreenTabPosition,
@@ -1499,10 +1499,18 @@ export function LiveTerminal({
       terminalOperations.enqueue(operation);
     };
 
+    // A copy that began in replayed history can end in the first live frame;
+    // xterm then reports it during a live write. Track whether the replay
+    // stopped inside an OSC 52 and discard that one sequence.
+    const replayCopy = createOsc52Tracker();
+    let staleCopyOpen = false;
+
     const enqueueReset = () => {
       enqueueTerminalOperation((done) => {
         readingView.beforeWrite(() => {
           term.reset();
+          replayCopy.reset();
+          staleCopyOpen = false;
           dimsRef.current = null;
           done();
         });
@@ -1515,11 +1523,12 @@ export function LiveTerminal({
     // time, so the flag covers exactly the bytes of that write.
     let parsingLiveFrame = false;
     const oscCopy = term.parser?.registerOscHandler?.(52, (data) => {
-      if (
-        !parsingLiveFrame ||
-        !canCopyFromHostRef.current ||
-        !terminalForeground()
-      ) {
+      if (!parsingLiveFrame) return true;
+      if (staleCopyOpen) {
+        staleCopyOpen = false;
+        return true;
+      }
+      if (!canCopyFromHostRef.current || !terminalForeground()) {
         return true;
       }
       const text = decodeOsc52(data);
@@ -1568,6 +1577,10 @@ export function LiveTerminal({
             parsingLiveFrame = live;
             term.write(bytes, () => {
               parsingLiveFrame = false;
+              // Live bytes may abort the stale sequence instead of ending it.
+              if (!live || staleCopyOpen) {
+                staleCopyOpen = replayCopy.feed(bytes);
+              }
               if (!terminalDisposed) {
                 if (dimsChanged) rescale();
                 if (pinned) term.scrollToBottom?.();

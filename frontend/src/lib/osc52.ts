@@ -35,10 +35,62 @@ export function decodeOsc52(data: string): string | null {
   } catch {
     return null;
   }
+  if (binary.length > OSC52_MAX_BYTES) return null;
   const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     return null;
   }
+}
+
+const ESC = 0x1b;
+const BEL = 0x07;
+const CAN = 0x18;
+const SUB = 0x1a;
+const OSC52_PREFIX = "52;";
+
+/**
+ * Follows a byte stream far enough to say whether it currently stops inside
+ * an OSC 52 sequence. xterm keeps parser state across writes, so a copy that
+ * starts in replayed history and ends in the first live frame would otherwise
+ * be reported as a live copy.
+ */
+export function createOsc52Tracker() {
+  let state: "ground" | "escape" | "osc" | "osc-escape" = "ground";
+  let prefix = "";
+  const inCopy = () =>
+    (state === "osc" || state === "osc-escape") &&
+    (OSC52_PREFIX.startsWith(prefix) || prefix.startsWith(OSC52_PREFIX));
+  return {
+    /** Feed the next bytes; returns whether they stop inside an OSC 52. */
+    feed(bytes: Uint8Array): boolean {
+      for (const byte of bytes) {
+        if (state === "osc" || state === "osc-escape") {
+          if (byte === BEL || byte === CAN || byte === SUB) {
+            state = "ground";
+          } else if (state === "osc-escape") {
+            // `ESC \` ends the string; any other escape aborts it and may
+            // begin the next sequence.
+            state = byte === 0x5d ? "osc" : "ground";
+            prefix = "";
+          } else if (byte === ESC) {
+            state = "osc-escape";
+          } else if (prefix.length < OSC52_PREFIX.length) {
+            prefix += String.fromCharCode(byte);
+          }
+        } else if (state === "escape") {
+          state = byte === 0x5d ? "osc" : byte === ESC ? "escape" : "ground";
+          prefix = "";
+        } else if (byte === ESC) {
+          state = "escape";
+        }
+      }
+      return inCopy();
+    },
+    reset() {
+      state = "ground";
+      prefix = "";
+    },
+  };
 }
