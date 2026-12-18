@@ -416,8 +416,17 @@ pub enum PasskeyCommand {
     },
     /// List verified registrations waiting for local approval.
     Pending,
-    /// Approve a pending registration as a permanent credential.
-    Approve { cred_id: String },
+    /// Approve a pending registration as a permanent credential. An owner
+    /// passkey may also approve browsers from other machines unless you pass
+    /// `--no-remote-approval`.
+    Approve {
+        cred_id: String,
+        #[arg(long)]
+        no_remote_approval: bool,
+    },
+    /// Let an approved owner passkey approve other people's browsers remotely.
+    /// Run this on the machine that runs the host.
+    AllowRemoteApproval { cred_id: String },
     /// Begin a 24-hour browser delegation; prints the WebAuthn request options.
     DelegateStart {
         /// Standard-base64 uncompressed P-256 point of the browser key.
@@ -1037,9 +1046,18 @@ pub fn passkey(global: &GlobalOpts, args: &PasskeyArgs) -> Result<()> {
                 vouch: None,
             },
             PasskeyCommand::Pending => authz::passkey::PasskeyRequest::Pending,
-            PasskeyCommand::Approve { cred_id } => authz::passkey::PasskeyRequest::Approve {
+            PasskeyCommand::Approve {
+                cred_id,
+                no_remote_approval,
+            } => authz::passkey::PasskeyRequest::Approve {
                 cred_id: cred_id.clone(),
+                remote_approval: !no_remote_approval,
             },
+            PasskeyCommand::AllowRemoteApproval { cred_id } => {
+                authz::passkey::PasskeyRequest::AllowRemoteApproval {
+                    cred_id: cred_id.clone(),
+                }
+            }
             PasskeyCommand::DelegateStart {
                 browser_pub,
                 dlg,
@@ -1058,12 +1076,46 @@ pub fn passkey(global: &GlobalOpts, args: &PasskeyArgs) -> Result<()> {
                 response: read(response_file)?,
             },
         };
-        match self::request(&dir, ClientMessage::Passkey { request }).await? {
+        let newer = matches!(
+            command,
+            PasskeyCommand::Approve { .. } | PasskeyCommand::AllowRemoteApproval { .. }
+        );
+        let reply = self::request(&dir, ClientMessage::Passkey { request })
+            .await
+            .map_err(|error| {
+                if newer && looks_like_older_host(&error) {
+                    anyhow::anyhow!(OLDER_HOST)
+                } else {
+                    error
+                }
+            })?;
+        match reply {
+            ServerMessage::Error { message } if newer && message.contains("unknown ") => {
+                bail!(OLDER_HOST)
+            }
             ServerMessage::Passkey {
                 response: Some(response),
                 server,
                 ..
             } => {
+                if let authz::passkey::PasskeyResponse::RemoteApprovalAllowed {
+                    label,
+                    changed,
+                    ..
+                } = &response
+                {
+                    println!(
+                        "{}",
+                        if *changed {
+                            format!("Your passkey '{label}' can now approve browsers remotely. Go back to the hosted page and try again.")
+                        } else {
+                            format!(
+                                "Your passkey '{label}' could already approve browsers remotely."
+                            )
+                        }
+                    );
+                    return Ok(());
+                }
                 println!("{}", serde_json::to_string_pretty(&response)?);
                 if let (
                     PasskeyCommand::EnrollStart { .. },
@@ -1087,6 +1139,20 @@ pub fn passkey(global: &GlobalOpts, args: &PasskeyArgs) -> Result<()> {
             } => bail!("{error}"),
             other => bail!("unexpected host reply: {other:?}"),
         }
+    })
+}
+
+const OLDER_HOST: &str = "The running host is older than this command and does not understand it. Stop the host and start it again with `conversations host`, then retry.";
+
+/// A host that predates a request field refuses to parse it and hangs up, or
+/// names the unknown field.
+fn looks_like_older_host(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+            || cause.to_string().contains("unknown field")
+            || cause.to_string().contains("unknown variant")
     })
 }
 
@@ -1613,6 +1679,22 @@ fn validate_server(server: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_host_that_hangs_up_or_names_an_unknown_field_is_recognised() {
+        let hung_up = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(looks_like_older_host(&hung_up));
+        let named: anyhow::Error = serde_json::from_str::<serde_json::Value>("{")
+            .unwrap_err()
+            .into();
+        assert!(!looks_like_older_host(&named));
+        assert!(looks_like_older_host(&anyhow::anyhow!(
+            "unknown field `remote_approval`"
+        )));
+        assert!(!looks_like_older_host(&anyhow::anyhow!(
+            "permission denied"
+        )));
+    }
 
     #[test]
     fn configured_directory_rejects_empty_launcher_segment() {

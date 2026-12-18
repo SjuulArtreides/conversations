@@ -253,6 +253,7 @@ export type OperationName =
   | "publication.status"
   | "passkey.enroll_start"
   | "passkey.pending"
+  | "host_access.open"
   | "passkey.approve"
   | "browser_trust.start"
   | "browser_trust.finish"

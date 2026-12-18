@@ -78,7 +78,17 @@ pub enum PasskeyRequest {
     /// Local only. List registrations waiting for approval.
     Pending,
     /// Local only. Approve the actual credential (by its id) as a permanent key.
-    Approve { cred_id: String },
+    /// `remote_approval` also lets an owner passkey approve other browsers
+    /// remotely (`passkey.manage` + `browser_trust.manage`); it is ignored for
+    /// agent keys and never applies on a channel.
+    Approve {
+        cred_id: String,
+        #[serde(default)]
+        remote_approval: bool,
+    },
+    /// Local only. Let an approved owner passkey approve other browsers
+    /// remotely. This is the only way to turn that on besides the loopback page.
+    AllowRemoteApproval { cred_id: String },
     /// Ask for a 24-hour browser delegation. `browser_pub` is the standard-base64
     /// uncompressed P-256 point; `dlg` is the 128-bit hex id the browser chose.
     DelegateStart {
@@ -112,6 +122,12 @@ pub enum PasskeyResponse {
     },
     Approved {
         cred_id: String,
+    },
+    RemoteApprovalAllowed {
+        cred_id: String,
+        label: String,
+        /// False when the passkey already had both permissions.
+        changed: bool,
     },
     /// A delegation ceremony was opened. `statement` is the host-signed offer
     /// binding the requested key, scope, id, nonce and challenge together.
@@ -561,15 +577,27 @@ pub fn pending(store: &Store) -> Result<PasskeyResponse> {
     })
 }
 
-pub fn approve(store: &mut Store, cred_id: &str, now: i64) -> Result<PasskeyResponse> {
-    approve_pending(store, cred_id, now, false, None)
+pub fn approve(
+    store: &mut Store,
+    cred_id: &str,
+    now: i64,
+    remote_approval: bool,
+) -> Result<PasskeyResponse> {
+    approve_pending(store, cred_id, now, false, remote_approval, None)
 }
+
+/// The permissions an owner passkey needs to approve browsers remotely.
+const REMOTE_APPROVAL_CAPS: [super::envelope::Cap; 2] = [
+    super::envelope::Cap::PasskeyManage,
+    super::envelope::Cap::BrowserTrust,
+];
 
 fn approve_pending(
     store: &mut Store,
     cred_id: &str,
     now: i64,
     channel: bool,
+    remote_approval: bool,
     approval: Option<&super::envelope::Verified>,
 ) -> Result<PasskeyResponse> {
     let tx = store
@@ -593,10 +621,17 @@ fn approve_pending(
         )
         .optional()?
         .unwrap_or((None, None));
-    let parsed = grants
+    let mut parsed = grants
         .split(',')
         .map(Grant::parse)
         .collect::<Result<Vec<_>>>()?;
+    if remote_approval && !channel && Kind::parse(&kind) == Some(Kind::Owner) {
+        for cap in REMOTE_APPROVAL_CAPS {
+            if !parsed.iter().any(|g| g.cap == cap && g.session.is_none()) {
+                parsed.push(Grant::parse(cap.as_str())?);
+            }
+        }
+    }
     if channel {
         ensure!(
             Kind::parse(&kind) == Some(Kind::Agent),
@@ -652,6 +687,145 @@ fn approve_pending(
     Ok(PasskeyResponse::Approved {
         cred_id: cred_id.to_owned(),
     })
+}
+
+fn allow_remote_approval(store: &mut Store, cred_id: &str) -> Result<PasskeyResponse> {
+    let row: Option<(String, String, String, Option<i64>)> = store
+        .conn
+        .query_row(
+            "SELECT label, kind, auth, revoked_at FROM credentials WHERE cred_id = ?1",
+            params![cred_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((label, kind, auth, revoked)) = row else {
+        bail!("no approved passkey on this host has that id");
+    };
+    ensure!(
+        revoked.is_none(),
+        "that passkey is revoked; enroll a new one"
+    );
+    ensure!(
+        Kind::parse(&kind) == Some(Kind::Owner) && auth == "passkey",
+        "only an owner passkey can approve browsers remotely"
+    );
+    let added = store.grant_owner_only_caps(cred_id, &REMOTE_APPROVAL_CAPS)?;
+    Ok(PasskeyResponse::RemoteApprovalAllowed {
+        cred_id: cred_id.to_owned(),
+        label,
+        changed: !added.is_empty(),
+    })
+}
+
+/// Fixed prefix of the refusal detail the browser parses; the rest is JSON
+/// with the passkey's `label` and `cred_id`.
+pub const REMOTE_APPROVAL_OFF: &str = "remote_approval_off";
+
+/// Fixed prefix of the refusal detail for a key that is already trusted here;
+/// the rest is JSON with its `label`, `kind`, whether it already holds the
+/// requested access (`has_grants`) and whether that access fits its approved
+/// ceiling so it could be added without removing and re-approving the key
+/// (`can_add`).
+pub const ALREADY_TRUSTED: &str = "already_trusted";
+
+/// The detail of an already-trusted refusal, or `None` when `kid` is not an
+/// active credential. Reads only; `has_grants` counts grants that actually
+/// give the access now (a project grant covers its sessions), never ceilings.
+pub fn already_trusted_detail(
+    conn: &rusqlite::Connection,
+    kid: &str,
+    grants: &[Grant],
+) -> Result<Option<String>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT label, kind, ceiling FROM credentials WHERE cred_id = ?1 AND revoked_at IS NULL",
+            params![kid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((label, kind, ceiling)) = row else {
+        return Ok(None);
+    };
+    let mut has_grants = true;
+    let mut can_add = true;
+    for grant in grants.iter().filter(|g| !g.ceiling_only) {
+        can_add &= ceiling.split(',').any(|cap| cap == grant.cap.as_str());
+        has_grants &= super::store::current_grant(
+            conn,
+            kid,
+            grant.cap,
+            grant.session.as_deref(),
+            false,
+            None,
+        )?
+        .is_ok();
+    }
+    Ok(Some(format!(
+        "{ALREADY_TRUSTED} {}",
+        serde_json::json!({
+            "label": label, "kind": kind, "has_grants": has_grants, "can_add": can_add
+        })
+    )))
+}
+
+/// Refuse when `kid` is already an active credential. Never changes anything.
+fn already_trusted(conn: &rusqlite::Connection, kid: &str, grants: &[Grant]) -> Result<()> {
+    match already_trusted_detail(conn, kid, grants)? {
+        Some(detail) => Err(anyhow::Error::new(super::dispatch::Refusal(detail))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a delegated browser-approval operation up front when the passkey it
+/// would be signed under has remote approvals off, naming that passkey so the
+/// person can turn them on locally. `None` for any other case: other refusals
+/// keep their own wording.
+pub(super) fn remote_approval_refusal(
+    store: &Store,
+    op: &super::envelope::Verified,
+    now: i64,
+) -> Result<Option<String>> {
+    use super::envelope::Operation;
+    use super::store::current_grant;
+
+    let (Operation::BrowserTrustStart(_) | Operation::BrowserTrustFinish { .. }, Some(dlg)) =
+        (&op.op, &op.dlg)
+    else {
+        return Ok(None);
+    };
+    // Not `delegated_parent`: a delegation from a passkey without these
+    // permissions silently lacks them too, which is the case to explain.
+    let parent: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT parent_cred FROM delegations
+             WHERE dlg_id = ?1 AND browser_kid = ?2 AND revoked_at IS NULL AND not_after >= ?3",
+            params![dlg, op.kid, now],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    let mut off = false;
+    for cap in REMOTE_APPROVAL_CAPS {
+        off |= matches!(
+            current_grant(&store.conn, &parent, cap, None, true, None)?,
+            Err("capability outside credential ceiling" | "no current grant")
+        );
+    }
+    if !off {
+        return Ok(None);
+    }
+    let label: String = store.conn.query_row(
+        "SELECT label FROM credentials WHERE cred_id = ?1",
+        params![parent],
+        |r| r.get(0),
+    )?;
+    Ok(Some(format!(
+        "{REMOTE_APPROVAL_OFF} {}",
+        serde_json::json!({ "label": label, "cred_id": parent })
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -956,9 +1130,16 @@ pub fn handle(
             require_local()?;
             pending(&store)
         }
-        PasskeyRequest::Approve { cred_id } => {
+        PasskeyRequest::Approve {
+            cred_id,
+            remote_approval,
+        } => {
             require_local()?;
-            approve(&mut store, &cred_id, now)
+            approve(&mut store, &cred_id, now, remote_approval)
+        }
+        PasskeyRequest::AllowRemoteApproval { cred_id } => {
+            require_local()?;
+            allow_remote_approval(&mut store, &cred_id)
         }
         PasskeyRequest::DelegateStart {
             browser_pub,
@@ -1116,6 +1297,7 @@ pub(in crate::commands::local_host) fn browser_trust(
     match &op.op {
         Operation::BrowserTrustStart(request) => {
             let (_, _, _, grants) = browser_trust_grants(request)?;
+            already_trusted(&store.conn, &request.kid, &grants)?;
             {
                 let tx = store
                     .conn
@@ -1195,6 +1377,7 @@ pub(in crate::commands::local_host) fn browser_trust(
             let tx = store
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            already_trusted(&tx, &approval.request.kid, &grants)?;
             ensure!(
                 same_authority(&tx, op, super::store::now_secs())?,
                 "approval authority changed"
@@ -1297,8 +1480,8 @@ pub(in crate::commands::local_host) fn handle_channel(
             enroll_start(&mut store, &webauthn, &rp_id, &label, &kind, &grants, now)
         }
         PasskeyRequest::Pending => pending(&store),
-        PasskeyRequest::Approve { cred_id } => {
-            approve_pending(&mut store, &cred_id, now, true, approval)
+        PasskeyRequest::Approve { cred_id, .. } => {
+            approve_pending(&mut store, &cred_id, now, true, false, approval)
         }
         _ => bail!("this passkey operation is not available on the channel"),
     }

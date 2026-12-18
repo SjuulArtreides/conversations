@@ -433,6 +433,13 @@ pub enum Operation {
     /// Host-scoped, owner-only: list the verified registrations waiting for
     /// approval — the key offers this host is holding.
     PasskeyPending,
+    /// Host-scoped, owner kinds only: open this host's local management page in
+    /// a browser on the host's own machine, so the owner can turn on a
+    /// permission there. Changes nothing and returns no link; `cred_id` only
+    /// names the passkey the page should bring into view.
+    HostAccessOpen {
+        cred_id: Option<String>,
+    },
     /// Start or complete a fresh passkey assertion for one published key.
     BrowserTrustStart(BrowserTrust),
     BrowserTrustFinish {
@@ -608,6 +615,7 @@ impl Operation {
             | Self::SessionsList { .. }
             | Self::PasskeyEnrollStart { .. }
             | Self::PasskeyPending
+            | Self::HostAccessOpen { .. }
             | Self::PasskeyApprove { .. }
             | Self::BrowserTrustStart(_)
             | Self::BrowserTrustFinish { .. }
@@ -631,6 +639,7 @@ impl Operation {
                 | Self::ProjectPeerAdd { .. }
                 | Self::ProjectPeerRemove { .. }
                 | Self::AccessList { .. }
+                | Self::HostAccessOpen { .. }
         )
     }
     pub fn owner_metadata(&self) -> bool {
@@ -654,6 +663,9 @@ impl Operation {
             | Self::PairedStartOutcome { .. }
             | Self::MigrationImport { .. } => Cap::SessionStart,
             Self::SessionReopen { .. } => Cap::SessionReopen,
+            // The narrowest capability every owner browser delegation holds;
+            // `owner_metadata` adds the owner-kind requirement.
+            Self::HostAccessOpen { .. } => Cap::HistoryRead,
             Self::GrantAdd { .. }
             | Self::GrantRemove { .. }
             | Self::ProjectGrantAdd { .. }
@@ -1263,6 +1275,7 @@ pub fn channel_only(op: &str) -> bool {
             | "agent.status"
             | "passkey.enroll_start"
             | "passkey.pending"
+            | "host_access.open"
             | "passkey.approve"
             | "browser_trust.start"
             | "browser_trust.finish"
@@ -1290,6 +1303,12 @@ struct LaunchArgs {
 #[serde(deny_unknown_fields)]
 struct SettingsUpdateArgs {
     launch: LaunchArgs,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostAccessOpenArgs {
+    cred_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2527,6 +2546,21 @@ pub fn verify_as(
             let envelope: Envelope<NoArgs> = expect.envelope()?;
             check_host_scope(&envelope.sess)?;
             Ok(verified(envelope, frame, |_| Operation::PasskeyPending))
+        }
+        "host_access.open" => {
+            let envelope: Envelope<HostAccessOpenArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            if envelope
+                .args
+                .cred_id
+                .as_deref()
+                .is_some_and(|id| !is_id43(id))
+            {
+                return Err(Reject::Malformed("passkey id".into()));
+            }
+            Ok(verified(envelope, frame, |a| Operation::HostAccessOpen {
+                cred_id: a.cred_id,
+            }))
         }
         "browser_trust.start" => {
             let envelope: Envelope<BrowserTrust> = expect.envelope()?;

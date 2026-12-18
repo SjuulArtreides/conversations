@@ -1764,6 +1764,7 @@ mod passkey {
             fixture,
             PasskeyRequest::Approve {
                 cred_id: cred_id.clone(),
+                remote_approval: false,
             },
         )
         .await
@@ -2019,7 +2020,7 @@ mod passkey {
             assert!(!matches!(outcome.0, conversations_core::host_relay::OpStatus::Executed),
                 "channel approved a permanent owner: {outcome:?}");
             assert_eq!(count(dir.path(), &format!("SELECT COUNT(*) FROM pending_credentials WHERE cred_id = '{cred_id}'")), 1);
-            assert!(matches!(call(&fixture, PasskeyRequest::Approve { cred_id }).await.unwrap(), PasskeyResponse::Approved { .. }));
+            assert!(matches!(call(&fixture, PasskeyRequest::Approve { cred_id, remote_approval: false }).await.unwrap(), PasskeyResponse::Approved { .. }));
         });
     }
 
@@ -2553,6 +2554,588 @@ mod passkey {
         });
     }
 
+    /// Enroll + locally approve one passkey of `kind`, choosing whether it may
+    /// also approve browsers remotely.
+    async fn approved_with(
+        fixture: &Fixture,
+        auth: &mut SoftPasskey,
+        kind: &str,
+        grants: &[&str],
+        remote_approval: bool,
+    ) -> String {
+        let (challenge, options) = started(
+            call(
+                fixture,
+                PasskeyRequest::EnrollStart {
+                    label: "laptop".into(),
+                    kind: kind.into(),
+                    grants: grants.iter().map(|g| g.to_string()).collect(),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let response = register(auth, ORIGIN, options).unwrap();
+        let PasskeyResponse::Registered { cred_id, .. } = call(
+            fixture,
+            PasskeyRequest::EnrollFinish {
+                challenge,
+                response,
+                vouch: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("not registered")
+        };
+        call(
+            fixture,
+            PasskeyRequest::Approve {
+                cred_id: cred_id.clone(),
+                remote_approval,
+            },
+        )
+        .await
+        .unwrap();
+        cred_id
+    }
+
+    #[test]
+    fn browser_trust_refusal_names_the_passkey_until_remote_approval_is_turned_on() {
+        let name =
+            "passkey::browser_trust_refusal_names_the_passkey_until_remote_approval_is_turned_on";
+        if !isolated(name) {
+            return;
+        }
+        use super::authz::envelope::{key_id, Cap, DOMAIN_OP};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use conversations_core::host_relay::OpStatus;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        rt().block_on(async {
+            let mut passkey = SoftPasskey::new(true);
+            // A legacy owner passkey: none of the remote-approval permissions.
+            let approver =
+                approved_with(&fixture, &mut passkey, "owner", &["history.read"], false).await;
+            let host_id = authz::host_id(dir.path()).unwrap();
+            let host = fixture.host(ORIGIN.to_owned());
+            let rng = ring::rand::SystemRandom::new();
+            let pair =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pair.as_ref(), &rng)
+                    .unwrap();
+            let public = pair.public_key().as_ref();
+            let dlg = "00112233445566778899aabbccddeeff";
+            let (challenge, options) = started(
+                call(
+                    &fixture,
+                    PasskeyRequest::DelegateStart {
+                        browser_pub: STANDARD.encode(public),
+                        dlg: dlg.into(),
+                        caps: vec![
+                            "passkey.manage".into(),
+                            "browser_trust.manage".into(),
+                            "history.read".into(),
+                        ],
+                        nonce: "0123456789abcdef0123456789abcdef".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            let response = assert_(&mut passkey, ORIGIN, options).unwrap();
+            let PasskeyResponse::Delegated { .. } = call(
+                &fixture,
+                PasskeyRequest::DelegateFinish {
+                    challenge,
+                    response,
+                },
+            )
+            .await
+            .unwrap() else {
+                panic!("browser did not unlock")
+            };
+            let recipient =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let recipient = EcdsaKeyPair::from_pkcs8(
+                &ECDSA_P256_SHA256_FIXED_SIGNING,
+                recipient.as_ref(),
+                &rng,
+            )
+            .unwrap();
+            let recipient = recipient.public_key().as_ref();
+            let request = json!({
+                "kid": key_id(recipient), "public_key": STANDARD.encode(recipient),
+                "label": "Recipient", "grants": ["history.read"], "compared": true,
+            });
+            let sign = |dlg: &str, op: &str, args: &Value, counter: u32| {
+                let now = now_secs();
+                let kid = key_id(public);
+                let payload = serde_json::to_vec(&json!({
+                    "v": 1, "typ": "op", "aud": host_id, "kid": kid,
+                    "dlg": dlg, "op": op, "sess": "host",
+                    "jti": format!("{counter:032x}"), "iat": now, "exp": now + 60,
+                    "args": args,
+                }))
+                .unwrap();
+                let mut message = DOMAIN_OP.to_vec();
+                message.extend_from_slice(&payload);
+                SignedFrame {
+                    payload,
+                    sig: pair.sign(&rng, &message).unwrap().as_ref().to_vec(),
+                    kid,
+                }
+            };
+            let refused = |detail: Option<String>| {
+                let detail = detail.unwrap();
+                let json = detail
+                    .strip_prefix("remote_approval_off ")
+                    .unwrap_or_else(|| panic!("{detail}"));
+                let named: Value = serde_json::from_str(json).unwrap();
+                assert_eq!(named, json!({"label": "laptop", "cred_id": approver}));
+            };
+
+            // Neither permission: refused up front, naming the passkey.
+            let (status, detail) =
+                execute_signed(&host, sign(dlg, "browser_trust.start", &request, 1)).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            refused(detail);
+            // The finish step is refused the same way.
+            let finish = json!({"challenge": "x", "response": {}});
+            let (status, detail) =
+                execute_signed(&host, sign(dlg, "browser_trust.finish", &finish, 2)).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            refused(detail);
+            // Only browser_trust.manage: passkey.manage is still missing.
+            Store::open(dir.path())
+                .unwrap()
+                .grant_owner_only_caps(&approver, &[Cap::BrowserTrust])
+                .unwrap();
+            let (status, detail) =
+                execute_signed(&host, sign(dlg, "browser_trust.start", &request, 3)).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            refused(detail);
+
+            // Only the local socket can turn it on: not a relayed request, not the channel.
+            let allow = || PasskeyRequest::AllowRemoteApproval {
+                cred_id: approver.clone(),
+            };
+            let error =
+                authz::passkey::handle(dir.path(), ORIGIN, allow(), None, now_secs()).unwrap_err();
+            assert!(format!("{error:#}").contains("local socket"));
+            assert!(
+                authz::passkey::handle_channel(dir.path(), ORIGIN, allow(), now_secs(), None)
+                    .is_err()
+            );
+            assert!(call(
+                &fixture,
+                PasskeyRequest::AllowRemoteApproval {
+                    cred_id: "nobody".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .contains("no approved passkey"));
+            let PasskeyResponse::RemoteApprovalAllowed { label, changed, .. } =
+                call(&fixture, allow()).await.unwrap()
+            else {
+                panic!("not allowed")
+            };
+            assert_eq!((label.as_str(), changed), ("laptop", true));
+            let PasskeyResponse::RemoteApprovalAllowed { changed, .. } =
+                call(&fixture, allow()).await.unwrap()
+            else {
+                panic!("not allowed")
+            };
+            assert!(!changed);
+
+            // The old delegation was minted without the new permissions; the
+            // browser renews it (a fresh passkey touch) and the request goes through.
+            let dlg = "ffeeddccbbaa99887766554433221100";
+            let (challenge, options) = started(
+                call(
+                    &fixture,
+                    PasskeyRequest::DelegateStart {
+                        browser_pub: STANDARD.encode(public),
+                        dlg: dlg.into(),
+                        caps: vec![
+                            "passkey.manage".into(),
+                            "browser_trust.manage".into(),
+                            "history.read".into(),
+                        ],
+                        nonce: "0123456789abcdef0123456789abcdef".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            let response = assert_(&mut passkey, ORIGIN, options).unwrap();
+            call(
+                &fixture,
+                PasskeyRequest::DelegateFinish {
+                    challenge,
+                    response,
+                },
+            )
+            .await
+            .unwrap();
+            let (status, detail) =
+                execute_signed(&host, sign(dlg, "browser_trust.start", &request, 4)).await;
+            assert_eq!(status, OpStatus::Executed, "{detail:?}");
+        });
+    }
+
+    #[test]
+    fn approving_an_owner_passkey_locally_includes_remote_approval_by_default() {
+        let name =
+            "passkey::approving_an_owner_passkey_locally_includes_remote_approval_by_default";
+        if !isolated(name) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        rt().block_on(async {
+            let ceiling = |id: &str| -> String {
+                count_text(dir.path(), &format!("SELECT ceiling FROM credentials WHERE cred_id = '{id}'"))
+            };
+            let on = approved_with(&fixture, &mut SoftPasskey::new(true), "owner", &["history.read"], true).await;
+            let ceiling_on = ceiling(&on);
+            assert!(ceiling_on.contains("passkey.manage") && ceiling_on.contains("browser_trust.manage"), "{ceiling_on}");
+            assert_eq!(
+                count(dir.path(), &format!("SELECT COUNT(*) FROM grants WHERE cred_id = '{on}' AND session_id = '*' AND cap IN ('passkey.manage','browser_trust.manage') AND revoked_at IS NULL")),
+                2
+            );
+            let off = approved_with(&fixture, &mut SoftPasskey::new(true), "owner", &["history.read"], false).await;
+            assert_eq!(ceiling(&off), "history.read");
+            // An agent key never receives them, whatever is asked.
+            let session = "11111111-1111-4111-8111-111111111111";
+            let agent = approved_with(&fixture, &mut SoftPasskey::new(true), "agent", &[&format!("history.read:{session}")], true).await;
+            assert_eq!(ceiling(&agent), "history.read");
+        });
+    }
+
+    fn count_text(dir: &Path, sql: &str) -> String {
+        Store::open(dir)
+            .unwrap()
+            .connection()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn host_access_open_launches_the_local_page_without_returning_a_link() {
+        let name = "passkey::host_access_open_launches_the_local_page_without_returning_a_link";
+        if !isolated(name) {
+            return;
+        }
+        use super::authz::envelope::test_signing::Signer;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use conversations_core::host_relay::OpStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        let opened = dir.path().join("opened.txt");
+        let browser = dir.path().join("browser");
+        std::fs::write(
+            &browser,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", opened.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("CONVERSATIONS_BROWSER", &browser);
+        rt().block_on(async {
+            let owner = Signer::new();
+            // A legacy owner key: history.read only.
+            let (_, host_id) = authz::enroll_from_cli(
+                dir.path(),
+                "owner",
+                "ed25519",
+                &STANDARD.encode(&owner.public),
+                "Owner browser",
+                &["history.read".into()],
+            )
+            .unwrap();
+            let agent = Signer::new();
+            authz::enroll_from_cli(
+                dir.path(),
+                "agent",
+                "ed25519",
+                &STANDARD.encode(&agent.public),
+                "Agent",
+                &["history.read:11111111-1111-4111-8111-111111111111".into()],
+            )
+            .unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut host = fixture.host(ORIGIN.to_owned());
+            host.web = Some(crate::commands::local_host::web::WebState::for_test(
+                dir.path(),
+                ORIGIN,
+                port,
+                "fixture",
+            ));
+            let sign = |signer: &Signer, args: &Value, counter: u32| {
+                let now = now_secs();
+                signer.sign_bytes(
+                    signer
+                        .op_payload(
+                            &host_id,
+                            "host_access.open",
+                            "host",
+                            &args.to_string(),
+                            &format!("{counter:032x}"),
+                            now,
+                            now + 60,
+                        )
+                        .as_bytes(),
+                )
+            };
+            let grants = || count(dir.path(), "SELECT COUNT(*) FROM grants");
+            let before = grants();
+            let id = "A".repeat(43);
+
+            let (status, _) = execute_signed(&host, sign(&agent, &json!({}), 1)).await;
+            assert_ne!(status, OpStatus::Executed, "an agent key opened the page");
+            assert!(!opened.exists());
+            let (status, _) =
+                execute_signed(&host, sign(&owner, &json!({"cred_id": "../x"}), 2)).await;
+            assert_ne!(status, OpStatus::Executed);
+
+            let first = sign(&owner, &json!({"cred_id": id}), 3);
+            let (status, detail) = execute_signed(&host, first.clone()).await;
+            assert_eq!(
+                (status, detail.as_deref()),
+                (OpStatus::Executed, Some("opened"))
+            );
+            for _ in 0..100 {
+                if opened.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let url = std::fs::read_to_string(&opened).unwrap();
+            assert!(
+                url.starts_with(&format!("http://localhost:{port}/settings#token=")),
+                "{url}"
+            );
+            assert!(
+                url.trim_end().ends_with(&format!("&remote_approval={id}")),
+                "{url}"
+            );
+
+            // A second request inside the interval answers rate_limited and opens nothing.
+            let second = sign(&owner, &json!({}), 4);
+            let (status, detail) = execute_signed(&host, second.clone()).await;
+            assert_eq!(
+                (status, detail.as_deref()),
+                (OpStatus::Executed, Some("rate_limited"))
+            );
+            // Exact retries repeat the same answers and open nothing.
+            for (frame, answer) in [(first, "opened"), (second, "rate_limited")] {
+                let (status, detail) = execute_signed(&host, frame).await;
+                assert_eq!(
+                    (status, detail.as_deref()),
+                    (OpStatus::Executed, Some(answer))
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(std::fs::read_to_string(&opened).unwrap().lines().count(), 1);
+            assert_eq!(grants(), before, "opening the page changed a grant");
+        });
+    }
+
+    #[test]
+    fn browser_trust_refuses_a_key_that_is_already_trusted_before_the_ceremony() {
+        let name =
+            "passkey::browser_trust_refuses_a_key_that_is_already_trusted_before_the_ceremony";
+        if !isolated(name) {
+            return;
+        }
+        use super::authz::envelope::{key_id, test_signing::Signer};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use conversations_core::host_relay::OpStatus;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        rt().block_on(async {
+            let mut passkey = SoftPasskey::new(true);
+            approved_with(&fixture, &mut passkey, "owner", &["history.read"], true).await;
+            let signer = Signer::new();
+            let (_, host_id) = authz::enroll_from_cli(
+                dir.path(),
+                "owner",
+                "ed25519",
+                &STANDARD.encode(&signer.public),
+                "Owner browser",
+                &[
+                    "passkey.manage".into(),
+                    "browser_trust.manage".into(),
+                    "history.read".into(),
+                ],
+            )
+            .unwrap();
+            let host = fixture.host(ORIGIN.to_owned());
+            let rng = ring::rand::SystemRandom::new();
+            let pair =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pair.as_ref(), &rng)
+                    .unwrap();
+            let public = pair.public_key().as_ref();
+            let mut request = json!({
+                "kid": key_id(public), "public_key": STANDARD.encode(public),
+                "label": "Recipient", "grants": ["history.read"], "compared": true,
+            });
+            let sign = |args: &Value, op: &str, counter: u32| {
+                let now = now_secs();
+                signer.sign_bytes(
+                    signer
+                        .op_payload(
+                            &host_id,
+                            op,
+                            "host",
+                            &args.to_string(),
+                            &format!("{counter:032x}"),
+                            now,
+                            now + 60,
+                        )
+                        .as_bytes(),
+                )
+            };
+            let (status, detail) =
+                execute_signed(&host, sign(&request, "browser_trust.start", 1)).await;
+            assert_eq!(status, OpStatus::Executed, "{detail:?}");
+            let started: Value = serde_json::from_str(&detail.unwrap()).unwrap();
+            let finish = json!({
+                "challenge": started["challenge"],
+                "response": assert_(&mut passkey, ORIGIN, started["options"].clone()).unwrap(),
+            });
+            let (status, detail) =
+                execute_signed(&host, sign(&finish, "browser_trust.finish", 2)).await;
+            assert_eq!(status, OpStatus::Executed, "{detail:?}");
+            let grants = || count(dir.path(), "SELECT COUNT(*) FROM grants");
+            let before = grants();
+
+            // Same key again, same access: refused before any ceremony, saying it already has it.
+            let frame = sign(&request, "browser_trust.start", 3);
+            let (status, detail) = execute_signed(&host, frame.clone()).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            let detail = detail.unwrap();
+            // An exact retry of the same signed frame gets the same coded answer.
+            let (again_status, again) = execute_signed(&host, frame).await;
+            assert_eq!(
+                (again_status, again.as_deref()),
+                (OpStatus::Refused, Some(detail.as_str()))
+            );
+            let named: Value =
+                serde_json::from_str(detail.strip_prefix("already_trusted ").unwrap()).unwrap();
+            assert_eq!(
+                named,
+                json!({"label": "Recipient", "kind": "owner", "has_grants": true, "can_add": true})
+            );
+            // More access than it holds: still refused, and nothing is added.
+            request["grants"] = json!(["history.read", "session.write"]);
+            let (status, detail) =
+                execute_signed(&host, sign(&request, "browser_trust.start", 4)).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            let named: Value =
+                serde_json::from_str(detail.unwrap().strip_prefix("already_trusted ").unwrap())
+                    .unwrap();
+            assert_eq!(named["has_grants"], json!(false));
+            assert_eq!(
+                named["can_add"],
+                json!(false),
+                "session.write is outside the approved ceiling"
+            );
+            assert_eq!(grants(), before, "the refusal changed a grant");
+            assert_eq!(
+                count(
+                    dir.path(),
+                    "SELECT COUNT(*) FROM credentials WHERE label = 'Recipient'"
+                ),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn already_trusted_counts_real_access_and_ceiling_not_ceiling_entries() {
+        if !isolated("passkey::already_trusted_counts_real_access_and_ceiling_not_ceiling_entries")
+        {
+            return;
+        }
+        use super::authz::store::Grant;
+        let dir = tempfile::tempdir().unwrap();
+        let _fixture = Fixture::new(dir.path());
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.connection();
+        let (project, session, other) = (
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333",
+        );
+        conn.execute(
+            "INSERT INTO credentials(cred_id, kind, alg, public_key, label, ceiling, approved_at)
+             VALUES('kid-a', 'agent', 'es256', x'00', 'alex@acme.dev', 'history.read', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grants(cred_id, session_id, cap, granted_at) VALUES('kid-a', ?1, 'history.read', 1)",
+            [format!("project:{project}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_projects(session_id, project_id) VALUES(?1, ?2)",
+            [session, project],
+        )
+        .unwrap();
+        let detail = |grants: &[&str]| -> Value {
+            let grants: Vec<Grant> = grants.iter().map(|g| Grant::parse(g).unwrap()).collect();
+            let text = authz::passkey::already_trusted_detail(conn, "kid-a", &grants)
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(text.strip_prefix("already_trusted ").unwrap()).unwrap()
+        };
+        // The project grant already covers the project's session.
+        let covered = detail(&[&format!("history.read:{session}")]);
+        assert_eq!(
+            (covered["has_grants"].clone(), covered["can_add"].clone()),
+            (json!(true), json!(true))
+        );
+        // The optional ceiling entry of a read-only share is not required.
+        let read_only = detail(&[
+            &format!("history.read:project:{project}"),
+            "ceiling:session.write",
+        ]);
+        assert_eq!(read_only["has_grants"], json!(true));
+        // A session outside the project is not covered.
+        assert_eq!(
+            detail(&[&format!("history.read:{other}")])["has_grants"],
+            json!(false)
+        );
+        // Typing is not held and is outside the approved ceiling: it cannot be added.
+        let typing = detail(&[
+            &format!("history.read:project:{project}"),
+            &format!("session.write:project:{project}"),
+        ]);
+        assert_eq!(
+            (typing["has_grants"].clone(), typing["can_add"].clone()),
+            (json!(false), json!(false))
+        );
+        // A key that is not trusted is not reported.
+        assert!(authz::passkey::already_trusted_detail(conn, "nobody", &[])
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn browser_trust_agent_grants_scoped_session_access_and_ceiling() {
         let name = "passkey::browser_trust_agent_grants_scoped_session_access_and_ceiling";
@@ -3022,11 +3605,15 @@ mod passkey {
                 count(dir.path(), "SELECT COUNT(*) FROM pending_credentials"),
                 1
             );
-            let PasskeyResponse::Approved { .. } =
-                call(&fixture, PasskeyRequest::Approve { cred_id })
-                    .await
-                    .unwrap()
-            else {
+            let PasskeyResponse::Approved { .. } = call(
+                &fixture,
+                PasskeyRequest::Approve {
+                    cred_id,
+                    remote_approval: false,
+                },
+            )
+            .await
+            .unwrap() else {
                 panic!()
             };
             assert_eq!(
@@ -3092,6 +3679,7 @@ mod passkey {
             PasskeyRequest::Pending,
             PasskeyRequest::Approve {
                 cred_id: "x".into(),
+                remote_approval: false,
             },
             PasskeyRequest::EnrollStart {
                 label: "l".into(),
@@ -3636,7 +4224,7 @@ mod passkey {
             // Relayed completion creates no authority: an operation is still refused.
             assert_eq!(count(dir.path(), "SELECT COUNT(*) FROM credentials"), 0);
             // Only local approval makes it permanent.
-            call(&fixture, PasskeyRequest::Approve { cred_id }).await.unwrap();
+            call(&fixture, PasskeyRequest::Approve { cred_id, remote_approval: false }).await.unwrap();
 
             // Delegation, entirely through relay replies.
             let reply = super::relay::respond(&host, conversations_core::host_relay::RelayRequest::DelegateStart {

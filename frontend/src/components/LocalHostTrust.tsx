@@ -1,18 +1,23 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type KeyDirectoryUser, type PublishedBrowserKey } from "@/lib/api";
-import { hostControl } from "@/lib/hostControl";
-import { localRequest, useLocalHost } from "@/lib/localHost";
+import { hostControl, HostControlError } from "@/lib/hostControl";
+import {
+  localRequest,
+  remoteApprovalFocusKid,
+  useLocalHost,
+} from "@/lib/localHost";
 import type { AccessCredential } from "@/lib/privateChannel";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Collapsible } from "./Collapsible";
 import { ErrorState, Spinner } from "./states";
+import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
 
 interface LocalStatus {
   descriptor: string;
   server: string;
-  credentials: AccessCredential[];
+  credentials: (AccessCredential & { passkey?: boolean })[];
 }
 
 /** How often the local page looks for keys your account newly published. */
@@ -69,6 +74,9 @@ const OWNER_ONLY_CAPS = [
   "browser_trust.manage",
 ] as const;
 
+/** What a passkey needs before it can approve other people's browsers from another machine. */
+const REMOTE_APPROVAL_CAPS = ["passkey.manage", "browser_trust.manage"] as const;
+
 function describeGrant(cap: string, session: string): string {
   const label = PERMISSION_LABELS[cap] ?? cap;
   if (!session || session === "*") return label;
@@ -89,6 +97,7 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
   const [compared, setCompared] = React.useState(false);
   const [grants, setGrants] = React.useState<string[]>(["history.read"]);
   const local = host.local && host.authenticated && !remoteHost;
+  const focusKid = remoteApprovalFocusKid();
   const searchInput = React.useRef<HTMLInputElement | null>(null);
 
   const status = useQuery({
@@ -324,7 +333,17 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                 return (
                   <li
                     key={credential.kid}
-                    className="rounded-lg border border-border p-3 space-y-2"
+                    ref={
+                      credential.kid === focusKid
+                        ? (element) =>
+                            element?.scrollIntoView?.({ block: "center" })
+                        : undefined
+                    }
+                    className={`rounded-lg border p-3 space-y-2 ${
+                      credential.kid === focusKid
+                        ? "border-primary ring-2 ring-primary/40"
+                        : "border-border"
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <p className="text-sm font-medium">{credential.label}</p>
@@ -343,6 +362,29 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                       </p>
                     )}
                     <p className="text-xs text-muted-foreground">{displayed}</p>
+                    {!credential.revoked &&
+                      credential.kind === "owner" &&
+                      credential.passkey &&
+                      (REMOTE_APPROVAL_CAPS.every((cap) => held.has(cap)) ? (
+                        <span className="inline-block rounded bg-muted px-2 py-0.5 text-xs">
+                          Can approve browsers remotely
+                        </span>
+                      ) : (
+                        <Button
+                          size="sm"
+                          disabled={upgrade.isPending}
+                          onClick={() =>
+                            upgrade.mutate({
+                              kid: credential.kid,
+                              grants: REMOTE_APPROVAL_CAPS.filter(
+                                (cap) => !held.has(cap),
+                              ),
+                            })
+                          }
+                        >
+                          Turn on remote approvals
+                        </Button>
+                      ))}
                     {credential.vouch_refused && (
                       <div className="space-y-1">
                         <p className="text-xs text-muted-foreground">Vouches refused on this host</p>
@@ -429,7 +471,11 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
                       upgrade.variables?.kid === credential.kid && (
                         <p role="status" className="text-xs">
                           {upgrade.variables.grants.length > 1
-                            ? "Full access given"
+                            ? upgrade.variables.grants.every((cap) =>
+                                (REMOTE_APPROVAL_CAPS as readonly string[]).includes(cap),
+                              )
+                              ? "Remote approvals turned on"
+                              : "Full access given"
                             : `${
                                 upgrade.data.added.length
                                   ? "Permission added"
@@ -627,11 +673,21 @@ export function LocalHostTrust({ remoteHost }: { remoteHost?: { id: string; labe
               >
                 {trust.isPending ? "Trusting…" : "Trust public key"}
               </Button>
-              {!trust.variables && trust.error && (
-                <p role="alert" className="text-sm text-destructive">
-                  {trust.error.message}
-                </p>
-              )}
+              {!trust.variables &&
+                trust.error &&
+                (remoteHost &&
+                trust.error instanceof HostControlError &&
+                trust.error.remoteApprovalOff ? (
+                  <RemoteApprovalNotice
+                    hostId={remoteHost.id}
+                    off={trust.error.remoteApprovalOff}
+                    onRetry={() => trust.mutate(undefined)}
+                  />
+                ) : (
+                  <p role="alert" className="text-sm text-destructive">
+                    {trust.error.message}
+                  </p>
+                ))}
               {!trust.variables && trust.isSuccess && (
                 <p role="status" className="text-sm">
                   Public key trusted with the selected permissions.

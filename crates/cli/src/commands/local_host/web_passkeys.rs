@@ -51,7 +51,10 @@ pub(super) async fn operate(
                 grants,
             },
             Request::Pending => PasskeyRequest::Pending,
-            Request::Approve { cred_id } => PasskeyRequest::Approve { cred_id },
+            Request::Approve { cred_id } => PasskeyRequest::Approve {
+                cred_id,
+                remote_approval: false,
+            },
             Request::Vouch { .. } => unreachable!(),
         };
         match passkey::handle_channel(dir, &state.server, request, authz::store::now_secs(), None)?

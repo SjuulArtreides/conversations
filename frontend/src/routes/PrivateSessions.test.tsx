@@ -664,6 +664,131 @@ describe("private session view", () => {
     );
   });
 
+  it("names the passkey and shows the local command when the host cannot approve browsers remotely", async () => {
+    const colleagueKey = {
+      kid: "A".repeat(43),
+      alg: "es256" as const,
+      public_key: "P".repeat(88),
+      label: "Chrome on Mac",
+      created_at: "2026-12-10T10:00:00Z",
+    };
+    vi.mocked(api.userKeyDirectory).mockResolvedValue([
+      { email: "alice@example.com", display_name: "Alice", keys: [colleagueKey] },
+    ]);
+    vi.mocked(hostControl.listAccess).mockResolvedValue([]);
+    vi.mocked(hostControl.trustPublishedBrowser).mockRejectedValue(
+      new HostControlError("refused", "refused", {
+        label: "Robert's laptop",
+        credId: "B".repeat(43),
+      }),
+    );
+
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+    await user.type(screen.getByLabelText("Add teammate"), "alice");
+    await user.click(await screen.findByText("alice@example.com"));
+    await screen.findByTestId(`share-code-${colleagueKey.kid}`);
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Confirm safety code for alice@example.com",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+
+    expect(
+      await screen.findByText(
+        "Your passkey 'Robert's laptop' can't approve browsers remotely yet.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(`conversations passkey allow-remote-approval ${"B".repeat(43)}`),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Open Host access on my laptop" }),
+    ).toBeInTheDocument();
+  });
+
+  describe("sharing with a browser key that is already trusted", () => {
+    const colleagueKey = {
+      kid: "A".repeat(43),
+      alg: "es256" as const,
+      public_key: "P".repeat(88),
+      label: "Chrome on Mac",
+      created_at: "2026-12-10T10:00:00Z",
+    };
+    async function shareWith(label: string, hasGrants: boolean) {
+      vi.mocked(api.userKeyDirectory).mockResolvedValue([
+        { email: "alice@example.com", display_name: "Alice", keys: [colleagueKey] },
+      ]);
+      vi.mocked(hostControl.listAccess).mockResolvedValue([]);
+      vi.mocked(hostControl.addGrant).mockResolvedValue(undefined);
+      vi.mocked(hostControl.trustPublishedBrowser).mockRejectedValue(
+        new HostControlError("refused", "refused", undefined, {
+          label,
+          kind: "agent",
+          hasGrants,
+          canAdd: true,
+        }),
+      );
+      put(message("u1", "user", [{ type: "text", text: "hello" }]));
+      view();
+      await screen.findByText("hello");
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Share…" }));
+      await user.type(screen.getByLabelText("Add teammate"), "alice");
+      await user.click(await screen.findByText("alice@example.com"));
+      await screen.findByTestId(`share-code-${colleagueKey.kid}`);
+      await user.click(
+        screen.getByRole("checkbox", {
+          name: "Confirm safety code for alice@example.com",
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+      return user;
+    }
+
+    it("says the person already has access", async () => {
+      await shareWith("alice@example.com", true);
+      expect(
+        await screen.findByText(
+          "alice@example.com already has access to this session (private read).",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("gives access to the existing key in one click", async () => {
+      const user = await shareWith("alice@example.com", false);
+      expect(
+        await screen.findByText(
+          "alice@example.com's browser is already trusted on your host as 'alice@example.com'.",
+        ),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Give session access" }));
+      await waitFor(() =>
+        expect(hostControl.addGrant).toHaveBeenCalledWith(
+          SESSION,
+          colleagueKey.kid,
+          ["history.read"],
+          HOST,
+        ),
+      );
+    });
+
+    it("does not offer the one-click when the label names someone else", async () => {
+      await shareWith("bob@example.com: Chrome", false);
+      expect(
+        await screen.findByText(/already trusted under bob@example\.com: Chrome/),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Give session access" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it("handles multiple keys, skips revoked/owner keys, keeps dialog open on Escape, and surfaces listAccess errors", async () => {
     const key1 = {
       kid: "1".repeat(43),

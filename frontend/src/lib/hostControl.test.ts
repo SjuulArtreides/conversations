@@ -18,6 +18,7 @@ import {
   hostControl,
   HostControlError,
   onChannelsResume,
+  unlockAgain,
   unlockHost,
 } from "./hostControl";
 import {
@@ -1242,6 +1243,80 @@ describe("signed GitHub operations", () => {
     ).rejects.toMatchObject({
       code: "refused",
       message: expect.stringContaining("capability outside credential ceiling"),
+    });
+  });
+
+  it("turns the host's remote-approval refusal into a named passkey", async () => {
+    await pair();
+    await unlocked();
+    const id = "A".repeat(43);
+    replies.push((request) =>
+      resultFor(
+        request,
+        "refused",
+        `remote_approval_off ${JSON.stringify({ label: "Robert's laptop", cred_id: id })}`,
+      ),
+    );
+    await expect(
+      hostControl.trustPublishedBrowser(host.id, {
+        kid: "k",
+        public_key: "p",
+        label: "l",
+        grants: ["history.read"],
+        compared: true,
+      }),
+    ).rejects.toMatchObject({
+      code: "refused",
+      message: "Your passkey 'Robert's laptop' can't approve browsers remotely yet.",
+      remoteApprovalOff: { label: "Robert's laptop", credId: id },
+    });
+  });
+
+  it("opens the retry on a fresh channel under a fresh delegation, not the refused one", async () => {
+    await pair();
+    await unlocked();
+    replies.push((request) => resultFor(request, "executed", "opened"));
+    await hostControl.openHostAccess(host.id);
+    expect(opens).toHaveLength(1);
+    const first = (await getDelegation(host.id))!.dlg;
+
+    replies.push(
+      (request) => offerFor(request),
+      () => doneFor(sent[1]),
+      (request) => resultFor(request, "executed", "opened"),
+    );
+    await unlockAgain(host.id);
+    await hostControl.openHostAccess(host.id);
+
+    expect(opens).toHaveLength(2);
+    expect(opens[0].closed).toBe(true);
+    const retry = sent.filter((frame) => frame.type === "signed_op").at(-1)!;
+    const dlg = JSON.parse(
+      new TextDecoder().decode(fromBase64Url(retry.p as string)),
+    ).dlg;
+    expect(dlg).not.toBe(first);
+  });
+
+  it("says plainly when an older host cannot open Host access", async () => {
+    await pair();
+    await unlocked();
+    replies.push((request) => resultFor(request, "refused", "unknown operation"));
+    await expect(hostControl.openHostAccess(host.id)).rejects.toMatchObject({
+      message:
+        "Your host is on an older version that can't open this page remotely. Use the command above, or update the host.",
+    });
+  });
+
+  it("asks the host to open Host access and reports only the outcome", async () => {
+    await pair();
+    await unlocked();
+    replies.push((request) => resultFor(request, "executed", "opened"));
+    const id = "A".repeat(43);
+    await expect(hostControl.openHostAccess(host.id, id)).resolves.toBe("opened");
+    expect(payloadOf(sent[0])).toMatchObject({
+      op: "host_access.open",
+      sess: "host",
+      args: { cred_id: id },
     });
   });
 });

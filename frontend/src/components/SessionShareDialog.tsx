@@ -10,6 +10,7 @@ import {
   hostControl,
   HostControlError,
   type PublicationState,
+  type RemoteApprovalOff,
   type PublicationStatus,
 } from "@/lib/hostControl";
 import type { AccessCredential } from "@/lib/privateChannel";
@@ -19,6 +20,13 @@ import { useDebounce } from "@/lib/useDebounce";
 import { shareCode } from "@/lib/pairCode";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
 import { DESCRIPTOR_PREFIX, parseDescriptor } from "@/lib/hostStatements";
+import {
+  alreadyTrustedLimit,
+  alreadyTrustedMismatch,
+  alreadyTrustedOf,
+  classifyAlreadyTrusted,
+  remoteApprovalOffOf,
+} from "@/lib/shareHelpers";
 import { buildSharedLink } from "@/routes/SharedSession";
 import { HostSharing } from "./HostSharing";
 import {
@@ -33,6 +41,8 @@ import { RadioGroup, RadioGroupItem } from "./ui/radio-group";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EmailAutocomplete } from "./EmailAutocomplete";
+import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
+import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -235,6 +245,18 @@ export function SessionShareDialog({
 
   // Shared feedback inside the dialog (visible while modal is open).
   const [problem, setProblem] = React.useState<string | null>(null);
+  const [alreadyTrusted, setAlreadyTrusted] = React.useState<{
+    email: string;
+    kid: string;
+    label: string;
+    level: AccessLevel;
+    canGive: boolean;
+    limited: boolean;
+  } | null>(null);
+  const [remoteApproval, setRemoteApproval] = React.useState<{
+    off: RemoteApprovalOff;
+    retry: () => void;
+  } | null>(null);
   const [notice, setNote] = React.useState<string | null>(null);
 
   // Monotonic generation counters to prevent stale async completions across
@@ -326,6 +348,8 @@ export function SessionShareDialog({
     setTrustingEmail(null);
     setUpdatingKid(null);
     setTrustAnotherFor({});
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
     setLinkCopied(false);
     setOfflineExpanded(defaultOfflineExpanded);
     setStatus(null);
@@ -681,6 +705,8 @@ export function SessionShareDialog({
     setTrustingEmail(email);
     setProblem(null);
     setNote(null);
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
     const grants =
       level === "write"
         ? [`history.read:${sessionId}`, `session.write:${sessionId}`]
@@ -716,11 +742,51 @@ export function SessionShareDialog({
           : `Trusted ${email} for private read access on this session.`,
       );
     } catch (err) {
-      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
+      const existing = alreadyTrustedOf(err);
+      const off = remoteApprovalOffOf(err);
+      if (existing) {
+        // Show the person in the access list if they are already there.
+        await queryClient
+          .invalidateQueries({ queryKey: ["host-access", hostId] })
+          .catch(() => undefined);
+        if (dialogGen.current !== openCycle) return;
+        const outcome = classifyAlreadyTrusted(email, existing);
+        if (outcome === "has_access") {
+          setDraftPeople((prev) => prev.filter((e) => e !== email));
+          setNote(
+            `${email} already has access to this session (${level === "write" ? "can type" : "private read"}).`,
+          );
+        } else if (outcome === "mismatch") {
+          setProblem(alreadyTrustedMismatch(email, existing.label));
+        } else {
+          setAlreadyTrusted({
+            email,
+            kid: key.kid,
+            label: existing.label,
+            level,
+            canGive: outcome === "offer",
+            limited: outcome === "limited",
+          });
+        }
+        return;
+      }
+      if (dialogGen.current !== openCycle) return;
+      if (off) {
+        setRemoteApproval({
+          off,
+          retry: () => void trustRef.current(email, key, level),
+        });
+      } else {
+        setProblem(hostProblem(err));
+      }
     } finally {
       if (dialogGen.current === openCycle) setTrustingEmail(null);
     }
   };
+
+  // Retrying from the notice must see the current state, not the render that failed.
+  const trustRef = React.useRef(trustAndAllow);
+  trustRef.current = trustAndAllow;
 
   const copyShareLink = async () => {
     if (!myHostDescriptor || !shareOrigin) return;
@@ -1598,6 +1664,38 @@ export function SessionShareDialog({
           )}
         </section>
 
+        {alreadyTrusted && (
+          <AlreadyTrustedNotice
+            email={alreadyTrusted.email}
+            label={alreadyTrusted.label}
+            noun="session"
+            busy={updatingKid === alreadyTrusted.kid}
+            limit={
+              alreadyTrusted.limited
+                ? alreadyTrustedLimit(alreadyTrusted.email)
+                : undefined
+            }
+            onGive={
+              alreadyTrusted.canGive
+                ? () => {
+                    const pending = alreadyTrusted;
+                    void grantExistingKey(
+                      pending.email,
+                      pending.kid,
+                      pending.level,
+                    ).then(() => setAlreadyTrusted(null));
+                  }
+                : undefined
+            }
+          />
+        )}
+        {remoteApproval && (
+          <RemoteApprovalNotice
+            hostId={hostId}
+            off={remoteApproval.off}
+            onRetry={remoteApproval.retry}
+          />
+        )}
         {problem && (
           <p role="alert" className="text-sm text-destructive">
             {problem}

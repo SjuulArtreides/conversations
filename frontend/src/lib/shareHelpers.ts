@@ -3,7 +3,11 @@ import {
   type KeyDirectoryUser,
   type PublishedBrowserKey,
 } from "./api";
-import { HostControlError } from "./hostControl";
+import {
+  HostControlError,
+  type AlreadyTrusted,
+  type RemoteApprovalOff,
+} from "./hostControl";
 import { LOCAL_HOST_ID, localRequest } from "./localHost";
 import type { AccessCredential } from "./privateChannel";
 
@@ -20,6 +24,48 @@ export function hostShareProblem(err: unknown): string {
     return "The host is offline. Try again once the host is running.";
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Set when the host refused because the signing passkey cannot approve browsers remotely. */
+export function remoteApprovalOffOf(err: unknown): RemoteApprovalOff | null {
+  return err instanceof HostControlError ? (err.remoteApprovalOff ?? null) : null;
+}
+
+/** Set when the host refused because the browser key is already trusted there. */
+export function alreadyTrustedOf(err: unknown): AlreadyTrusted | null {
+  return err instanceof HostControlError ? (err.alreadyTrusted ?? null) : null;
+}
+
+/**
+ * What to do when the host says a key is already trusted. A label that names a
+ * different email never counts as this person (a lying key directory must not
+ * alias one person's key onto another), so only a matching label is acted on.
+ */
+export function classifyAlreadyTrusted(
+  email: string,
+  existing: AlreadyTrusted,
+): "mismatch" | "has_access" | "offer" | "limited" | "info" {
+  if (credentialEmail(existing.label) !== email.trim().toLowerCase()) {
+    return "mismatch";
+  }
+  if (existing.hasGrants) return "has_access";
+  if (existing.kind !== "agent") return "info";
+  return existing.canAdd ? "offer" : "limited";
+}
+
+/** Why access cannot be added to a key the host approved for less. */
+export function alreadyTrustedLimit(email: string): string {
+  return `${email}'s browser was approved for less access on your host (for example read-only). Remove them in Host access, then share again to give them typing access.`;
+}
+
+export function alreadyTrustedMismatch(email: string, label: string): string {
+  return `Warning: the key directory returned a key already trusted under ${label}. Verify the 6-word code directly with ${email} before trusting. To re-trust it as ${email}, remove it from Host access first.`;
+}
+
+/** The one local command that turns remote approvals on for a passkey. */
+export function allowRemoteApprovalCommand(credId: string): string {
+  const separator = credId.startsWith("-") ? "-- " : "";
+  return `conversations passkey allow-remote-approval ${separator}${credId}`;
 }
 
 /** Extract the normalized email from an agent credential label (`alice@x.com` or `alice@x.com: Chrome`). */

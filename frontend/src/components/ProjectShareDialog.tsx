@@ -1,7 +1,11 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { KeyDirectoryUser, PublishedBrowserKey } from "@/lib/api";
-import { hostControl, HostControlError } from "@/lib/hostControl";
+import {
+  hostControl,
+  HostControlError,
+  type RemoteApprovalOff,
+} from "@/lib/hostControl";
 import type { AccessCredential } from "@/lib/privateChannel";
 import { useAuth } from "@/lib/useAuth";
 import { usePairedHosts } from "@/lib/hostPairing";
@@ -19,7 +23,12 @@ import {
   hostShareProblem,
   newestEd25519Keys,
   newestEs256Keys,
+  alreadyTrustedLimit,
+  alreadyTrustedMismatch,
+  alreadyTrustedOf,
+  classifyAlreadyTrusted,
   projectGrantScope,
+  remoteApprovalOffOf,
   SHARE_EMAIL_RE,
   type ShareAccessLevel,
 } from "@/lib/shareHelpers";
@@ -32,6 +41,8 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
+import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
 import { Input } from "./ui/input";
 
 interface ProjectShareDialogProps {
@@ -101,6 +112,18 @@ export function ProjectShareDialog({
   >({});
   const [linkCopied, setLinkCopied] = React.useState(false);
   const [problem, setProblem] = React.useState<string | null>(null);
+  const [alreadyTrusted, setAlreadyTrusted] = React.useState<{
+    email: string;
+    kid: string;
+    label: string;
+    level: ShareAccessLevel;
+    canGive: boolean;
+    limited: boolean;
+  } | null>(null);
+  const [remoteApproval, setRemoteApproval] = React.useState<{
+    off: RemoteApprovalOff;
+    retry: () => void;
+  } | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
   const dialogGen = React.useRef(0);
@@ -210,6 +233,8 @@ export function ProjectShareDialog({
     setUpdatingKid(null);
     setTrustAnotherFor({});
     setLinkCopied(false);
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
   }, [open, hostId, projectId]);
 
   React.useEffect(() => {
@@ -482,7 +507,12 @@ export function ProjectShareDialog({
   ) => {
     setProblem(null);
     setNotice(null);
+    setRemoteApproval(null);
+    setAlreadyTrusted(null);
     setTrustingEmail(email);
+    // A refusal or success that lands after the dialog moved to another
+    // project or host must not touch the new one.
+    const gen = dialogGen.current;
     try {
       const isMachineAgent = key.alg === "ed25519";
       const label = buildTrustLabel(email, key.label, existingAgentLabels);
@@ -501,6 +531,7 @@ export function ProjectShareDialog({
         compared: true,
       });
       await refreshAccess();
+      if (dialogGen.current !== gen) return;
       removeDraftPerson(email);
       setNotice(
         isMachineAgent
@@ -508,9 +539,43 @@ export function ProjectShareDialog({
           : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
       );
     } catch (err) {
-      setProblem(hostShareProblem(err));
+      if (dialogGen.current !== gen) return;
+      const existing = alreadyTrustedOf(err);
+      const off = remoteApprovalOffOf(err);
+      if (existing) {
+        const effective: ShareAccessLevel =
+          key.alg === "ed25519" ? "read" : level;
+        // Show the person under "People with project access" if they are there.
+        await refreshAccess().catch(() => undefined);
+        if (dialogGen.current !== gen) return;
+        const outcome = classifyAlreadyTrusted(email, existing);
+        if (outcome === "has_access") {
+          removeDraftPerson(email);
+          setNotice(
+            `${email} already has access to this project (${effective === "write" ? "can type" : "private read"}).`,
+          );
+        } else if (outcome === "mismatch") {
+          setProblem(alreadyTrustedMismatch(email, existing.label));
+        } else {
+          setAlreadyTrusted({
+            email,
+            kid: key.kid,
+            label: existing.label,
+            level: effective,
+            canGive: outcome === "offer",
+            limited: outcome === "limited",
+          });
+        }
+      } else if (off) {
+        setRemoteApproval({
+          off,
+          retry: () => void trustAndAllow(email, key, level),
+        });
+      } else {
+        setProblem(hostShareProblem(err));
+      }
     } finally {
-      setTrustingEmail(null);
+      if (dialogGen.current === gen) setTrustingEmail(null);
     }
   };
 
@@ -1210,6 +1275,38 @@ export function ProjectShareDialog({
           ) : null}
 
           {notice && <p className="text-xs text-muted-foreground">{notice}</p>}
+          {alreadyTrusted && (
+            <AlreadyTrustedNotice
+              email={alreadyTrusted.email}
+              label={alreadyTrusted.label}
+              noun="project"
+              busy={updatingKid === alreadyTrusted.kid}
+              limit={
+                alreadyTrusted.limited
+                  ? alreadyTrustedLimit(alreadyTrusted.email)
+                  : undefined
+              }
+              onGive={
+                alreadyTrusted.canGive
+                  ? () => {
+                      const pending = alreadyTrusted;
+                      void grantProjectAccess(
+                        pending.kid,
+                        pending.level,
+                        pending.email,
+                      ).then(() => setAlreadyTrusted(null));
+                    }
+                  : undefined
+              }
+            />
+          )}
+          {remoteApproval && (
+            <RemoteApprovalNotice
+              hostId={hostId}
+              off={remoteApproval.off}
+              onRetry={remoteApproval.retry}
+            />
+          )}
           {problem && (
             <p role="alert" className="text-xs text-destructive">
               {problem}

@@ -14,6 +14,8 @@ const GRANTS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub(super) struct DeviceId {
     cred_id: String,
+    #[serde(default)]
+    remote_approval: bool,
 }
 
 fn failure(err: anyhow::Error) -> Response {
@@ -89,6 +91,7 @@ pub(in crate::commands::local_host) fn decide_device(
     dir: &Path,
     id: &str,
     approve: bool,
+    remote_approval: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         id.len() == 43
@@ -109,7 +112,7 @@ pub(in crate::commands::local_host) fn decide_device(
         "No matching pending device."
     );
     if approve {
-        passkey::approve(&mut store, id, authz::store::now_secs())?;
+        passkey::approve(&mut store, id, authz::store::now_secs(), remote_approval)?;
     } else {
         let conn = authz::store::open_private(dir, "authz.db")?;
         let changed = conn.execute(
@@ -121,9 +124,16 @@ pub(in crate::commands::local_host) fn decide_device(
     Ok(())
 }
 
-async fn decide(state: Arc<WebState>, id: String, approve: bool) -> Response {
+async fn decide(
+    state: Arc<WebState>,
+    id: String,
+    approve: bool,
+    remote_approval: bool,
+) -> Response {
     let dir = state.dir.clone();
-    match tokio::task::spawn_blocking(move || decide_device(&dir, &id, approve)).await {
+    match tokio::task::spawn_blocking(move || decide_device(&dir, &id, approve, remote_approval))
+        .await
+    {
         Ok(Ok(())) => Json(json!({"ok":true})).into_response(),
         Ok(Err(err)) => failure(err),
         Err(_) => error(
@@ -136,13 +146,13 @@ pub(super) async fn approve(
     State(state): State<Arc<WebState>>,
     Json(body): Json<DeviceId>,
 ) -> Response {
-    decide(state, body.cred_id, true).await
+    decide(state, body.cred_id, true, body.remote_approval).await
 }
 pub(super) async fn reject(
     State(state): State<Arc<WebState>>,
     Json(body): Json<DeviceId>,
 ) -> Response {
-    decide(state, body.cred_id, false).await
+    decide(state, body.cred_id, false, false).await
 }
 
 #[cfg(test)]
