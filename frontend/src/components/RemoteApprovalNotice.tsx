@@ -21,18 +21,17 @@ export function RemoteApprovalNotice({
   off: RemoteApprovalOff;
   onRetry: () => void;
 }) {
-  const command = allowRemoteApprovalCommand(off.credId);
-  const [copied, setCopied] = React.useState(false);
+  const [copiedId, setCopiedId] = React.useState<string | null>(null);
   const [opening, setOpening] = React.useState(false);
   const [openMessage, setOpenMessage] = React.useState<string | null>(null);
   const [openFailed, setOpenFailed] = React.useState(false);
 
-  const copy = async () => {
+  const copy = async (credId: string) => {
     try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
+      await navigator.clipboard.writeText(allowRemoteApprovalCommand(credId));
+      setCopiedId(credId);
     } catch {
-      setCopied(false);
+      setCopiedId(null);
     }
   };
   const openHostAccess = async () => {
@@ -40,7 +39,7 @@ export function RemoteApprovalNotice({
     setOpenMessage(null);
     setOpenFailed(false);
     try {
-      const state = await hostControl.openHostAccess(hostId, off.credId);
+      const state = await hostControl.openHostAccess(hostId, off.noPasskey ? undefined : off.credId);
       setOpenMessage(
         state === "opened"
           ? "Check the laptop running this host: a Host access tab just opened."
@@ -72,19 +71,47 @@ export function RemoteApprovalNotice({
       role="alert"
       className="space-y-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs"
     >
-      <p className="font-medium text-destructive">
-        Your passkey '{off.label}' can't approve browsers remotely yet.
-      </p>
-      <p className="text-muted-foreground">
-        On the laptop running this host, run this command, then try again:
-      </p>
-      <code className="block break-all rounded bg-muted px-2 py-1.5 select-all">
-        {command}
-      </code>
+      {off.noPasskey ? (
+        <>
+          <p className="font-medium text-destructive">
+            No passkey on this host can approve browsers from other machines yet.
+          </p>
+          <p className="text-muted-foreground">
+            On the laptop running this host, open Host access and choose Add a
+            device to add a passkey. New passkeys can approve remotely by
+            default.
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="font-medium text-destructive">
+            Your passkey '{off.label}' can't approve browsers remotely yet.
+          </p>
+          <p className="text-muted-foreground">
+            On the laptop running this host, run this command, then try again:
+          </p>
+          <code className="block break-all rounded bg-muted px-2 py-1.5 select-all">
+            {allowRemoteApprovalCommand(off.credId)}
+          </code>
+          {off.count && (
+            <p className="text-muted-foreground">
+              This host has {off.count} passkeys that can't approve yet.
+              Turning it on for this one is enough.
+            </p>
+          )}
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void copy(off.credId)}
+            >
+              {copiedId === off.credId ? "Command copied" : "Copy command"}
+            </Button>
+          </div>
+        </>
+      )}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" variant="outline" onClick={() => void copy()}>
-          {copied ? "Command copied" : "Copy command"}
-        </Button>
         <Button
           type="button"
           size="sm"

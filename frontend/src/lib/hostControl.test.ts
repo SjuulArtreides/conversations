@@ -1307,6 +1307,40 @@ describe("signed GitHub operations", () => {
     });
   });
 
+  it("reads the several-passkey and no-passkey refusals", async () => {
+    await pair();
+    await unlocked();
+    const a = "A".repeat(43);
+    const trust = () =>
+      hostControl.trustPublishedBrowser(host.id, {
+        kid: "k",
+        public_key: "p",
+        label: "l",
+        grants: ["history.read"],
+        compared: true,
+      });
+    replies.push(
+      (request) =>
+        resultFor(
+          request,
+          "refused",
+          `remote_approval_off ${JSON.stringify({
+            label: "New",
+            cred_id: a,
+            count: 2,
+          })}`,
+        ),
+      (request) => resultFor(request, "refused", "no_approver_passkey {}"),
+    );
+    await expect(trust()).rejects.toMatchObject({
+      remoteApprovalOff: { label: "New", credId: a, count: 2 },
+    });
+    await expect(trust()).rejects.toMatchObject({
+      message: "No passkey on this host can approve browsers from other machines yet.",
+      remoteApprovalOff: { noPasskey: true },
+    });
+  });
+
   it("asks the host to open Host access and reports only the outcome", async () => {
     await pair();
     await unlocked();

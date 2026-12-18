@@ -203,6 +203,29 @@ describe("ProjectShareDialog", () => {
       );
     });
 
+    it("explains a host with no approver passkey and offers no command", async () => {
+      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
+        new HostControlError(
+          "No passkey on this host can approve browsers from other machines yet.",
+          "refused",
+          { label: "", credId: "", noPasskey: true },
+        ),
+      );
+      await openTrust();
+
+      expect(
+        await screen.findByText(
+          "No passkey on this host can approve browsers from other machines yet.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/choose Add a\s+device to add a passkey/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Copy command" })).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Open Host access on my laptop" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    });
+
     it("asks the host to open Host access on the laptop", async () => {
       vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
         new HostControlError("refused", "refused", {

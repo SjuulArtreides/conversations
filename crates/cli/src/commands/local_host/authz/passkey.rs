@@ -721,6 +721,31 @@ fn allow_remote_approval(store: &mut Store, cred_id: &str) -> Result<PasskeyResp
 /// with the passkey's `label` and `cred_id`.
 pub const REMOTE_APPROVAL_OFF: &str = "remote_approval_off";
 
+/// Fixed prefix (detail `{}`) of the refusal for a host with no approved owner
+/// passkey at all, so nothing can approve a browser from another machine.
+pub const NO_APPROVER_PASSKEY: &str = "no_approver_passkey";
+
+/// A signed answer's detail may not exceed this many characters (the host
+/// refuses to sign longer ones and the browser rejects them).
+const MAX_SIGNED_DETAIL: usize = 160;
+
+/// `prefix` and the JSON from `build(label)`, with the label shortened until the
+/// whole detail fits the signed-answer limit.
+pub fn coded_detail(
+    prefix: &str,
+    label: &str,
+    build: impl Fn(&str) -> serde_json::Value,
+) -> String {
+    let mut label: String = label.to_owned();
+    loop {
+        let detail = format!("{prefix} {}", build(&label));
+        if detail.chars().count() <= MAX_SIGNED_DETAIL || label.is_empty() {
+            return detail;
+        }
+        label.pop();
+    }
+}
+
 /// Fixed prefix of the refusal detail for a key that is already trusted here;
 /// the rest is JSON with its `label`, `kind`, whether it already holds the
 /// requested access (`has_grants`) and whether that access fits its approved
@@ -760,12 +785,11 @@ pub fn already_trusted_detail(
         )?
         .is_ok();
     }
-    Ok(Some(format!(
-        "{ALREADY_TRUSTED} {}",
+    Ok(Some(coded_detail(ALREADY_TRUSTED, &label, |label| {
         serde_json::json!({
             "label": label, "kind": kind, "has_grants": has_grants, "can_add": can_add
         })
-    )))
+    })))
 }
 
 /// Refuse when `kid` is already an active credential. Never changes anything.
@@ -788,6 +812,9 @@ pub(super) fn remote_approval_refusal(
     use super::envelope::Operation;
     use super::store::current_grant;
 
+    if let (Operation::BrowserTrustStart(_), None) = (&op.op, &op.dlg) {
+        return direct_remote_approval_refusal(store, op);
+    }
     let (Operation::BrowserTrustStart(_) | Operation::BrowserTrustFinish { .. }, Some(dlg)) =
         (&op.op, &op.dlg)
     else {
@@ -822,9 +849,55 @@ pub(super) fn remote_approval_refusal(
         params![parent],
         |r| r.get(0),
     )?;
-    Ok(Some(format!(
-        "{REMOTE_APPROVAL_OFF} {}",
-        serde_json::json!({ "label": label, "cred_id": parent })
+    Ok(Some(coded_detail(
+        REMOTE_APPROVAL_OFF,
+        &label,
+        |label| serde_json::json!({ "label": label, "cred_id": parent }),
+    )))
+}
+
+/// A browser key approved directly on this host (no delegation) starts a trust
+/// ceremony that some approved owner passkey must sign. When none can, say so
+/// before any ceremony: no passkey at all, or the newest passkey to fix and how
+/// many there are. Only for a
+/// signer that holds the authority for the operation, so nothing about the
+/// host's passkeys is shown to anyone else.
+fn direct_remote_approval_refusal(
+    store: &Store,
+    op: &super::envelope::Verified,
+) -> Result<Option<String>> {
+    use super::envelope::Cap;
+    use super::store::current_grant;
+
+    for cap in [Cap::PasskeyManage, Cap::BrowserTrust] {
+        if current_grant(&store.conn, &op.kid, cap, None, false, None)?.is_err() {
+            return Ok(None);
+        }
+    }
+    let mut statement = store.conn.prepare(
+        "SELECT cred_id, label FROM credentials
+         WHERE auth = 'passkey' AND kind = 'owner' AND revoked_at IS NULL
+         ORDER BY approved_at DESC, rowid DESC",
+    )?;
+    let passkeys: Vec<(String, String)> = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    if passkeys.is_empty() {
+        return Ok(Some(format!("{NO_APPROVER_PASSKEY} {{}}")));
+    }
+    for (cred_id, _) in &passkeys {
+        if current_grant(&store.conn, cred_id, Cap::BrowserTrust, None, true, None)?.is_ok() {
+            return Ok(None);
+        }
+    }
+    // The newest passkey to fix; `count` says how many there are (any one is enough).
+    // The full list would not fit the signed-answer size limit.
+    let (cred_id, label) = &passkeys[0];
+    let count = passkeys.len();
+    Ok(Some(coded_detail(
+        REMOTE_APPROVAL_OFF,
+        label,
+        |label| serde_json::json!({ "label": label, "cred_id": cred_id, "count": count }),
     )))
 }
 

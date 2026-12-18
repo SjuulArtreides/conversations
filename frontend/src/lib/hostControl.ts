@@ -75,6 +75,9 @@ const STALE_DELEGATION =
 /** Detail the host sends when the signing passkey cannot approve browsers remotely. */
 const REMOTE_APPROVAL_OFF = /^remote_approval_off (\{[\s\S]*\})$/;
 
+/** Detail the host sends when it has no approved owner passkey at all. */
+const NO_APPROVER_PASSKEY = /^no_approver_passkey \{\s*\}$/;
+
 /** Detail the host sends when the key being trusted is already trusted there. */
 const ALREADY_TRUSTED = /^already_trusted (\{[\s\S]*\})$/;
 
@@ -116,19 +119,37 @@ function alreadyTrusted(detail: string): AlreadyTrusted | null {
 }
 
 export interface RemoteApprovalOff {
+  /** The passkey to fix (the newest one when there are several). */
   label: string;
   credId: string;
+  /** How many owner passkeys this host has that cannot approve yet; one is enough. */
+  count?: number;
+  /** The host has no approved owner passkey at all; there is nothing to fix. */
+  noPasskey?: boolean;
 }
 
 function remoteApprovalOff(detail: string): RemoteApprovalOff | null {
+  if (NO_APPROVER_PASSKEY.test(detail)) {
+    return { label: "", credId: "", noPasskey: true };
+  }
   const match = REMOTE_APPROVAL_OFF.exec(detail);
   if (!match) return null;
   try {
-    const named = JSON.parse(match[1]) as { label?: unknown; cred_id?: unknown };
+    const named = JSON.parse(match[1]) as {
+      label?: unknown;
+      cred_id?: unknown;
+      count?: unknown;
+    };
     if (typeof named.label !== "string" || typeof named.cred_id !== "string") {
       return null;
     }
-    return { label: named.label, credId: named.cred_id };
+    return {
+      label: named.label,
+      credId: named.cred_id,
+      ...(typeof named.count === "number" && named.count > 1
+        ? { count: named.count }
+        : {}),
+    };
   } catch {
     return null;
   }
@@ -514,7 +535,9 @@ async function outcomeOf(
     const off = remoteApprovalOff(detail);
     if (off) {
       throw new HostControlError(
-        `Your passkey '${off.label}' can't approve browsers remotely yet.`,
+        off.noPasskey
+          ? "No passkey on this host can approve browsers from other machines yet."
+          : `Your passkey '${off.label}' can't approve browsers remotely yet.`,
         "refused",
         off,
       );

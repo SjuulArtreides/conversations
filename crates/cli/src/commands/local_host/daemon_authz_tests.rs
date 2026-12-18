@@ -2601,6 +2601,118 @@ mod passkey {
     }
 
     #[test]
+    fn coded_refusals_shorten_a_long_label_to_fit_the_signed_answer_limit() {
+        let id = "A".repeat(43);
+        let label = "é".repeat(64);
+        let detail = authz::passkey::coded_detail(
+            "remote_approval_off",
+            &label,
+            |label| json!({ "label": label, "cred_id": id, "count": 12 }),
+        );
+        assert!(detail.chars().count() <= 160, "{detail}");
+        let named: Value =
+            serde_json::from_str(detail.strip_prefix("remote_approval_off ").unwrap()).unwrap();
+        assert_eq!(named["cred_id"], json!(id));
+        assert!(label.starts_with(named["label"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn a_directly_approved_browser_key_is_told_why_no_passkey_can_approve_remotely() {
+        let name =
+            "passkey::a_directly_approved_browser_key_is_told_why_no_passkey_can_approve_remotely";
+        if !isolated(name) {
+            return;
+        }
+        use super::authz::envelope::{key_id, test_signing::Signer, Cap};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use conversations_core::host_relay::OpStatus;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path());
+        rt().block_on(async {
+            // A browser key approved right on this host: no delegation, every permission.
+            let signer = Signer::new();
+            let (_, host_id) = authz::enroll_from_cli(
+                dir.path(),
+                "owner",
+                "ed25519",
+                &STANDARD.encode(&signer.public),
+                "Owner browser",
+                &[
+                    "passkey.manage".into(),
+                    "browser_trust.manage".into(),
+                    "history.read".into(),
+                ],
+            )
+            .unwrap();
+            let host = fixture.host(ORIGIN.to_owned());
+            let rng = ring::rand::SystemRandom::new();
+            let pair =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pair.as_ref(), &rng)
+                    .unwrap();
+            let public = pair.public_key().as_ref();
+            let request = json!({
+                "kid": key_id(public), "public_key": STANDARD.encode(public),
+                "label": "Recipient", "grants": ["history.read"], "compared": true,
+            });
+            let start = |counter: u32| {
+                let now = now_secs();
+                signer.sign_bytes(
+                    signer
+                        .op_payload(
+                            &host_id,
+                            "browser_trust.start",
+                            "host",
+                            &request.to_string(),
+                            &format!("{counter:032x}"),
+                            now,
+                            now + 60,
+                        )
+                        .as_bytes(),
+                )
+            };
+
+            // No approved owner passkey at all.
+            let (status, detail) = execute_signed(&host, start(1)).await;
+            assert_eq!(
+                (status, detail.as_deref()),
+                (OpStatus::Refused, Some("no_approver_passkey {}"))
+            );
+
+            // Two owner passkeys, neither able to approve remotely: the newest is named
+            // and the count says there are two.
+            let mut one = SoftPasskey::new(true);
+            let older = approved_with(&fixture, &mut one, "owner", &["history.read"], false).await;
+            let mut two = SoftPasskey::new(true);
+            let newer = approved_with(&fixture, &mut two, "owner", &["history.read"], false).await;
+            let (status, detail) = execute_signed(&host, start(2)).await;
+            assert_eq!(status, OpStatus::Refused, "{detail:?}");
+            let detail = detail.unwrap();
+            let named: Value =
+                serde_json::from_str(detail.strip_prefix("remote_approval_off ").unwrap()).unwrap();
+            assert_eq!(named["cred_id"], json!(newer));
+            assert_eq!(named["label"], json!("laptop"));
+            assert_eq!(named["count"], json!(2));
+            assert!(detail.chars().count() <= 160, "too long to sign: {detail}");
+
+            // Once one passkey can approve, the ceremony is no longer refused up front.
+            Store::open(dir.path())
+                .unwrap()
+                .grant_owner_only_caps(&older, &[Cap::PasskeyManage, Cap::BrowserTrust])
+                .unwrap();
+            let (_, detail) = execute_signed(&host, start(3)).await;
+            let detail = detail.unwrap_or_default();
+            assert!(
+                !detail.starts_with("remote_approval_off") && !detail.starts_with("no_approver"),
+                "{detail}"
+            );
+        });
+    }
+
+    #[test]
     fn browser_trust_refusal_names_the_passkey_until_remote_approval_is_turned_on() {
         let name =
             "passkey::browser_trust_refusal_names_the_passkey_until_remote_approval_is_turned_on";

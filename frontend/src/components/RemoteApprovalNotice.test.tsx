@@ -43,6 +43,44 @@ describe("RemoteApprovalNotice", () => {
     );
   });
 
+  it("names the newest passkey and says one is enough when several cannot approve", () => {
+    render(
+      <RemoteApprovalNotice
+        hostId="host-1"
+        off={{ label: "New laptop", credId: ID, count: 2 }}
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Your passkey 'New laptop' can't approve browsers remotely yet."),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/This host has 2 passkeys that can't approve yet/)).toBeInTheDocument();
+    expect(
+      screen.getByText(`conversations passkey allow-remote-approval ${ID}`),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Copy command" })).toHaveLength(1);
+  });
+
+  it("explains a host with no approver passkey, without a command to copy", async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(hostControl, "openHostAccess").mockResolvedValue("opened");
+    render(
+      <RemoteApprovalNotice
+        hostId="host-1"
+        off={{ label: "", credId: "", noPasskey: true }}
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("No passkey on this host can approve browsers from other machines yet."),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/choose Add a\s+device to add a passkey/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy command" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Open Host access on my laptop" }));
+    expect(open).toHaveBeenCalledWith("host-1", undefined);
+  });
+
   it("guards a passkey id that starts with a dash", () => {
     render(
       <RemoteApprovalNotice
