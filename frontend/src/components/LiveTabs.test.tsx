@@ -1777,6 +1777,117 @@ describe("PrivateSessionTabs project tab groups", () => {
     vi.restoreAllMocks();
   });
 
+  it("starts a session on the right-clicked project's host and opens it in fullscreen", async () => {
+    navigate.mockClear();
+    vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
+    vi.spyOn(api, "getUserSettings").mockResolvedValue({
+      container_paths: [],
+      default_agent: "opencode",
+    });
+    const launch = vi.spyOn(hostControl, "startSession").mockResolvedValue({
+      delivered: true,
+      sessionId: "new-session",
+    });
+    vi.spyOn(hostControl, "privateRead").mockResolvedValue([
+      groupedSessions[1],
+      { ...groupedSessions[1], id: "new-session", project_id: null },
+    ]);
+    const assign = vi.spyOn(privateProjects, "assign").mockResolvedValue({
+      project_id: "proj-beta",
+    });
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[2]]}
+        hostId="host-a"
+        currentId="s-alpha-1"
+        otherHosts={[
+          { hostId: "host-b", label: "Coder", sessions: [groupedSessions[1]] },
+        ]}
+        orientation="vertical"
+      />,
+      { route: "/private/s-alpha-1?fullscreen=1&host=host-a" },
+    );
+
+    const header = await screen.findByRole("button", {
+      name: "Collapse Beta Rollout group",
+    });
+    header.focus();
+    fireEvent.keyDown(header, { key: "F10", shiftKey: true });
+    expect(
+      await screen.findByRole("menuitem", { name: "New session in project" }),
+    ).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    fireEvent.contextMenu(header, { clientX: 10, clientY: 10 });
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "New session in project" }),
+    );
+
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith(
+        "/private/new-session?host=host-b&fullscreen=1",
+        { state: { fitNewSession: "new-session" } },
+      ),
+    );
+    expect(launch).toHaveBeenCalledExactlyOnceWith(
+      "opencode",
+      undefined,
+      "host-b",
+    );
+    expect(assign).toHaveBeenCalledExactlyOnceWith(
+      "host-b",
+      "new-session",
+      "proj-beta",
+    );
+  });
+
+  it("shows live shared projects from another host without offering a session launch there", async () => {
+    const guest = "g".repeat(43);
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([{ id: guest, key: "k", label: "Colleague", addedAt: 1 }]),
+    );
+    const read = vi.spyOn(hostControl, "privateRead").mockImplementation(
+      async (hostId) =>
+        (hostId === guest ? [groupedSessions[1]] : []) as never,
+    );
+    const listShared = vi
+      .spyOn(privateProjects, "listShared")
+      .mockResolvedValue([sampleProjects[0]]);
+    try {
+      renderWithProviders(
+        <AllHostSessionTabs
+          sessions={[groupedSessions[0]]}
+          hostId="host-a"
+          currentId="s-ungrouped"
+          orientation="vertical"
+        />,
+      );
+      const project = await screen.findByTestId("tab-group-proj-beta");
+      expect(read).toHaveBeenCalledWith(guest, expect.any(Function), {
+        allowUnlock: false,
+      });
+      expect(listShared).toHaveBeenCalledWith(guest);
+      expect(
+        within(project).getByRole("tab", { name: /RisingWave check/ }),
+      ).toBeVisible();
+      expect(
+        within(project).getByRole("link", { name: "Open project Beta Rollout" }),
+      ).toHaveAttribute("href", `/shared/project/proj-beta?host=${guest}`);
+      fireEvent.contextMenu(
+        within(project).getByRole("button", {
+          name: "Collapse Beta Rollout group",
+        }),
+      );
+      expect(
+        screen.queryByRole("menuitem", { name: "New session in project" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      localStorage.removeItem("conversations.shared-hosts");
+    }
+  });
+
   it("renders project groups first (sorted) with Ungrouped below, links to project overview, and persists group collapse in vertical rail", async () => {
     const listSpy = vi
       .spyOn(privateProjects, "list")
