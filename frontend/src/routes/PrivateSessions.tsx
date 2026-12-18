@@ -12,7 +12,8 @@ import {
   NO_PROJECT_FILTER,
 } from "@/components/ConversationsProjectFilter";
 import { ProjectDot } from "@/components/ProjectColorPicker";
-import { privateProjects } from "@/lib/privateProjects";
+import { projectListQuery, privateProjects } from "@/lib/privateProjects";
+import { useIsGuestHost } from "@/lib/sharedHosts";
 import { projectColorSpec } from "@/lib/projectColors";
 import { cn } from "@/lib/utils";
 import { type SortOrder } from "@/components/SortControl";
@@ -512,9 +513,9 @@ function PrivateSessionContent({
     retry: false,
   });
   const entryProjectId = entry?.project_id ?? null;
+  const guestHost = useIsGuestHost()(hostId ?? "");
   const entryProjectsQuery = useQuery({
-    queryKey: ["private", hostId, "projects"],
-    queryFn: () => privateProjects.list(hostId!),
+    ...projectListQuery(hostId ?? "", guestHost),
     enabled: Boolean(hostId && entryProjectId),
     staleTime: 60_000,
     retry: false,
@@ -783,7 +784,11 @@ function PrivateSessionContent({
           </h1>
           {hostId && entryProject && (
             <Link
-              to={`/projects/private/${encodeURIComponent(hostId)}/${encodeURIComponent(entryProject.id)}`}
+              to={
+                guestHost
+                  ? `/shared/project/${encodeURIComponent(entryProject.id)}?host=${encodeURIComponent(hostId)}`
+                  : `/projects/private/${encodeURIComponent(hostId)}/${encodeURIComponent(entryProject.id)}`
+              }
               data-testid="session-project-pill"
               title={`Open project ${entryProject.name}`}
               className={cn(

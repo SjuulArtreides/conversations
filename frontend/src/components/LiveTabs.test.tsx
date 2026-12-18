@@ -1976,6 +1976,210 @@ describe("PrivateSessionTabs project tab groups", () => {
     expect(assignSpy).not.toHaveBeenCalled();
   });
 
+  it("groups a colleague host's granted project through the guest-readable list", async () => {
+    const guestHost = "G".repeat(43);
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([
+        { id: guestHost, key: "k", label: "Colleague", addedAt: 1 },
+      ]),
+    );
+    const ownerList = vi
+      .spyOn(privateProjects, "list")
+      .mockRejectedValue(new Error("refused"));
+    const sharedList = vi
+      .spyOn(privateProjects, "listShared")
+      .mockResolvedValue([sampleProjects[1]]);
+
+    renderWithProviders(
+      <PrivateSessionTabs
+        sessions={[groupedSessions[2]]}
+        hostId={guestHost}
+        currentId="s-alpha-1"
+        orientation="vertical"
+        side="right"
+      />,
+    );
+
+    expect(await screen.findByTestId("tab-group-proj-alpha")).toBeVisible();
+    expect(sharedList).toHaveBeenCalledWith(guestHost);
+    expect(ownerList).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("link", { name: "Open project Alpha UI" }),
+    ).toHaveAttribute(
+      "href",
+      `/shared/project/proj-alpha?host=${guestHost}`,
+    );
+    localStorage.removeItem("conversations.shared-hosts");
+  });
+
+  it("keeps guest tabs reorderable but offers no project reassignment by drag", async () => {
+    const guestHost = "H".repeat(43);
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([
+        { id: guestHost, key: "k", label: "Colleague", addedAt: 1 },
+      ]),
+    );
+    try {
+      vi.spyOn(privateProjects, "listShared").mockResolvedValue(
+        sampleProjects,
+      );
+      const assignSpy = vi
+        .spyOn(privateProjects, "assign")
+        .mockResolvedValue({ project_id: "proj-alpha" });
+
+      renderWithProviders(
+        <PrivateSessionTabs
+          sessions={groupedSessions}
+          hostId={guestHost}
+          currentId="s-alpha-1"
+          orientation="vertical"
+          side="right"
+        />,
+      );
+
+      const alphaGroup = await screen.findByTestId("tab-group-proj-alpha");
+      const betaGroup = screen.getByTestId("tab-group-proj-beta");
+      const tabNames = (group: HTMLElement) =>
+        within(group)
+          .getAllByRole("tab")
+          .map((el) => el.title.split("\n")[0]);
+      expect(tabNames(betaGroup)).toEqual(["RisingWave check", "ArgoCD rollout"]);
+
+      const rowOf = (name: RegExp) =>
+        screen.getByRole("tab", { name }).closest("[draggable]") as HTMLElement;
+      const checkRow = rowOf(/RisingWave check/i);
+      const argoRow = rowOf(/ArgoCD rollout/i);
+      expect(checkRow).toHaveAttribute("draggable", "true");
+      vi.spyOn(checkRow, "getBoundingClientRect").mockReturnValue({
+        top: 100,
+        bottom: 140,
+        height: 40,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      });
+
+      const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+      fireEvent.dragStart(argoRow, { dataTransfer });
+      fireEvent.dragOver(checkRow, { clientX: 50, clientY: 110 });
+      fireEvent.drop(checkRow, { clientX: 50, clientY: 110 });
+      fireEvent.dragEnd(argoRow);
+      await waitFor(() =>
+        expect(tabNames(screen.getByTestId("tab-group-proj-beta"))).toEqual([
+          "ArgoCD rollout",
+          "RisingWave check",
+        ]),
+      );
+
+      const alphaHeader = within(alphaGroup).getByRole("button", {
+        name: "Collapse Alpha UI group",
+      }).parentElement as HTMLElement;
+      fireEvent.dragStart(rowOf(/RisingWave check/i), { dataTransfer });
+      expect(screen.queryByTestId("tab-group-drop-ungroup")).toBeNull();
+      // fireEvent returns false when the handler called preventDefault (drop accepted).
+      expect(fireEvent.dragOver(alphaHeader)).toBe(true);
+      fireEvent.drop(alphaHeader);
+      fireEvent.dragEnd(rowOf(/RisingWave check/i));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(assignSpy).not.toHaveBeenCalled();
+
+      fireEvent.contextMenu(
+        screen.getByRole("tab", { name: /RisingWave check/i }),
+        { clientX: 10, clientY: 10 },
+      );
+      expect(
+        await screen.findByRole("menuitem", { name: "Rename session" }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Project" })).toBeNull();
+    } finally {
+      localStorage.removeItem("conversations.shared-hosts");
+    }
+  });
+
+  it("treats a host that is both paired and shared as an owner host", async () => {
+    const bothHost = "P".repeat(43);
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([
+        { id: bothHost, key: "k", label: "Colleague", addedAt: 1 },
+      ]),
+    );
+    localStorage.setItem(
+      "conversations.hosts",
+      JSON.stringify({
+        hosts: [{ id: bothHost, label: "Mine" }],
+        active: bothHost,
+      }),
+    );
+    try {
+      const ownerList = vi
+        .spyOn(privateProjects, "list")
+        .mockResolvedValue([sampleProjects[1]]);
+      const sharedList = vi
+        .spyOn(privateProjects, "listShared")
+        .mockRejectedValue(new Error("must not be called"));
+
+      renderWithProviders(
+        <PrivateSessionTabs
+          sessions={[groupedSessions[2]]}
+          hostId={bothHost}
+          currentId="s-alpha-1"
+          orientation="vertical"
+          side="right"
+        />,
+      );
+
+      expect(await screen.findByTestId("tab-group-proj-alpha")).toBeVisible();
+      expect(ownerList).toHaveBeenCalledWith(bothHost);
+      expect(sharedList).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("link", { name: "Open project Alpha UI" }),
+      ).toHaveAttribute(
+        "href",
+        `/projects/private/${bothHost}/proj-alpha`,
+      );
+    } finally {
+      localStorage.removeItem("conversations.shared-hosts");
+      localStorage.removeItem("conversations.hosts");
+    }
+  });
+
+  it("keeps ?host= when switching between tabs on a guest host with no paired hosts", async () => {
+    const guestHost = "J".repeat(43);
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([
+        { id: guestHost, key: "k", label: "Colleague", addedAt: 1 },
+      ]),
+    );
+    navigate.mockClear();
+    try {
+      vi.spyOn(privateProjects, "listShared").mockResolvedValue([]);
+      renderWithProviders(
+        <PrivateSessionTabs
+          sessions={[groupedSessions[0], groupedSessions[2]]}
+          hostId={guestHost}
+          currentId="s-alpha-1"
+          orientation="vertical"
+          side="right"
+        />,
+      );
+      await userEvent.click(screen.getByRole("tab", { name: /Ad-hoc notes/i }));
+      expect(navigate).toHaveBeenLastCalledWith(
+        `/private/s-ungrouped?host=${guestHost}`,
+      );
+    } finally {
+      localStorage.removeItem("conversations.shared-hosts");
+    }
+  });
+
   it("renders compact Chrome-style collapsible project pills in horizontal mode", async () => {
     vi.spyOn(privateProjects, "list").mockResolvedValue(sampleProjects);
     const assignSpy = vi

@@ -19,6 +19,7 @@ import { useToast } from "./ui/toast";
 import { privateScope, usePendingCloses } from "@/lib/pendingClose";
 import { hostControl } from "@/lib/hostControl";
 import type { SessionEntry } from "@/lib/privateChannel";
+import { useIsGuestHost } from "@/lib/sharedHosts";
 
 /** Host authority stays in the transport; no server LiveSession is fabricated. */
 export function PrivateSessionActionsMenu({
@@ -40,6 +41,8 @@ export function PrivateSessionActionsMenu({
 }) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  // Moving a session between projects is owner-only on the host.
+  const canAssignProject = !useIsGuestHost()(hostId);
   const [dialog, setDialog] = React.useState<
     "rename" | "share" | "project" | "attention" | "migrate" | null
   >(null);
@@ -138,14 +141,14 @@ export function PrivateSessionActionsMenu({
         >
           Rename session
         </DropdownMenu.Item>
-        {
+        {canAssignProject && (
           <DropdownMenu.Item
             className={sessionMenuItemClass}
             onSelect={() => setDialog("project")}
           >
             Project
           </DropdownMenu.Item>
-        }
+        )}
         <DropdownMenu.Item
           className={sessionMenuItemClass}
           onSelect={() => setDialog("attention")}

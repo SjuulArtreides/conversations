@@ -10,7 +10,7 @@ import { LIVE_SESSIONS_QUERY_KEY } from "@/lib/useLiveSessions";
 import * as React from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
-import { privateProjects } from "@/lib/privateProjects";
+import { projectListQuery, privateProjects } from "@/lib/privateProjects";
 import { projectColorSpec } from "@/lib/projectColors";
 import {
   groupSessionTabs,
@@ -41,6 +41,7 @@ import {
   type SessionEntry,
 } from "@/lib/privateChannel";
 import { usePairedHosts } from "@/lib/hostPairing";
+import { useIsGuestHost } from "@/lib/sharedHosts";
 import { isLocalHost } from "@/lib/localHost";
 import { filterClosing } from "@/lib/pendingClose";
 import { useLiveSwitchHotkey } from "@/lib/useLiveSwitchHotkey";
@@ -197,6 +198,8 @@ interface SessionTabItem {
   hostLabel?: string;
   tabHost?: string;
   projectGroup?: TabProjectGroup | null;
+  /** Project membership is owner-only on the host: the tab can be reordered but not regrouped. */
+  projectLocked?: boolean;
   title?: string;
   context?: ReturnType<typeof sessionContext>;
   onContext?: (event: React.MouseEvent) => void;
@@ -351,7 +354,7 @@ function SessionTabs({
     if (!sourceId || !onAssignProject || assignProject.isPending) return false;
     if (isVertical && collapsed) return false;
     const source = sessions.find((s) => s.id === sourceId);
-    if (!source) return false;
+    if (!source || source.projectLocked) return false;
     if (
       targetGroup !== null &&
       source.tabHost &&
@@ -1642,10 +1645,10 @@ export function PrivateSessionTabs({
         .map((s) => s.tabHost),
     ),
   ).sort();
+  const isGuestHost = useIsGuestHost();
   const projectQueries = useQueries({
     queries: hostsNeedingProjects.map((projectHostId) => ({
-      queryKey: ["private", projectHostId, "projects"] as const,
-      queryFn: () => privateProjects.list(projectHostId),
+      ...projectListQuery(projectHostId, isGuestHost(projectHostId)),
       staleTime: 60_000,
       retry: false,
     })),
@@ -1670,7 +1673,9 @@ export function PrivateSessionTabs({
       projectId: project.id,
       name: project.name,
       color: project.color ?? null,
-      href: `/projects/private/${encodeURIComponent(session.tabHost)}/${encodeURIComponent(project.id)}`,
+      href: isGuestHost(session.tabHost)
+        ? `/shared/project/${encodeURIComponent(project.id)}?host=${encodeURIComponent(session.tabHost)}`
+        : `/projects/private/${encodeURIComponent(session.tabHost)}/${encodeURIComponent(project.id)}`,
       hostLabel: multiHost ? session.hostLabel : undefined,
     };
   };
@@ -1682,7 +1687,8 @@ export function PrivateSessionTabs({
     if (!entry) return;
     const params = new URLSearchParams();
     if (searchParams.get("fullscreen") === "1") params.set("fullscreen", "1");
-    if (hostLabel || otherHosts.length) params.set("host", entry.tabHost);
+    if (hostLabel || otherHosts.length || isGuestHost(entry.tabHost))
+      params.set("host", entry.tabHost);
     navigate(
       `/private/${encodeURIComponent(entry.nativeId)}${params.size ? `?${params}` : ""}`,
     );
@@ -1714,6 +1720,7 @@ export function PrivateSessionTabs({
               hostLabel: session.hostLabel,
               tabHost: session.tabHost,
               projectGroup,
+              projectLocked: isGuestHost(session.tabHost),
               agent: session.agent,
               cli_attached: true,
               readiness: session.readiness,
