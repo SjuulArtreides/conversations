@@ -75,6 +75,13 @@ import { localRequest, useLocalHost } from "@/lib/localHost";
 import { api } from "@/lib/api";
 import { useTerminalFileDrop } from "@/lib/useTerminalFileDrop";
 import { prCommentPreviewsKey } from "@/lib/prCommentCache";
+import {
+  copyPreview,
+  createOsc52Tracker,
+  decodeOsc52,
+  readClipboardGrant,
+  saveClipboardGrant,
+} from "@/lib/osc52";
 import type {
   AgentKind,
   FullscreenTabPosition,
@@ -191,6 +198,31 @@ const GRID_FIT_DEBOUNCE_MS = 120;
 // At most four automatic sends in any half-open one-second interval.
 const GRID_FIT_MIN_INTERVAL_MS = 250;
 let lastTerminalInteraction = 0;
+
+/**
+ * Put text a session copied on the clipboard. The program on the host already
+ * confirms its own copy; only report the browser refusing it.
+ */
+function writeHostCopy(
+  text: string,
+  toast: (message: string, variant?: "default" | "error") => void = () => {},
+) {
+  if (!navigator.clipboard?.writeText) {
+    toast(
+      "The session copied text, but this browser has no clipboard access.",
+      "error",
+    );
+    return;
+  }
+  navigator.clipboard
+    .writeText(text)
+    .catch(() =>
+      toast(
+        "The session copied text, but the browser blocked clipboard access.",
+        "error",
+      ),
+    );
+}
 
 function terminalForeground(): boolean {
   return document.visibilityState === "visible" && document.hasFocus();
@@ -1046,6 +1078,13 @@ export function LiveTerminal({
     (conn === "live" || conn === "connecting");
   const canWheelRef = React.useRef(false);
   canWheelRef.current = canCapture;
+  // Clipboard writes from the host (OSC 52) follow the same grant: a read-only
+  // viewer's clipboard is never set by someone else's session.
+  const canCopyFromHostRef = React.useRef(false);
+  canCopyFromHostRef.current = active && (viewerIsAuthor || viewerCanWrite);
+  // Text the session asked to copy before the viewer answered "may this
+  // session copy?". The latest request replaces an unanswered one.
+  const [pendingCopy, setPendingCopy] = React.useState<string | null>(null);
   // Dropping a file is itself explicit input, so keyboard capture is not needed,
   // but the viewer must be able to write and the session must be live.
   const dropBlockedReason = !active
@@ -1494,17 +1533,58 @@ export function LiveTerminal({
       terminalOperations.enqueue(operation);
     };
 
+    // A copy that began in replayed history can end in the first live frame;
+    // xterm then reports it during a live write. Track whether the replay
+    // stopped inside an OSC 52 and discard that one sequence.
+    const replayCopy = createOsc52Tracker();
+    let staleCopyOpen = false;
+
     const enqueueReset = () => {
       enqueueTerminalOperation((done) => {
         readingView.beforeWrite(() => {
           term.reset();
+          replayCopy.reset();
+          staleCopyOpen = false;
           dimsRef.current = null;
           done();
         });
       });
     };
 
-    const applyFrame = (cols: number, rows: number, bytes: Uint8Array) => {
+    // True only while xterm parses a frame that arrived live. Raw history
+    // replayed on mount still contains old OSC 52 copies; those must not
+    // overwrite the clipboard again. The operation queue runs one write at a
+    // time, so the flag covers exactly the bytes of that write.
+    let parsingLiveFrame = false;
+    const oscCopy = term.parser?.registerOscHandler?.(52, (data) => {
+      if (!parsingLiveFrame) return true;
+      if (staleCopyOpen) {
+        staleCopyOpen = false;
+        return true;
+      }
+      if (!canCopyFromHostRef.current || !terminalForeground()) {
+        return true;
+      }
+      const text = decodeOsc52(data);
+      if (text === null) return true;
+      // Any program in the session can send OSC 52, so the viewer decides once
+      // per session whether its copies reach this browser's clipboard.
+      const grant = readClipboardGrant(id);
+      if (grant === "block") return true;
+      if (grant === null) {
+        setPendingCopy(text);
+        return true;
+      }
+      writeHostCopy(text, toastRef.current);
+      return true;
+    });
+
+    const applyFrame = (
+      cols: number,
+      rows: number,
+      bytes: Uint8Array,
+      live: boolean,
+    ) => {
       terminalOperations.frame(
         { cols, rows, bytes },
         ({ cols, rows, bytes }, _count, done) => {
@@ -1520,7 +1600,13 @@ export function LiveTerminal({
             }
             observeSourceGridRef.current(cols, rows);
             const pinned = isPinnedToBottom(term);
+            parsingLiveFrame = live;
             term.write(bytes, () => {
+              parsingLiveFrame = false;
+              // Live bytes may abort the stale sequence instead of ending it.
+              if (!live || staleCopyOpen) {
+                staleCopyOpen = replayCopy.feed(bytes);
+              }
               if (!terminalDisposed) {
                 if (dimsChanged) rescale();
                 if (pinned) term.scrollToBottom?.();
@@ -1554,7 +1640,7 @@ export function LiveTerminal({
           }
           return;
         }
-        applyFrame(event.cols, event.rows, event.bytes);
+        applyFrame(event.cols, event.rows, event.bytes, true);
         return;
       }
 
@@ -1562,7 +1648,7 @@ export function LiveTerminal({
       const replay = authoritativeReplay;
       authoritativeReplay = [];
       replay.forEach((frame) =>
-        applyFrame(frame.cols, frame.rows, frame.bytes),
+        applyFrame(frame.cols, frame.rows, frame.bytes, false),
       );
       const completingAttempt = connectAttempt;
       enqueueTerminalOperation((done) => {
@@ -1720,6 +1806,8 @@ export function LiveTerminal({
       attachedRef.current = false;
       controller.abort();
       terminalDisposed = true;
+      oscCopy?.dispose();
+      setPendingCopy(null);
       terminalOperations.dispose();
       readingView.dispose();
       readerHost?.remove();
@@ -2504,6 +2592,44 @@ export function LiveTerminal({
                   : fileDrop.status === "sending"
                     ? "Sending files to the terminal host…"
                     : (dropBlockedReason ?? "Drop files to attach them")}
+              </div>
+            </div>
+          )}
+          {pendingCopy !== null && (
+            <div className="sticky top-0 z-20 h-0">
+              <div
+                role="alertdialog"
+                aria-label="Clipboard access"
+                data-testid="terminal-copy-prompt"
+                onClick={(event) => event.stopPropagation()}
+                className="absolute left-1/2 top-3 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col gap-2 rounded-md border border-border bg-card px-3 py-2 text-xs text-foreground shadow-lg"
+              >
+                <p>
+                  This session wants to copy to your clipboard:{" "}
+                  <code className="break-all">{copyPreview(pendingCopy)}</code>
+                </p>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      saveClipboardGrant(id, "block");
+                      setPendingCopy(null);
+                    }}
+                  >
+                    Block
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      saveClipboardGrant(id, "allow");
+                      writeHostCopy(pendingCopy, toast);
+                      setPendingCopy(null);
+                    }}
+                  >
+                    Allow for this session
+                  </Button>
+                </div>
               </div>
             </div>
           )}

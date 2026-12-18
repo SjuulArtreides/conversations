@@ -164,6 +164,25 @@ let lineState: any[] = [];
 let renderCb: (() => void) | null = null;
 let autoCompleteWrites = true;
 let pendingWriteCallbacks: Array<() => void> = [];
+// OSC handlers registered through `term.parser`, run by the mock `write` for
+// every complete `ESC ] <id> ; <data> BEL|ST` in the written bytes.
+const oscHandlers = new Map<number, (data: string) => boolean>();
+// eslint-disable-next-line no-control-regex -- terminal escape sequences
+const MOCK_OSC = /\x1b\](\d+);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+// Like xterm, keep an unterminated OSC across writes.
+let mockOscPending = "";
+function parseMockOsc(data: unknown) {
+  const text =
+    mockOscPending +
+    (typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+  let consumed = 0;
+  for (const match of text.matchAll(MOCK_OSC)) {
+    oscHandlers.get(Number(match[1]))?.(match[2]);
+    consumed = match.index + match[0].length;
+  }
+  const open = text.indexOf("\x1b]", consumed);
+  mockOscPending = open < 0 ? "" : text.slice(open);
+}
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: vi.fn().mockImplementation(function () {
@@ -175,9 +194,16 @@ vi.mock("@xterm/xterm", () => ({
       // the post-write scroll logic (`isPinnedToBottom` → `scrollToBottom`) runs.
       write: (data: unknown, cb?: () => void) => {
         mockWrite(data, cb);
+        parseMockOsc(data);
         if (!cb) return;
         if (autoCompleteWrites) cb();
         else pendingWriteCallbacks.push(cb);
+      },
+      parser: {
+        registerOscHandler: (id: number, cb: (data: string) => boolean) => {
+          oscHandlers.set(id, cb);
+          return { dispose: () => oscHandlers.delete(id) };
+        },
       },
       resize: mockResize,
       reset: mockReset,
@@ -667,6 +693,8 @@ beforeEach(() => {
   renderCb = null;
   autoCompleteWrites = true;
   pendingWriteCallbacks = [];
+  oscHandlers.clear();
+  mockOscPending = "";
   try {
     localStorage.removeItem("arrakisTermCodeColors");
     localStorage.removeItem("arrakisTerminalFontSize");
@@ -7881,4 +7909,196 @@ it("shows a clickable project pill in the compact bar when the private session b
   } finally {
     spy.mockRestore();
   }
+});
+
+describe("LiveTerminal host clipboard (OSC 52)", () => {
+  const session = {
+    id: "sess-copy",
+    agent: "opencode" as const,
+    cwd: "/work",
+    title: null,
+    messages: 1,
+    last_activity: null,
+    running: true,
+  };
+  const osc52 = (text: string) =>
+    new TextEncoder().encode(
+      `\x1b]52;c;${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}\x07`,
+    );
+  let writeText: ReturnType<typeof vi.fn<(data: string) => Promise<void>>>;
+
+  const GRANT = "conversationsClipboardGrant:sess-copy";
+
+  beforeEach(() => {
+    writeText = vi.fn<(data: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.spyOn(navigator.clipboard, "writeText").mockImplementation(writeText);
+    // Most cases test an allowed session; the prompt cases clear this.
+    localStorage.setItem(GRANT, "allow");
+  });
+
+  afterEach(() => localStorage.removeItem(GRANT));
+
+  const renderAuthor = () =>
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+
+  it("asks before a session's first copy and copies on Allow", async () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("rm -rf ~")));
+    expect(writeText).not.toHaveBeenCalled();
+    const prompt = screen.getByRole("alertdialog", { name: "Clipboard access" });
+    expect(prompt).toHaveTextContent("rm -rf ~");
+    await userEvent.setup().click(
+      screen.getByRole("button", { name: "Allow for this session" }),
+    );
+    expect(writeText).toHaveBeenCalledWith("rm -rf ~");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("next")));
+    expect(writeText).toHaveBeenLastCalledWith("next");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("remembers Block and never copies from that session", async () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("first")));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Block" }));
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("second")));
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(localStorage.getItem(GRANT)).toBe("block");
+  });
+
+  it("prompts with the latest copy when several arrive unanswered", () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, osc52("older"));
+      capturedHandlers!.onFrame(80, 24, osc52("newer"));
+    });
+    expect(
+      screen.getByRole("alertdialog", { name: "Clipboard access" }),
+    ).toHaveTextContent("newer");
+  });
+
+  it("copies text a program on the host puts on the clipboard", () => {
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("héllo\nwörld")));
+    expect(writeText).toHaveBeenCalledWith("héllo\nwörld");
+  });
+
+  it("does not copy again when the history replay contains an old copy", () => {
+    holdReplay();
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, osc52("old selection"));
+      capturedHandlers!.onReplayComplete?.();
+    });
+    expect(mockWrite).toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
+    expect(writeText).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("new selection");
+  });
+
+  it("does not copy a history copy whose end arrives live", () => {
+    holdReplay();
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    const copy = osc52("old selection");
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, copy.slice(0, -1));
+      capturedHandlers!.onReplayComplete?.();
+    });
+    act(() => capturedHandlers!.onFrame(80, 24, copy.slice(-1)));
+    expect(writeText).not.toHaveBeenCalled();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
+    expect(writeText).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("new selection");
+  });
+
+  it("copies normally after replayed history aborts an open copy", () => {
+    holdReplay();
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, new TextEncoder().encode("\x1b]52;c;b2xk\x18x"));
+      capturedHandlers!.onReplayComplete?.();
+    });
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("new selection")));
+    expect(writeText).toHaveBeenCalledWith("new selection");
+  });
+
+  it("never sets a read-only viewer's clipboard", () => {
+    render(
+      <LiveTerminal privateHostId="host" privateSessions={[session]} id="sess-copy" />,
+    );
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("someone else's text")));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("ignores a copy while the browser window is in the background", () => {
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("background")));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("tells the user when the browser refuses the copy", async () => {
+    writeText.mockRejectedValue(new Error("NotAllowedError"));
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("blocked")));
+    expect(
+      await screen.findByText(
+        "The session copied text, but the browser blocked clipboard access.",
+      ),
+    ).toBeInTheDocument();
+  });
 });

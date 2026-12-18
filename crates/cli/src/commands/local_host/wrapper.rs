@@ -566,6 +566,9 @@ async fn run_with(
     command.env_remove("CONVERSATIONS_PAIRED_START_TOKEN");
     command.env_remove("COLUMNS");
     command.env_remove("LINES");
+    if !local {
+        browser_terminal_env(&mut command);
+    }
     // A cmux command shell may already have consumed its ZDOTDIR bootstrap.
     // Reinstall the integration for the actual wrapped zsh, preserving the
     // user's startup directory and the recursion guard above.
@@ -1003,6 +1006,18 @@ fn agent_command(launch: &Launch) -> CommandBuilder {
     command
 }
 
+/// A headless session is displayed only by xterm.js in the browser, never by
+/// the terminal multiplexer the host itself was started in. Inherited `TMUX`
+/// or `STY` make agents route clipboard writes through that multiplexer
+/// (`tmux load-buffer`, or OSC 52 wrapped in DCS passthrough), so a copy never
+/// reaches the browser. Describe the terminal that actually renders the PTY.
+fn browser_terminal_env(command: &mut CommandBuilder) {
+    for key in ["TMUX", "TMUX_PANE", "STY", "WINDOW"] {
+        command.env_remove(key);
+    }
+    command.env("TERM", "xterm-256color");
+}
+
 fn read_saved_size(path: &Path) -> Option<(u16, u16)> {
     let size: (u16, u16) = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     valid_size(size.0, size.1).then_some(size)
@@ -1247,6 +1262,28 @@ async fn connection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_terminal_env_drops_the_host_multiplexer() {
+        let mut command = CommandBuilder::new("opencode");
+        command.env("TMUX", "/tmp/tmux-1000/default,3815,0");
+        command.env("TMUX_PANE", "%3");
+        command.env("STY", "123.pts-0.host");
+        command.env("TERM", "tmux-256color");
+        command.env("HOME", "/home/me");
+        super::browser_terminal_env(&mut command);
+        for key in ["TMUX", "TMUX_PANE", "STY"] {
+            assert_eq!(command.get_env(key), None, "{key} must not reach the agent");
+        }
+        assert_eq!(
+            command.get_env("TERM"),
+            Some(std::ffi::OsStr::new("xterm-256color"))
+        );
+        assert_eq!(
+            command.get_env("HOME"),
+            Some(std::ffi::OsStr::new("/home/me"))
+        );
+    }
+
     use super::*;
     #[test]
     fn pinned_agents_keep_cmux_hooks_without_redirecting_codex_resume() {
