@@ -1,3 +1,4 @@
+import { privateSessionMatcher } from "@/lib/privateSessionSearch";
 import { exactTitleFirst } from "@/lib/sessionSearchRank";
 import { useLocalHost } from "@/lib/localHost";
 import * as React from "react";
@@ -142,17 +143,13 @@ function SessionCollection({ local }: { local: boolean }) {
   const all = local ? [] : (sessionsQuery.data ?? []);
   // Identity-relative tabs only make sense when we know who "me" is.
   const showTabs = !local && !!user;
-  const terms = debouncedSearch
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+  const hasSearch = debouncedSearch.trim() !== "";
+  const matchesPrivateSession = privateSessionMatcher(debouncedSearch);
   const matchesFilter = (entry: SessionEntry) =>
     (!project || entry.cwd === project) &&
-    terms.every((term) =>
-      `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent} ${(entry.prs ?? []).join(" ")}`
-        .toLowerCase()
-        .includes(term),
+    matchesPrivateSession(
+      `${privateSessionTitle(entry)} ${entry.cwd} ${entry.agent}`,
+      entry.prs,
     );
   const isHiddenEmpty = (entry: SessionEntry) =>
     !entry.running && entry.messages === 0 && entry.reopenable !== true;
@@ -160,7 +157,7 @@ function SessionCollection({ local }: { local: boolean }) {
     (entry) =>
       !local &&
       matchesFilter(entry) &&
-      (showEmpty || terms.length > 0 || !isHiddenEmpty(entry)),
+      (showEmpty || hasSearch || !isHiddenEmpty(entry)),
   );
   const remoteAllIds = new Set(all.map((session) => session.id));
   const remoteSharedIds = new Set(
@@ -227,11 +224,11 @@ function SessionCollection({ local }: { local: boolean }) {
     ),
   ];
   const privateItems =
-    showEmpty || terms.length
+    showEmpty || hasSearch
       ? matchingPrivateItems
       : matchingPrivateItems.filter((entry) => !isHiddenEmpty(entry));
   const hiddenEmptyCount =
-    showEmpty || terms.length
+    showEmpty || hasSearch
       ? 0
       : matchingPrivateItems.filter(isHiddenEmpty).length;
   // Only eligible private rows suppress a shared copy: central scope and
@@ -269,7 +266,7 @@ function SessionCollection({ local }: { local: boolean }) {
   const direction = sort.endsWith("_asc") ? 1 : -1;
   combined.sort(
     (a, b) =>
-      (!terms.length ? Number(running(b)) - Number(running(a)) : 0) ||
+      (!hasSearch ? Number(running(b)) - Number(running(a)) : 0) ||
       direction * (time(a) - time(b)),
   );
   const ranked = exactTitleFirst(combined, debouncedSearch, title);

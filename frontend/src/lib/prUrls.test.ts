@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { extractPrUrls, parsePrQuery, prAnchorId, prRefMatches } from "./prUrls";
+import {
+  extractPrUrls,
+  parseExactPrQuery,
+  parsePrQuery,
+  prAnchorId,
+  prRefMatches,
+} from "./prUrls";
 
 describe("prAnchorId", () => {
   it("builds a stable, DOM-safe id from owner/repo/number", () => {
@@ -139,5 +145,20 @@ describe("prRefMatches", () => {
     expect(
       prRefMatches(ref, { owner: "Example-Org", repo: "other", number: 409 }),
     ).toBe(false);
+  });
+});
+
+describe("parseExactPrQuery", () => {
+  it("accepts standalone PR references but does not consume extra search terms", () => {
+    expect(
+      parseExactPrQuery("http://github.com/acme/widgets/pull/7/files"),
+    ).toMatchObject({ owner: "acme", repo: "widgets", number: 7 });
+    expect(parseExactPrQuery("https://github.com/acme/widgets/pull/0")).toBeNull();
+    expect(
+      parseExactPrQuery("https://github.com/acme/widgets/pull/7foo"),
+    ).toBeNull();
+    expect(
+      parseExactPrQuery("https://github.com/acme/widgets/pull/7 local task"),
+    ).toBeNull();
   });
 });
