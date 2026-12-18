@@ -5,6 +5,22 @@ server: it stores the project's name, description, colour, its members and
 which machines are linked to it. Sessions stay on the machines that run them.
 Members link their own machines to the project and start sessions in it.
 
+## Move sessions into a project across machines
+
+In the hosted app, drag a session onto a project in the session rail. If
+the project lives on another paired machine, confirm that you want to make
+it a restricted server project. The rail then groups sessions from linked
+machines under one heading. Each session keeps its machine label.
+
+You can also select an existing server project from a session's **Project**
+menu. Confirm the link if the machine is joining the project for the first
+time. Conversations then updates the session's project on its machine.
+
+To share the project, add people under **Members** and send them the project
+page link. Under **Connected machines**, use **Manage host access** on each
+machine whose sessions they should see. Each machine approves and enforces
+access to its project sessions.
+
 ## Make a private project shared
 
 Open the private project on your own paired machine, signed in to the server,

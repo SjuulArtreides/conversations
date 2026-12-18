@@ -2,7 +2,12 @@ import { AgentReadinessIndicator } from "./AgentReadinessIndicator";
 import { PrivateSessionActionsMenu } from "./PrivateSessionActionsMenu";
 import { hostControl } from "@/lib/hostControl";
 import { useToast } from "./ui/toast";
-import { useMutation, useQueryClient, useQueries } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQuery,
+  useQueries,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { endPrivateSession, unconfirmedStopsKey } from "@/lib/privateSessionLifecycle";
 import { privateScope, usePendingCloses } from "@/lib/pendingClose";
@@ -53,12 +58,28 @@ import {
   withoutReadiness,
   type SessionEntry,
 } from "@/lib/privateChannel";
-import { usePairedHosts } from "@/lib/hostPairing";
+import { isPinned, usePairedHosts } from "@/lib/hostPairing";
 import { useIsGuestHost, useSharedHosts } from "@/lib/sharedHosts";
 import { isLocalHost } from "@/lib/localHost";
 import { filterClosing } from "@/lib/pendingClose";
 import { useLiveSwitchHotkey } from "@/lib/useLiveSwitchHotkey";
-import type { AgentReadiness, LiveSession, Project } from "@/lib/types";
+import { useAuth } from "@/lib/useAuth";
+import {
+  ensureSharedProjectOnHost,
+  makeProjectShared,
+  ProjectHostLinkRequired,
+} from "@/lib/sharedProjects";
+import { Button } from "./ui/button";
+import { ConfirmProjectHostLink } from "./ConfirmProjectHostLink";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "./ui/dialog";
+import type { AgentReadiness, LiveSession, Project, Visibility } from "@/lib/types";
 export { TAB_GROUPS_COLLAPSED_KEY };
 
 /** Basename of a filesystem path (last non-empty segment), or "" if none. */
@@ -280,6 +301,7 @@ function SessionTabs({
   onSelect,
   onReorder,
   onAssignGroup,
+  canAssignAcrossHosts,
   showTodo = false,
   onProjectMenu,
   singleRow = false,
@@ -298,6 +320,10 @@ function SessionTabs({
     event: React.MouseEvent | React.KeyboardEvent,
   ) => void;
   showTodo?: boolean;
+  canAssignAcrossHosts?: (
+    sourceHostId: string,
+    group: TabProjectGroup,
+  ) => boolean;
   onAssignGroup?: (
     tabId: string,
     targetGroup: TabGroup | null,
@@ -390,7 +416,8 @@ function SessionTabs({
       targetGroup &&
       "hostId" in targetGroup &&
       source.tabHost &&
-      targetGroup.hostId !== source.tabHost
+      targetGroup.hostId !== source.tabHost &&
+      !canAssignAcrossHosts?.(source.tabHost, targetGroup)
     ) {
       return false;
     }
@@ -1726,6 +1753,39 @@ export function PrivateSessionTabs({
       projectsByHost.set(`${projectHostId}:${p.id}`, p);
     }
   });
+  const { user } = useAuth();
+  const { hosts: pairedHosts } = usePairedHosts();
+  const ownedHosts = pairedHosts.filter(isPinned);
+  const sharedProjects = useQuery({
+    queryKey: ["projects-explicit", user?.email],
+    queryFn: () => api.projects(),
+    enabled: !!user && hostsNeedingProjects.length > 0,
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
+  });
+  const activeProjectIds = new Set(
+    baseRunning.flatMap(({ tabHost, project_id }) =>
+      project_id && projectsByHost.has(`${tabHost}:${project_id}`)
+        ? [project_id]
+        : [],
+    ),
+  );
+  const activeSharedProjects = user
+    ? (sharedProjects.data ?? []).filter((p) => activeProjectIds.has(p.id))
+    : [];
+  const sharedDetails = useQueries({
+    queries: activeSharedProjects.map((p) => ({
+      queryKey: ["project", p.id, user?.email],
+      queryFn: () => api.getProject(p.id),
+      staleTime: 60_000,
+    refetchOnWindowFocus: true,
+    })),
+  });
+  const sharedById = new Map(
+    sharedDetails.flatMap(({ data, isError }) =>
+      data && !isError ? [[data.project.id, data] as const] : [],
+    ),
+  );
   const projectGroupOf = (
     session: (typeof baseRunning)[number],
   ): TabProjectGroup | null => {
@@ -1734,6 +1794,18 @@ export function PrivateSessionTabs({
       `${session.tabHost}:${session.project_id}`,
     );
     if (!project) return null;
+    const shared = sharedById.get(project.id);
+    if (shared?.hosts?.some((host) => host.host_id === session.tabHost)) {
+      return {
+        key: `project:${project.id}`,
+        hostId: session.tabHost,
+        projectId: project.id,
+        name: shared.project.name,
+        color: shared.project.color ?? null,
+        href: `/projects/${encodeURIComponent(project.id)}`,
+        shared: true,
+      };
+    }
     return {
       key: `${session.tabHost}:${project.id}`,
       hostId: session.tabHost,
@@ -1746,6 +1818,11 @@ export function PrivateSessionTabs({
       hostLabel: multiHost ? session.hostLabel : undefined,
     };
   };
+  const [pendingMove, setPendingMove] = React.useState<{
+    tabId: string;
+    group: TabProjectGroup;
+    link?: ProjectHostLinkRequired;
+  } | null>(null);
   const todoSessions = useTodoSessions();
   function updateTodo(hostId: string, sessionId: string, inTodo: boolean) {
     try {
@@ -1777,6 +1854,88 @@ export function PrivateSessionTabs({
       `/private/${encodeURIComponent(entry.nativeId)}${params.size ? `?${params}` : ""}`,
     );
   };
+  function canAssignAcrossHosts(sourceHostId: string, group: TabProjectGroup) {
+    return (
+      !!user &&
+      ownedHosts.some((host) => host.id === sourceHostId) &&
+      (group.shared === true ||
+        ownedHosts.some((host) => host.id === group.hostId))
+    );
+  }
+
+  const moveSession = useMutation({
+    mutationFn: async ({
+      tabId,
+      group,
+      approvedVisibility,
+    }: {
+      tabId: string;
+      group: TabGroup | null;
+      approvedVisibility?: Visibility;
+    }) => {
+      const entry = resolve(tabId);
+      if (!entry) return;
+      if (group === TODO_GROUP) {
+        updateTodo(entry.tabHost, entry.nativeId, true);
+        return;
+      }
+      if (isGuestHost(entry.tabHost)) return;
+      const project = group && "projectId" in group ? group : null;
+      const crossHost = project && project.hostId !== entry.tabHost;
+      const nextProjectId = project?.projectId ?? null;
+      if (crossHost) {
+        const host = ownedHosts.find((candidate) => candidate.id === entry.tabHost);
+        if (!host || !user) {
+          throw new Error("This machine must be paired to move the session.");
+        }
+        if (!project.shared) {
+          const origin = ownedHosts.find((candidate) => candidate.id === project.hostId);
+          const localProject = projectsByHost.get(
+            `${project.hostId}:${project.projectId}`,
+          );
+          if (!origin || !localProject) {
+            throw new Error("Could not find the project on its machine.");
+          }
+          await makeProjectShared(localProject, origin, user.email);
+        }
+        await ensureSharedProjectOnHost(
+          project.projectId,
+          host,
+          user.email,
+          approvedVisibility,
+        );
+      }
+      if ((entry.project_id ?? null) !== nextProjectId) {
+        try {
+          await privateProjects.assign(entry.tabHost, entry.nativeId, nextProjectId);
+        } finally {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["private", entry.tabHost] }),
+            queryClient.invalidateQueries({ queryKey: ["shared-project"] }),
+          ]);
+        }
+      }
+      updateTodo(entry.tabHost, entry.nativeId, false);
+    },
+    onSettled: (_data, error, { group }) => {
+      if (error instanceof ProjectHostLinkRequired) return;
+      setPendingMove(null);
+      if (group && "projectId" in group) {
+        return Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["projects-explicit"] }),
+          queryClient.invalidateQueries({ queryKey: ["project", group.projectId] }),
+        ]);
+      }
+    },
+    onError: (err, { tabId, group }) => {
+      if (err instanceof ProjectHostLinkRequired && group && "projectId" in group) {
+        setPendingMove({ tabId, group, link: err });
+        return;
+      }
+      toast(`Could not update project: ${err.message}`, "error");
+    },
+  });
+
   useLiveSwitchHotkey(running, currentKey, { onSelect: select });
   return (
     <>
@@ -1837,50 +1996,41 @@ export function PrivateSessionTabs({
         }
         onSelect={select}
         onProjectMenu={(group, event) => {
-          if (isGuestHost(group.hostId)) return;
+          // A shared heading may be rendered from a colleague's first tab.
+          // Start on the current machine when it already has the project.
+          const projectHost = group.shared
+            ? [hostId, ...ownedHosts.map((host) => host.id)].find(
+                (id) =>
+                  !isGuestHost(id) &&
+                  projectsByHost.has(`${id}:${group.projectId}`) &&
+                  sharedById.get(group.projectId)?.hosts?.some(
+                    (row) => row.host_id === id,
+                  ),
+              )
+            : group.hostId;
+          if (!projectHost || isGuestHost(projectHost)) return;
           event.preventDefault();
           const trigger = event.currentTarget.querySelector("button");
           const bounds = trigger?.getBoundingClientRect();
           setProjectMenu({
-            group,
+            group: { ...group, hostId: projectHost },
             trigger,
             x: "clientX" in event ? event.clientX : (bounds?.left ?? 0),
             y: "clientY" in event ? event.clientY : (bounds?.bottom ?? 0),
           });
         }}
-        onAssignGroup={async (tabId, targetGroup) => {
+        canAssignAcrossHosts={canAssignAcrossHosts}
+        onAssignGroup={async (tabId, group) => {
           const entry = resolve(tabId);
-          if (!entry) return;
-          if (targetGroup === TODO_GROUP) {
-            updateTodo(entry.tabHost, entry.nativeId, true);
-            return;
-          }
-          const project =
-            targetGroup && "projectId" in targetGroup ? targetGroup : null;
-          if (project && project.hostId !== entry.tabHost) {
-            toast("Move tabs only between projects on the same host.", "error");
-            return;
-          }
-          const nextProjectId = project?.projectId ?? null;
-          try {
-            if ((entry.project_id ?? null) !== nextProjectId) {
-              await privateProjects.assign(
-                entry.tabHost,
-                entry.nativeId,
-                nextProjectId,
-              );
-              await queryClient.invalidateQueries({
-                queryKey: ["private", entry.tabHost],
-              });
+          if (!entry || moveSession.isPending) return;
+          if (group && "projectId" in group && group.hostId !== entry.tabHost) {
+            if (!canAssignAcrossHosts(entry.tabHost, group)) return;
+            if (!group.shared) {
+              setPendingMove({ tabId, group });
+              return;
             }
-          } catch (err) {
-            toast(
-              `Could not update project: ${(err as Error).message}`,
-              "error",
-            );
-            return;
           }
-          updateTodo(entry.tabHost, entry.nativeId, false);
+          await moveSession.mutateAsync({ tabId, group }).catch(() => undefined);
         }}
         onReorder={async (id, beforeId) => {
           const next = running
@@ -1892,6 +2042,61 @@ export function PrivateSessionTabs({
           setOrder(next);
         }}
       />
+      {pendingMove?.link && (
+        <ConfirmProjectHostLink
+          link={pendingMove.link}
+          saving={moveSession.isPending}
+          onCancel={() => setPendingMove(null)}
+          onConfirm={() =>
+            moveSession.mutate({
+              tabId: pendingMove.tabId,
+              group: pendingMove.group,
+              approvedVisibility:
+                pendingMove.link?.project.visibility ?? "restricted",
+            })
+          }
+        />
+      )}
+      {pendingMove && !pendingMove.link && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !moveSession.isPending) setPendingMove(null);
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Use {pendingMove.group.name} across machines?</DialogTitle>
+              <DialogDescription>
+                The project name, description, colour and linked machines will
+                be saved in a restricted project on the server. Sessions stay
+                on their machines. You can invite people from the project page.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                variant="ghost"
+                disabled={moveSession.isPending}
+                onClick={() => setPendingMove(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={moveSession.isPending}
+                onClick={() =>
+                  moveSession.mutate({
+                    tabId: pendingMove.tabId,
+                    group: pendingMove.group,
+                    approvedVisibility: "restricted",
+                  })
+                }
+              >
+                {moveSession.isPending ? "Moving…" : "Move session"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {projectMenu && (
         <SessionActionsMenuFrame
           key={projectMenu.group.key}

@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/useAuth";
 import { privateProjects } from "@/lib/privateProjects";
+import { makeProjectShared } from "@/lib/sharedProjects";
 import { hostControl, HostControlError, unlockAgain } from "@/lib/hostControl";
 import { isPinned, usePairedHosts } from "@/lib/hostPairing";
 import { LOCAL_HOST_ID, useLocalHost } from "@/lib/localHost";
@@ -168,19 +169,7 @@ function PrivateProjectDetailContent({
     let sharedId: string | null = null;
     let failure: string | null = null;
     try {
-      const claim = await privateProjects.shareClaim(
-        hostId,
-        project.id,
-        user.email,
-      );
-      const created = await api.createSharedProject(
-        project.name,
-        project.description ?? undefined,
-        project.color ?? null,
-        claim,
-        // The server counts characters, up to 64.
-        Array.from(ownHost.label).slice(0, 64).join("").trim() || "My machine",
-      );
+      const created = await makeProjectShared(project, ownHost, user.email);
       sharedId = created.id;
     } catch (err) {
       const message = (err as Error).message;
@@ -188,30 +177,8 @@ function PrivateProjectDetailContent({
       if (status === 404 || status === 405) {
         failure =
           "The server is on an older version. Try again after it's updated.";
-      } else if (message.startsWith("Your host is on an older version")) {
+      } else if (status === 409 || message.startsWith("Your host is on an older version")) {
         failure = message;
-      } else if (status === null || status === 409) {
-        // A lost reply or a repeat click may mean this account already shared
-        // it from this machine: check before reporting a failure.
-        const mine = (email: string | null | undefined) =>
-          email?.toLowerCase() === user.email.toLowerCase();
-        const linked = await api
-          .getProject(project.id)
-          .then(
-            (d) =>
-              mine(d.project.owner_email) &&
-              (d.hosts?.some(
-                (h) => h.host_id === hostId && mine(h.owner_email),
-              ) ??
-                false),
-          )
-          .catch(() => false);
-        if (linked) sharedId = project.id;
-        else
-          failure =
-            status === 409
-              ? message
-              : `Could not make ${project.name} shared: ${message}`;
       } else {
         failure = `Could not make ${project.name} shared: ${message}`;
       }

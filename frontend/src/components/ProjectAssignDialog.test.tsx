@@ -10,6 +10,7 @@ import { api } from "@/lib/api";
 import { localRequest } from "@/lib/localHost";
 vi.mock("@/lib/localHost", () => ({
   isLocalHost: () => true,
+  useLocalHost: () => ({ local: true, authenticated: true, error: null }),
   localRequest: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({
