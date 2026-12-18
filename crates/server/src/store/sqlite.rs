@@ -2213,7 +2213,9 @@ impl Repository for SqliteRepo {
     }
 
     async fn delete_project_as(&self, id: &str, actor: Option<&str>) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // Wait for the writer before reading permissions. A deferred transaction
+        // can fail when upgrading its read snapshot to a write in WAL mode.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(email) = actor {
             let proj = sqlx::query("SELECT owner_email FROM projects WHERE id = ?")
                 .bind(id)

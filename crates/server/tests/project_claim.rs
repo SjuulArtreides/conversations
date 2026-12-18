@@ -16,6 +16,7 @@ use http_body_util::BodyExt;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
+use sqlx::{Connection, SqliteConnection};
 use tower::ServiceExt;
 
 struct Host {
@@ -290,7 +291,7 @@ async fn bad_claims_are_refused_and_create_nothing() {
 
 #[tokio::test]
 async fn an_existing_or_deleted_id_cannot_be_claimed() {
-    let (app, _db, alice, bob) = app().await;
+    let (app, db, alice, bob) = app().await;
     let host = Host::new();
     let body = create_body(&host.claim("alice@example.com", ID));
     let (status, _) = send(
@@ -327,9 +328,29 @@ async fn an_existing_or_deleted_id_cannot_be_claimed() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // Deletion must wait for a concurrent SQLite writer before checking the owner.
+    let mut writer = SqliteConnection::connect(&format!("sqlite://{}", db.0.display()))
+        .await
+        .unwrap();
+    let mut transaction = writer.begin().await.unwrap();
+    sqlx::query("UPDATE projects SET updated_at = updated_at WHERE id = ?")
+        .bind(ID)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+
+    let uri = format!("/api/projects/{ID}");
+    let delete = send(&app, &alice, "DELETE", &uri, None);
+    tokio::pin!(delete);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(150), &mut delete).await;
+    transaction.commit().await.unwrap();
+    let (status, error) = match early {
+        Ok(response) => response,
+        Err(_) => delete.await,
+    };
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+
     // After deletion the id stays taken.
-    let (status, _) = send(&app, &alice, "DELETE", &format!("/api/projects/{ID}"), None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
     for (cookie, email, h) in [
         (&alice, "alice@example.com", &host),
         (&bob, "bob@example.com", &other_host),
