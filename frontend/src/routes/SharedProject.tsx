@@ -197,7 +197,16 @@ export function SharedProject() {
 
   const projectsProbe = useQuery({
     queryKey: ["shared-project-probe", resolvedHost?.id, id],
-    queryFn: () => privateProjects.listShared(resolvedHost!.id),
+    queryFn: async () => {
+      const hostId = resolvedHost!.id;
+      const shared = await privateProjects.listShared(hostId);
+      if (shared.some((project) => project.id === id)) return shared;
+
+      // An already-enrolled owner can open the link through existing owner
+      // access. The host authorizes this listing before returning any projects.
+      const owned = await privateProjects.list(hostId).catch(() => []);
+      return owned.filter((project) => project.id === id);
+    },
     enabled:
       !parsing &&
       !invalidLink &&

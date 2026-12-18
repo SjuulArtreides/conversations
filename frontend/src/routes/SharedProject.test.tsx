@@ -54,6 +54,7 @@ describe("SharedProject", () => {
       key: HOST_KEY,
     });
     vi.spyOn(hostPairing, "pairedHost").mockReturnValue(null);
+    vi.spyOn(privateProjects, "list").mockRejectedValue(new Error("owner key required"));
     vi.spyOn(pairCode, "shareCode").mockResolvedValue(
       "cedar falcon meadow prism river velvet",
     );
@@ -113,64 +114,68 @@ describe("SharedProject", () => {
     );
   });
 
-  it("renders granted project details and member sessions once approved", async () => {
-    vi.spyOn(sharedHosts, "sharedHost").mockReturnValue({
-      id: HOST_ID,
-      key: HOST_KEY,
-      label: "robert@acme.dev",
-      ownerEmail: "robert@acme.dev",
-      authMode: "browser-key",
-      addedAt: 1,
-    });
-    vi.spyOn(privateProjects, "listShared").mockResolvedValue([
-      {
-        id: PROJECT_ID,
-        name: "Q4 Rollout",
-        description: "Deploy v0.91",
-        color: "blue",
-        owner_email: null,
-        session_count: 1,
-        created_at: "2026-12-12T00:00:00Z",
-        updated_at: "2026-12-12T00:00:00Z",
-      },
-    ]);
-    vi.spyOn(hostControl, "privateRead").mockResolvedValue([
-      {
-        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-        agent: "claude",
-        cwd: "/repo/conversations",
-        title: "Verify rollout checklist",
-        messages: 4,
-        last_activity: "2026-12-12T00:10:00Z",
-        running: true,
-        project_id: PROJECT_ID,
-      },
-      {
-        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-        agent: "claude",
-        cwd: "/repo/other",
-        title: "Unrelated session",
-        messages: 2,
-        last_activity: "2026-12-12T00:05:00Z",
-        running: false,
-        project_id: null,
-      },
-    ] as never);
+  it.each([false, true])(
+    "opens the project link with the existing credential (owner: %s)",
+    async (owner) => {
+      vi.spyOn(sharedHosts, "sharedHost").mockReturnValue({
+        id: HOST_ID,
+        key: HOST_KEY,
+        label: "robert@acme.dev",
+        ownerEmail: "robert@acme.dev",
+        authMode: "browser-key",
+        addedAt: 1,
+      });
+      const project =
+        {
+          id: PROJECT_ID,
+          name: "Q4 Rollout",
+          description: "Deploy v0.91",
+          color: "blue" as const,
+          owner_email: null,
+          session_count: 1,
+          created_at: "2026-12-12T00:00:00Z",
+          updated_at: "2026-12-12T00:00:00Z",
+        };
+      vi.spyOn(privateProjects, "listShared").mockResolvedValue(owner ? [] : [project]);
+      if (owner) vi.mocked(privateProjects.list).mockResolvedValue([project]);
+      vi.spyOn(hostControl, "privateRead").mockResolvedValue([
+        {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          agent: "claude",
+          cwd: "/repo/conversations",
+          title: "Verify rollout checklist",
+          messages: 4,
+          last_activity: "2026-12-12T00:10:00Z",
+          running: true,
+          project_id: PROJECT_ID,
+        },
+        {
+          id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          agent: "claude",
+          cwd: "/repo/other",
+          title: "Unrelated session",
+          messages: 2,
+          last_activity: "2026-12-12T00:05:00Z",
+          running: false,
+          project_id: null,
+        },
+      ] as never);
 
-    renderRoute(`/shared/project/${PROJECT_ID}?host=${HOST_ID}`);
+      renderRoute(`/shared/project/${PROJECT_ID}?host=${HOST_ID}`);
 
-    expect(await screen.findByTestId("shared-project-detail")).toHaveTextContent(
-      "Q4 Rollout",
-    );
-    const link = await screen.findByRole("link", {
-      name: /Verify rollout checklist/i,
-    });
-    expect(link).toHaveAttribute(
-      "href",
-      `/private/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?host=${HOST_ID}`,
-    );
-    expect(screen.queryByText("Unrelated session")).not.toBeInTheDocument();
-  });
+      expect(await screen.findByTestId("shared-project-detail")).toHaveTextContent(
+        "Q4 Rollout",
+      );
+      const link = await screen.findByRole("link", {
+        name: /Verify rollout checklist/i,
+      });
+      expect(link).toHaveAttribute(
+        "href",
+        `/private/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?host=${HOST_ID}`,
+      );
+      expect(screen.queryByText("Unrelated session")).not.toBeInTheDocument();
+    },
+  );
 
   it("redirects straight to the owner private project page when the link belongs to your own paired host", async () => {
     vi.spyOn(hostPairing, "pairedHost").mockReturnValue({
