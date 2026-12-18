@@ -211,9 +211,10 @@ describe("ProjectShareDialog", () => {
       expect(screen.queryByRole("button", { name: /^(Trust & )?Allow$/i })).toBeNull();
     });
 
-    it.each([false, true])(
-      "adds only the missing project grant (enrollment raced: %s)",
-      async (raced) => {
+    it.each([null, "failed", "refused"] as const)(
+      "adds only the missing project grants (enrollment response: %s)",
+      async (enrollmentFailure) => {
+        const raced = enrollmentFailure !== null;
         const enrolled = raced
           ? { ...credential, grants: [{ cap: "history.read", session: "*" }] }
           : credential;
@@ -222,9 +223,19 @@ describe("ProjectShareDialog", () => {
         ]);
         if (raced) list.mockResolvedValueOnce([]);
         const remove = vi.spyOn(hostControl, "removeProjectGrant").mockResolvedValue(undefined);
-        const trust = vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
-          new HostControlError("The host could not complete the request.", "failed"),
-        );
+        const trust = vi
+          .spyOn(hostControl, "trustPublishedBrowser")
+          .mockRejectedValue(
+            enrollmentFailure === "refused"
+              ? new HostControlError(
+                  "That browser is already trusted on your host.",
+                  "refused",
+                )
+              : new HostControlError(
+                  "The host could not complete the request.",
+                  "failed",
+                ),
+          );
         const grant = vi.spyOn(hostControl, "addProjectGrant").mockImplementation(
           async () => {
             list.mockResolvedValue([
@@ -284,6 +295,32 @@ describe("ProjectShareDialog", () => {
         }
       },
     );
+
+    it("keeps a permission refusal when a fresh host lookup finds no enrolled key", async () => {
+      const access = vi.spyOn(hostControl, "listAccess").mockResolvedValue([]);
+      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
+        new HostControlError("Remote approval is off.", "refused"),
+      );
+      const grant = vi.spyOn(hostControl, "addProjectGrant");
+      const user = userEvent.setup();
+
+      renderDialog();
+      await user.type(await screen.findByLabelText("Add teammate"), "alex");
+      await user.click(await screen.findByText("alex@acme.dev"));
+      await screen.findByTestId("project-share-code-alex@acme.dev");
+      await user.click(
+        screen.getByRole("checkbox", {
+          name: /confirm safety code for alex@acme\.dev/i,
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Remote approval is off.",
+      );
+      expect(access).toHaveBeenCalledTimes(2);
+      expect(grant).not.toHaveBeenCalled();
+    });
   });
 
   it("shares in 1 click for an already-trusted teammate and toggles read/write/remove", async () => {

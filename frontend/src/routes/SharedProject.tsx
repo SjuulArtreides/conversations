@@ -200,12 +200,13 @@ export function SharedProject() {
     queryFn: async () => {
       const hostId = resolvedHost!.id;
       const shared = await privateProjects.listShared(hostId);
-      if (shared.some((project) => project.id === id)) return shared;
+      const sharedProject = shared.find((project) => project.id === id);
+      if (sharedProject) return sharedProject;
 
       // An already-enrolled owner can open the link through existing owner
       // access. The host authorizes this listing before returning any projects.
       const owned = await privateProjects.list(hostId).catch(() => []);
-      return owned.filter((project) => project.id === id);
+      return owned.find((project) => project.id === id) ?? null;
     },
     enabled:
       !parsing &&
@@ -223,12 +224,11 @@ export function SharedProject() {
       ) {
         return false;
       }
-      const found = query.state.data?.some((p) => p.id === id) ?? false;
-      return found ? 10_000 : POLL_MS;
+      return query.state.data ? 10_000 : POLL_MS;
     },
   });
 
-  const project = projectsProbe.data?.find((p) => p.id === id) ?? null;
+  const project = projectsProbe.data ?? null;
 
   const sessionsQuery = useQuery({
     queryKey: ["shared-project-sessions", resolvedHost?.id, id],

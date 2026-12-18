@@ -251,8 +251,8 @@ export function ProjectShareDialog({
   });
 
   React.useEffect(() => {
-    if (!open) return;
     dialogGen.current += 1;
+    if (!open) return;
     lookupGenByEmail.current = {};
     setProblem(null);
     setNotice(null);
@@ -523,6 +523,7 @@ export function ProjectShareDialog({
     setProblem(null);
     setNotice(null);
     setTrustingEmail(email);
+    const gen = dialogGen.current;
     try {
       const isMachineAgent = key.alg === "ed25519";
       let existing = accessQuery.data?.find(
@@ -549,17 +550,22 @@ export function ProjectShareDialog({
         } catch (error) {
           const mightBeEnrolled =
             error instanceof HostControlError
-              ? ["failed", "transport", "uncertain"].includes(error.code)
+              ? ["failed", "refused", "transport", "uncertain"].includes(error.code)
               : error instanceof Error &&
                 error.message.startsWith("This key is already enrolled.");
           if (!mightBeEnrolled) throw error;
+          if (dialogGen.current !== gen) return;
 
-          // The key may have been enrolled since the dialog loaded, or the
-          // host may have committed the enrollment before the reply was lost.
-          const fresh = await accessQuery
-            .refetch({ throwOnError: true })
+          // Host versions report concurrent enrollment differently. Reuse
+          // only the same key confirmed by a fresh access list for this host.
+          const fresh = await queryClient
+            .fetchQuery({
+              queryKey: ["host-access-list", hostId],
+              queryFn: () => hostControl.listAccess(hostId),
+            })
             .catch(() => null);
-          existing = fresh?.data?.find(
+          if (dialogGen.current !== gen) return;
+          existing = fresh?.find(
             (credential) =>
               credential.kid === key.kid && credential.alg === key.alg,
           );
@@ -589,7 +595,9 @@ export function ProjectShareDialog({
           return;
         }
       }
+      if (dialogGen.current !== gen) return;
       await refreshAccess();
+      if (dialogGen.current !== gen) return;
       removeDraftPerson(email);
       setNotice(
         existing
@@ -599,9 +607,9 @@ export function ProjectShareDialog({
             : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
       );
     } catch (err) {
-      setProblem(hostShareProblem(err));
+      if (dialogGen.current === gen) setProblem(hostShareProblem(err));
     } finally {
-      setTrustingEmail(null);
+      if (dialogGen.current === gen) setTrustingEmail(null);
     }
   };
 
