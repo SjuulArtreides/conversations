@@ -95,6 +95,27 @@ export function parsePrQuery(query: string): PrRef | null {
   return null;
 }
 
+const PR_QUERY_URL_RE =
+  /^(?:https?:\/\/)?github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)\/pull\/(\d+)(?:[/?#]\S*)?$/i;
+
+/** Parse a standalone PR reference without consuming surrounding search terms. */
+export function parseExactPrQuery(query: string): PrRef | null {
+  const q = query.trim();
+  const match = PR_QUERY_URL_RE.exec(q) ?? PR_SHORTHAND_RE.exec(q);
+  if (!match) return null;
+
+  const [, owner, repo, numberText] = match;
+  const number = Number(numberText);
+  if (!Number.isSafeInteger(number) || number <= 0) return null;
+
+  return {
+    url: `https://github.com/${owner}/${repo}/pull/${number}`,
+    owner,
+    repo,
+    number,
+  };
+}
+
 /** True when `ref` names the same PR as `pr` (case-insensitive owner/repo). */
 export function prRefMatches(
   ref: PrRef,

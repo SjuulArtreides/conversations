@@ -1,3 +1,5 @@
+import { LOCAL_HOST_ID } from "@/lib/localHost";
+import { privateSessionMatcher } from "@/lib/privateSessionSearch";
 import { exactTitleFirst } from "@/lib/sessionSearchRank";
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -64,24 +66,22 @@ export function SessionSearchDialog({
               project_path: entry.cwd,
               uploaded_by: "",
               is_live: entry.running,
+              prs: entry.prs,
             }),
           )
         : api.listSessions({ q: debouncedSearch }),
-    staleTime: hostId ? 300_000 : 0,
+    staleTime: 0,
     enabled: open,
     placeholderData: (previousData) => previousData,
   });
 
-  const terms = debouncedSearch
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+  const matchesPrivateSession = privateSessionMatcher(debouncedSearch);
   const matches = (query.data ?? []).filter(
     (entry) =>
       !hostId ||
-      terms.every((term) =>
-        `${entry.title} ${entry.project_path}`.toLowerCase().includes(term),
+      matchesPrivateSession(
+        `${entry.title} ${entry.project_path ?? ""}`,
+        "prs" in entry ? entry.prs : undefined,
       ),
   );
   const results = exactTitleFirst(
@@ -102,11 +102,15 @@ export function SessionSearchDialog({
   }, [results.length]);
 
   function openSession(session: { id: string; is_live?: boolean }) {
-    const keepFullscreen =
-      session.is_live === true && searchParams.get("fullscreen") === "1";
+    const params = new URLSearchParams();
+    if (session.is_live === true && searchParams.get("fullscreen") === "1") {
+      params.set("fullscreen", "1");
+    }
+    if (hostId && hostId !== LOCAL_HOST_ID) params.set("host", hostId);
+    const query = params.toString();
     onOpenChange(false);
     navigate(
-      `/${hostId ? "private" : "sessions"}/${encodeURIComponent(session.id)}${keepFullscreen ? "?fullscreen=1" : ""}`,
+      `/${hostId ? "private" : "sessions"}/${encodeURIComponent(session.id)}${query ? `?${query}` : ""}`,
     );
   }
 
@@ -117,7 +121,7 @@ export function SessionSearchDialog({
           <DialogTitle>Search sessions</DialogTitle>
           <DialogDescription>
             {hostId
-              ? "Search session titles and project folders on your host."
+              ? "Search session titles, project folders, and PR references on your host."
               : "Search titles, transcripts, projects, uploaders, and PR references."}
           </DialogDescription>
         </DialogHeader>

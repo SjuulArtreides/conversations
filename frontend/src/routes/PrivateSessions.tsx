@@ -4,6 +4,7 @@ import { LinearDocsCard } from "@/components/LinearDocsCard";
 import { SessionPrProvider } from "@/lib/sessionPrSource";
 import { PullRequestsCard } from "@/components/PullRequestsCard";
 import { PrActivityPanel } from "@/components/PrActivityPanel";
+import { privateSessionMatcher } from "@/lib/privateSessionSearch";
 import { exactTitleFirst } from "@/lib/sessionSearchRank";
 import { RenameSessionDialog } from "@/components/RenameSessionDialog";
 import { SessionCollectionToolbar } from "@/components/SessionCollectionToolbar";
@@ -276,7 +277,8 @@ export function PrivateSessionList({
   }
   const activity = (value: string | null) =>
     value ? Date.parse(value) || 0 : 0;
-  const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const hasSearch = search.trim() !== "";
+  const matchesPrivateSession = privateSessionMatcher(search);
   const supportsSessionProjects = hostSupportsSessionProjects(hostId) !== false;
   const showProjectFilter = supportsSessionProjects && hostProjects.length > 0;
   const effectiveNamedProject =
@@ -289,8 +291,6 @@ export function PrivateSessionList({
         : ""
       : "";
   const matches = data.filter((session) => {
-    const text =
-      `${privateSessionTitle(session)} ${session.cwd} ${session.agent}`.toLocaleLowerCase();
     const matchesNamedProject =
       !effectiveNamedProject ||
       (effectiveNamedProject === NO_PROJECT_FILTER
@@ -299,7 +299,10 @@ export function PrivateSessionList({
     return (
       (!project || session.cwd === project) &&
       matchesNamedProject &&
-      terms.every((term) => text.includes(term))
+      matchesPrivateSession(
+        `${privateSessionTitle(session)} ${session.cwd} ${session.agent}`,
+        session.prs,
+      )
     );
   });
   const projectCounts = new Map<string, number>();
@@ -330,7 +333,7 @@ export function PrivateSessionList({
   const recent = sorted.filter(
     (s) =>
       !s.running &&
-      (s.messages > 0 || s.reopenable === true || terms.length > 0),
+      (s.messages > 0 || s.reopenable === true || hasSearch),
   );
   const visible = exactTitleFirst(
     [...running, ...recent.slice(0, recentLimit)],
@@ -342,7 +345,7 @@ export function PrivateSessionList({
       !s.running &&
       s.messages === 0 &&
       s.reopenable !== true &&
-      terms.length === 0,
+      !hasSearch,
   );
   return (
     <div className="space-y-4" data-testid="private-sessions">
@@ -381,7 +384,7 @@ export function PrivateSessionList({
         onSort={setSort}
         sortOptions={["activity_desc", "activity_asc"]}
         searchLabel="Search private sessions"
-        searchPlaceholder="Search names, folders, or agents…"
+        searchPlaceholder="Search names, folders, agents, or PRs…"
       />
       {matches.length === 0 && (
         <p className="text-sm text-muted-foreground">

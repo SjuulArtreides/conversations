@@ -175,32 +175,60 @@ describe("SessionSearchDialog", () => {
   });
 });
 
-it("searches host metadata through the shared dialog and preserves private fullscreen navigation", async () => {
+it("opens the private session linked to a pasted pull request", async () => {
   const { hostControl } = await import("@/lib/hostControl");
+  const session = {
+    id: "private-one",
+    title: "Local task",
+    cwd: "/work",
+    agent: "codex",
+    running: true,
+    messages: 1,
+    last_activity: null,
+    prs: ["https://github.com/SjuulArtreides/conversations/pull/87"],
+  };
   const read = vi.spyOn(hostControl, "privateRead").mockResolvedValue([
+    session,
     {
-      id: "private-one",
-      title: "Local task",
-      cwd: "/work",
-      agent: "codex",
-      running: true,
-      messages: 1,
-      last_activity: null,
+      ...session,
+      id: "different-pr",
+      title: "Different PR",
+      prs: ["https://github.com/SjuulArtreides/conversations/pull/870"],
     },
+    { ...session, id: "unlinked", title: "Unlinked session", prs: undefined },
   ]);
-  renderWithProviders(
-    <SessionSearchDialog open onOpenChange={vi.fn()} hostId="host-a" />,
-    { route: "/private/current?fullscreen=1" },
-  );
-  await userEvent.click(
-    await screen.findByRole("button", { name: "Open Local task" }),
-  );
-  expect(read).toHaveBeenCalledWith("host-a", expect.any(Function));
-  expect(api.listSessions).not.toHaveBeenCalled();
-  expect(navigate).toHaveBeenLastCalledWith(
-    "/private/private-one?fullscreen=1",
-  );
-  read.mockRestore();
+
+  try {
+    renderWithProviders(
+      <SessionSearchDialog open onOpenChange={vi.fn()} hostId="host-a" />,
+      { route: "/private/current?fullscreen=1" },
+    );
+    await screen.findByRole("button", { name: "Open Different PR" });
+    await screen.findByRole("button", { name: "Open Unlinked session" });
+    const user = userEvent.setup();
+    const search = screen.getByRole("searchbox", {
+      name: "Search sessions or PRs",
+    });
+
+    for (const query of [
+      "https://github.com/SjuulArtreides/conversations/pull/87",
+      "https://github.com/sjuulartreides/Conversations/pull/87/files?diff=split#top",
+      "sjuulartreides/conversations#87",
+    ]) {
+      await user.clear(search);
+      await user.paste(query);
+      await screen.findByRole("button", { name: "Open Local task" });
+      expect(screen.getAllByRole("button", { name: /^Open / })).toHaveLength(1);
+    }
+    await user.keyboard("{Enter}");
+    expect(read).toHaveBeenCalledWith("host-a", expect.any(Function));
+    expect(api.listSessions).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenLastCalledWith(
+      "/private/private-one?fullscreen=1&host=host-a",
+    );
+  } finally {
+    read.mockRestore();
+  }
 });
 
 it("puts an exact title before partial results in the shared quick switcher", async () => {
