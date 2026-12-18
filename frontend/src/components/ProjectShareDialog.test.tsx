@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ProjectShareDialog } from "./ProjectShareDialog";
@@ -20,6 +20,14 @@ const HOST_ID = "host-alpha";
 const PASSKEY_ID = "A".repeat(43);
 const HOST_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE";
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const ALEX_KEY = "BAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+const ALEX_KID = "taPq3iOv_j8YnZbhoTGKE_gTOpxk3V2LtkgsmuKUQxE";
+const ALICE_KEY = "BAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+const ALICE_KID = "9dtWKTUrDrLnOdh92g82oBLFkxWvONa2Z6l1TCCe1FU";
+const SHARED_KEY = "BAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+const SHARED_KID = "LYK_1GqSqE5Ba-HdwV9Cc_RPSYpgEBlioffFtvtAYJY";
+const BOB_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const BOB_KID = "Zmh6rfhivXdsj8GLjp-OIAiXFIVu4jOzkCpZHQ1fKSU";
 
 const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
 let showProject: (projectId: string) => void = () => {};
@@ -53,9 +61,9 @@ async function openTrust(listAfterTrust: AccessCredential[] = []) {
       display_name: "Alex",
       keys: [
         {
-          kid: "kid-alex-1",
+          kid: ALEX_KID,
           alg: "es256",
-          public_key: "BPubKeyAlex==",
+          public_key: ALEX_KEY,
           label: "Chrome on macOS",
           created_at: "2026-12-12T00:00:00Z",
         },
@@ -118,9 +126,9 @@ describe("ProjectShareDialog", () => {
         display_name: "Alex",
         keys: [
           {
-            kid: "kid-alex-1",
+            kid: ALEX_KID,
             alg: "es256",
-            public_key: "BPubKeyAlex==",
+            public_key: ALEX_KEY,
             label: "Chrome on macOS",
             created_at: "2026-12-12T00:00:00Z",
           },
@@ -129,7 +137,7 @@ describe("ProjectShareDialog", () => {
     ]);
     const trustSpy = vi
       .spyOn(hostControl, "trustPublishedBrowser")
-      .mockResolvedValue({ kid: "kid-alex-1" });
+      .mockResolvedValue({ kid: ALEX_KID });
 
     renderDialog();
     const input = await screen.findByLabelText("Add teammate");
@@ -155,8 +163,8 @@ describe("ProjectShareDialog", () => {
 
     await waitFor(() => {
       expect(trustSpy).toHaveBeenCalledWith(HOST_ID, {
-        kid: "kid-alex-1",
-        public_key: "BPubKeyAlex==",
+        kid: ALEX_KID,
+        public_key: ALEX_KEY,
         label: "alex@acme.dev",
         grants: [
           `history.read:project:${PROJECT_ID}`,
@@ -178,7 +186,7 @@ describe("ProjectShareDialog", () => {
             credId: PASSKEY_ID,
           }),
         )
-        .mockResolvedValue({ kid: "kid-alex-1" });
+        .mockResolvedValue({ kid: ALEX_KID });
       const user = await openTrust();
 
       expect(
@@ -280,7 +288,7 @@ describe("ProjectShareDialog", () => {
         canAdd,
       });
     const credential = {
-      kid: "kid-alex-1",
+      kid: ALEX_KID,
       label: "alex@acme.dev",
       alg: "es256",
       kind: "agent",
@@ -290,77 +298,61 @@ describe("ProjectShareDialog", () => {
       ],
     };
 
-    it("says the person already has access and lists them", async () => {
+    const withoutAccess = { ...credential, grants: [] };
+
+    it("says the person already has access, with the existing-key wording, and lists them", async () => {
       vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
         existing("alex@acme.dev", true),
       );
+      const add = vi.spyOn(hostControl, "addProjectGrant");
       await openTrust([credential]);
 
       expect(
         await screen.findByText(
-          "alex@acme.dev already has access to this project (private read).",
+          "This key already has the requested access to this project.",
         ),
       ).toBeInTheDocument();
-      const list = await screen.findByTestId("project-access-list");
-      expect(list).toHaveTextContent("alex@acme.dev");
+      expect(await screen.findByTestId("project-access-list")).toHaveTextContent(
+        "alex@acme.dev",
+      );
+      expect(add).not.toHaveBeenCalled();
     });
 
-    it("offers one click to give project access to the existing key", async () => {
+    it("adds the missing project access to the existing key without another click", async () => {
       vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
         existing("alex@acme.dev", false),
       );
       const add = vi.spyOn(hostControl, "addProjectGrant").mockResolvedValue(undefined);
-      const user = await openTrust();
+      await openTrust([withoutAccess]);
 
-      expect(
-        await screen.findByText(
-          "alex@acme.dev's browser is already trusted on your host as 'alex@acme.dev'.",
-        ),
-      ).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "Give project access" }));
       await waitFor(() =>
         expect(add).toHaveBeenCalledWith(
           PROJECT_ID,
-          "kid-alex-1",
+          ALEX_KID,
           ["history.read"],
           HOST_ID,
         ),
       );
       expect(
-        await screen.findByText(/Project shared \(private read on all sessions/),
-      ).toBeInTheDocument();
-    });
-
-    it("keeps the notice with a Sharing… button until the grant settles", async () => {
-      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
-        existing("alex@acme.dev", false),
-      );
-      let finish: () => void = () => {};
-      vi.spyOn(hostControl, "addProjectGrant").mockImplementation(
-        () => new Promise<void>((resolve) => (finish = resolve)),
-      );
-      const user = await openTrust();
-      await user.click(
-        await screen.findByRole("button", { name: "Give project access" }),
-      );
-      expect(await screen.findByRole("button", { name: "Sharing…" })).toBeDisabled();
-      await act(async () => finish());
-      await waitFor(() =>
-        expect(screen.queryByText(/already trusted on your host/)).not.toBeInTheDocument(),
-      );
-    });
-
-    it("does not offer one-click when the key was approved for less, and says why", async () => {
-      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
-        existing("alex@acme.dev", false, "agent", false),
-      );
-      await openTrust();
-      expect(
-        await screen.findByText(/approved for less access on your host/),
+        await screen.findByText(
+          "Added the missing project permissions to the enrolled key.",
+        ),
       ).toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Give project access" }),
       ).not.toBeInTheDocument();
+    });
+
+    it("does not add access the key was never approved for, and says why", async () => {
+      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
+        existing("alex@acme.dev", false, "agent", false),
+      );
+      const add = vi.spyOn(hostControl, "addProjectGrant").mockResolvedValue(undefined);
+      await openTrust([withoutAccess]);
+      expect(
+        await screen.findByText(/approved for less access on your host/),
+      ).toBeInTheDocument();
+      expect(add).not.toHaveBeenCalled();
     });
 
     it("shows nothing for the new project when a refusal lands after switching projects", async () => {
@@ -380,38 +372,31 @@ describe("ProjectShareDialog", () => {
       expect(add).not.toHaveBeenCalled();
     });
 
-    it("never offers the one-click when the existing label names someone else", async () => {
+    it("reuses a key the host knows under another name once the safety code is confirmed", async () => {
       vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
         existing("sjuul@acme.dev: Chrome", false),
       );
-      await openTrust();
+      const add = vi.spyOn(hostControl, "addProjectGrant").mockResolvedValue(undefined);
+      await openTrust([{ ...withoutAccess, label: "sjuul@acme.dev: Chrome" }]);
 
+      await waitFor(() =>
+        expect(add).toHaveBeenCalledWith(
+          PROJECT_ID,
+          ALEX_KID,
+          ["history.read"],
+          HOST_ID,
+        ),
+      );
       expect(
         await screen.findByText(
-          /alex@acme\.dev's browser is already trusted on your host as 'sjuul@acme\.dev: Chrome'\. That name doesn't include their email/,
+          "Added the missing project permissions to the enrolled key.",
         ),
       ).toBeInTheDocument();
-      expect(
-        screen.getByText(/Check the 6 words with them\. If they match, remove 'sjuul@acme\.dev: Chrome' in Host access/),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByRole("button", { name: "Open Host access on my laptop" }),
-      ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
-      // The page that opens brings that exact credential into view.
-      const open = vi.spyOn(hostControl, "openHostAccess").mockResolvedValue("opened");
-      await userEvent.click(
-        screen.getByRole("button", { name: "Open Host access on my laptop" }),
-      );
-      expect(open).toHaveBeenCalledWith(HOST_ID, "kid-alex-1");
-      expect(
-        screen.queryByRole("button", { name: "Give project access" }),
-      ).not.toBeInTheDocument();
     });
 
     it("shows the notice and lists the person right after a successful share", async () => {
       vi.spyOn(hostControl, "trustPublishedBrowser").mockResolvedValue({
-        kid: "kid-alex-1",
+        kid: ALEX_KID,
       });
       await openTrust([credential]);
       expect(
@@ -423,13 +408,206 @@ describe("ProjectShareDialog", () => {
     });
   });
 
+  describe("a published key already enrolled as an owner", () => {
+    const credential: AccessCredential = {
+      kid: ALEX_KID,
+      label: "alex@acme.dev: Chrome on macOS",
+      alg: "es256",
+      kind: "owner",
+      revoked: false,
+      grants: [{ cap: "history.read", session: `project:${PROJECT_ID}` }],
+    };
+
+    beforeEach(() => {
+      vi.spyOn(api, "userKeyDirectory").mockResolvedValue([
+        {
+          email: "alex@acme.dev",
+          display_name: "Alex",
+          keys: [
+            {
+              kid: credential.kid,
+              alg: "es256",
+              public_key: ALEX_KEY,
+              label: "Chrome on macOS",
+              created_at: "2026-12-12T00:00:00Z",
+            },
+          ],
+        },
+      ]);
+    });
+
+    it("shows existing host-wide access without enrolling or granting again", async () => {
+      vi.spyOn(hostControl, "listAccess").mockResolvedValue([
+        {
+          ...credential,
+          grants: [
+            { cap: "history.read", session: "*" },
+            { cap: "session.write", session: "*" },
+          ],
+        },
+      ]);
+      const trust = vi.spyOn(hostControl, "trustPublishedBrowser");
+      const grant = vi.spyOn(hostControl, "addProjectGrant");
+      const user = userEvent.setup();
+
+      renderDialog();
+      await user.type(await screen.findByLabelText("Add teammate"), "alex");
+      await user.click(await screen.findByText("alex@acme.dev"));
+
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "This browser already has host-wide read and typing access, including this project.",
+      );
+      expect(screen.queryByRole("button", { name: "Trust & allow" })).toBeNull();
+      expect(trust).not.toHaveBeenCalled();
+      expect(grant).not.toHaveBeenCalled();
+    });
+
+    it("ignores a directory fingerprint that does not match the published key", async () => {
+      vi.spyOn(hostControl, "listAccess").mockResolvedValue([credential]);
+      vi.mocked(api.userKeyDirectory).mockResolvedValue([
+        {
+          email: "alex@acme.dev",
+          display_name: "Alex",
+          keys: [
+            {
+              kid: credential.kid,
+              alg: "es256",
+              public_key: ALICE_KEY,
+              label: "Chrome on macOS",
+              created_at: "2026-12-12T00:00:00Z",
+            },
+          ],
+        },
+      ]);
+      const user = userEvent.setup();
+
+      renderDialog();
+      await user.type(await screen.findByLabelText("Add teammate"), "alex");
+      await user.click(await screen.findByText("alex@acme.dev"));
+
+      expect(await screen.findByText(/hasn’t enabled private sharing/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^(Trust & )?Allow$/i })).toBeNull();
+    });
+
+    it.each([null, "failed", "refused"] as const)(
+      "adds only the missing project grants (enrollment response: %s)",
+      async (enrollmentFailure) => {
+        const raced = enrollmentFailure !== null;
+        const enrolled = raced
+          ? { ...credential, grants: [{ cap: "history.read", session: "*" }] }
+          : credential;
+        const list = vi.spyOn(hostControl, "listAccess").mockResolvedValue([
+          enrolled,
+        ]);
+        if (raced) list.mockResolvedValueOnce([]);
+        const remove = vi.spyOn(hostControl, "removeProjectGrant").mockResolvedValue(undefined);
+        const trust = vi
+          .spyOn(hostControl, "trustPublishedBrowser")
+          .mockRejectedValue(
+            enrollmentFailure === "refused"
+              ? new HostControlError(
+                  "That browser is already trusted on your host.",
+                  "refused",
+                )
+              : new HostControlError(
+                  "The host could not complete the request.",
+                  "failed",
+                ),
+          );
+        const grant = vi.spyOn(hostControl, "addProjectGrant").mockImplementation(
+          async () => {
+            list.mockResolvedValue([
+              {
+                ...credential,
+                grants: [
+                  ...enrolled.grants,
+                  ...(raced ? [{ cap: "history.read", session: `project:${PROJECT_ID}` }] : []),
+                  { cap: "session.write", session: `project:${PROJECT_ID}` },
+                ],
+              },
+            ]);
+          },
+        );
+        const user = userEvent.setup();
+
+        renderDialog();
+        await user.type(await screen.findByLabelText("Add teammate"), "alex");
+        await user.click(await screen.findByText("alex@acme.dev"));
+        const allow = screen.getByRole("button", {
+          name: raced ? "Trust & allow" : "Allow",
+        });
+        expect(allow).toBeDisabled();
+        await user.click(
+          within(screen.getByTestId("project-share-draft-list")).getByRole(
+            "button",
+            { name: "Can type" },
+          ),
+        );
+        await user.click(
+          screen.getByRole("checkbox", {
+            name: /confirm safety code for alex@acme\.dev/i,
+          }),
+        );
+        await user.click(allow);
+
+        expect(await screen.findByTestId("project-access-list")).toHaveTextContent(
+          credential.label,
+        );
+        expect(grant).toHaveBeenCalledExactlyOnceWith(
+          PROJECT_ID,
+          credential.kid,
+          raced ? ["history.read", "session.write"] : ["session.write"],
+          HOST_ID,
+        );
+        expect(trust).toHaveBeenCalledTimes(raced ? 1 : 0);
+        expect(screen.queryByRole("alert")).toBeNull();
+
+        if (raced) {
+          await user.click(screen.getByRole("button", { name: "Remove project typing" }));
+          expect(remove).toHaveBeenCalledExactlyOnceWith(
+            PROJECT_ID,
+            credential.kid,
+            ["session.write"],
+            HOST_ID,
+          );
+        }
+      },
+    );
+
+    it("keeps a permission refusal when a fresh host lookup finds no enrolled key", async () => {
+      const access = vi.spyOn(hostControl, "listAccess").mockResolvedValue([]);
+      vi.spyOn(hostControl, "trustPublishedBrowser").mockRejectedValue(
+        new HostControlError("Remote approval is off.", "refused"),
+      );
+      const grant = vi.spyOn(hostControl, "addProjectGrant");
+      const user = userEvent.setup();
+
+      renderDialog();
+      await user.type(await screen.findByLabelText("Add teammate"), "alex");
+      await user.click(await screen.findByText("alex@acme.dev"));
+      await screen.findByTestId("project-share-code-alex@acme.dev");
+      await user.click(
+        screen.getByRole("checkbox", {
+          name: /confirm safety code for alex@acme\.dev/i,
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Remote approval is off.",
+      );
+      expect(access).toHaveBeenCalledTimes(2);
+      expect(grant).not.toHaveBeenCalled();
+    });
+  });
+
   it("shares in 1 click for an already-trusted teammate and toggles read/write/remove", async () => {
     const user = userEvent.setup();
     const listSpy = vi
       .spyOn(hostControl, "listAccess")
       .mockResolvedValueOnce([
         {
-          kid: "kid-alex-1",
+          kid: ALEX_KID,
           label: "alex@acme.dev",
           alg: "es256",
           kind: "agent",
@@ -439,7 +617,7 @@ describe("ProjectShareDialog", () => {
       ])
       .mockResolvedValue([
         {
-          kid: "kid-alex-1",
+          kid: ALEX_KID,
           label: "alex@acme.dev",
           alg: "es256",
           kind: "agent",
@@ -468,7 +646,7 @@ describe("ProjectShareDialog", () => {
     await waitFor(() => {
       expect(addSpy).toHaveBeenCalledWith(
         PROJECT_ID,
-        "kid-alex-1",
+        ALEX_KID,
         ["history.read"],
         HOST_ID,
       );
@@ -480,7 +658,7 @@ describe("ProjectShareDialog", () => {
     await waitFor(() => {
       expect(addSpy).toHaveBeenCalledWith(
         PROJECT_ID,
-        "kid-alex-1",
+        ALEX_KID,
         ["session.write"],
         HOST_ID,
       );
@@ -488,7 +666,7 @@ describe("ProjectShareDialog", () => {
 
     listSpy.mockResolvedValueOnce([
       {
-        kid: "kid-alex-1",
+        kid: ALEX_KID,
         label: "alex@acme.dev",
         alg: "es256",
         kind: "agent",
@@ -500,7 +678,7 @@ describe("ProjectShareDialog", () => {
     await waitFor(() => {
       expect(removeSpy).toHaveBeenCalledWith(
         PROJECT_ID,
-        "kid-alex-1",
+        ALEX_KID,
         ["history.read"],
         HOST_ID,
       );
@@ -511,7 +689,7 @@ describe("ProjectShareDialog", () => {
     const user = userEvent.setup();
     vi.spyOn(hostControl, "listAccess").mockResolvedValue([
       {
-        kid: "kid-alice-1",
+        kid: ALICE_KID,
         label: "alice@acme.dev",
         alg: "es256",
         kind: "agent",
@@ -525,9 +703,9 @@ describe("ProjectShareDialog", () => {
         display_name: "Bob",
         keys: [
           {
-            kid: "kid-alice-1",
+            kid: ALICE_KID,
             alg: "es256",
-            public_key: "BPubKeyAlice==",
+            public_key: ALICE_KEY,
             label: "Spoofed",
             created_at: "2026-12-12T00:00:00Z",
           },
@@ -541,9 +719,7 @@ describe("ProjectShareDialog", () => {
     await user.click(await screen.findByText("bob@acme.dev"));
 
     expect(
-      await screen.findByText(
-        /bob@acme\.dev's browser is already trusted on your host as 'alice@acme\.dev'/,
-      ),
+      await screen.findByText(/already trusted on your host as ‘alice@acme\.dev’/i),
     ).toBeInTheDocument();
     expect(
       screen.getByText("Already trusted on your host as 'alice@acme.dev'"),
@@ -589,9 +765,9 @@ describe("ProjectShareDialog", () => {
             display_name: "Alice",
             keys: [
               {
-                kid: "kid-shared-collision",
+                kid: SHARED_KID,
                 alg: "es256",
-                public_key: "BPubKeyShared==",
+                public_key: SHARED_KEY,
                 label: "Chrome",
                 created_at: "2026-12-12T00:00:00Z",
               },
@@ -606,9 +782,9 @@ describe("ProjectShareDialog", () => {
             display_name: "Bob",
             keys: [
               {
-                kid: "kid-shared-collision",
+                kid: SHARED_KID,
                 alg: "es256",
-                public_key: "BPubKeyShared==",
+                public_key: SHARED_KEY,
                 label: "Chrome",
                 created_at: "2026-12-12T00:00:00Z",
               },
@@ -637,7 +813,7 @@ describe("ProjectShareDialog", () => {
     expect(bobCheck).not.toBeChecked();
   });
 
-  it("shows an error alert instead of 'Only you' when access lookup fails", async () => {
+  it("shows an error alert instead of an empty access list when lookup fails", async () => {
     vi.spyOn(hostControl, "listAccess").mockRejectedValue(
       new Error("Unlock required"),
     );
@@ -647,7 +823,7 @@ describe("ProjectShareDialog", () => {
       await screen.findByText(/Could not check who currently has access/i),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/Only you can view this project right now/i),
+      screen.queryByText(/No project-specific grants yet/i),
     ).not.toBeInTheDocument();
   });
 
@@ -669,9 +845,9 @@ describe("ProjectShareDialog", () => {
         display_name: "Bob",
         keys: [
           {
-            kid: "kid-bob-agent",
+            kid: BOB_KID,
             alg: "ed25519",
-            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            public_key: BOB_KEY,
             label: "Bob MacBook (agent)",
             created_at: "2026-12-12T00:00:00Z",
           },
@@ -680,7 +856,7 @@ describe("ProjectShareDialog", () => {
     ]);
     const trustSpy = vi
       .spyOn(hostControl, "trustPublishedBrowser")
-      .mockResolvedValue({ kid: "kid-bob-agent" });
+      .mockResolvedValue({ kid: BOB_KID });
 
     renderDialog();
 
@@ -707,8 +883,8 @@ describe("ProjectShareDialog", () => {
 
     await waitFor(() => {
       expect(trustSpy).toHaveBeenCalledWith(HOST_ID, {
-        kid: "kid-bob-agent",
-        public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        kid: BOB_KID,
+        public_key: BOB_KEY,
         label: "bob@acme.dev",
         grants: [`history.read:project:${PROJECT_ID}`],
         kind: "agent",

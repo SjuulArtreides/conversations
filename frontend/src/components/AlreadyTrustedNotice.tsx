@@ -5,14 +5,14 @@ export function AlreadyTrustedNotice({
   email,
   label,
   noun,
-  busy,
+  busy = false,
   limit,
   onGive,
 }: {
   email: string;
   label: string;
-  noun: "project" | "session";
-  busy: boolean;
+  noun?: "project" | "session";
+  busy?: boolean;
   /** Plain words for why access cannot be added from here, when it cannot. */
   limit?: string;
   /** Absent when the existing key cannot be given access from here. */
@@ -29,7 +29,7 @@ export function AlreadyTrustedNotice({
       </span>
       {onGive && (
         <Button type="button" size="sm" disabled={busy} onClick={onGive}>
-          {busy ? "Sharing…" : `Give ${noun} access`}
+          {busy ? "Sharing…" : `Give ${noun ?? "session"} access`}
         </Button>
       )}
     </div>

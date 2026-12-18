@@ -4,6 +4,7 @@ import type { KeyDirectoryUser, PublishedBrowserKey } from "@/lib/api";
 import {
   hostControl,
   HostControlError,
+  type AlreadyTrusted,
   type RemoteApprovalOff,
 } from "@/lib/hostControl";
 import type { AccessCredential } from "@/lib/privateChannel";
@@ -13,6 +14,7 @@ import { useDebounce } from "@/lib/useDebounce";
 import { shareCode } from "@/lib/pairCode";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
 import { DESCRIPTOR_PREFIX, parseDescriptor } from "@/lib/hostStatements";
+import { fromBase64Url, toBase64Url } from "@/lib/hostAuth";
 import {
   buildSharedProjectLink,
   buildTrustLabel,
@@ -42,7 +44,6 @@ import {
 import { Button } from "./ui/button";
 import { RemoteApprovalNotice } from "./RemoteApprovalNotice";
 import { AlreadyTrustedNotice } from "./AlreadyTrustedNotice";
-import { AliasMismatchNotice } from "./AliasMismatchNotice";
 import { Input } from "./ui/input";
 
 interface ProjectShareDialogProps {
@@ -51,6 +52,64 @@ interface ProjectShareDialogProps {
   projectName: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+}
+
+async function fetchProjectShareDirectory(
+  hostId: string,
+  local: boolean,
+  query: string,
+): Promise<KeyDirectoryUser[]> {
+  const users = await fetchKeyDirectory(hostId, local, query);
+  return Promise.all(
+    users.map(async (user) => {
+      // The comparison code binds the public key, while an existing grant
+      // names its fingerprint. Validate the binding before offering either.
+      const keys = await Promise.all(
+        user.keys.map(async (key) => {
+          try {
+            const raw = fromBase64Url(key.public_key);
+            const hash = await crypto.subtle.digest("SHA-256", raw);
+            return toBase64Url(new Uint8Array(hash)) === key.kid ? key : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      return { ...user, keys: keys.filter((key) => key !== null) };
+    }),
+  );
+}
+
+function hasHostWideCap(
+  credential: AccessCredential,
+  cap: "history.read" | "session.write",
+): boolean {
+  return credential.kind === "owner" && hasScopedCap(credential, "*", cap);
+}
+
+function removableProjectCaps(credential: AccessCredential, scope: string) {
+  return (["history.read", "session.write"] as const).filter(
+    (cap) => hasScopedCap(credential, scope, cap) && !hasHostWideCap(credential, cap),
+  );
+}
+
+function missingProjectCaps(
+  credential: AccessCredential,
+  scope: string,
+  level: ShareAccessLevel,
+): string[] {
+  const caps: Array<"history.read" | "session.write"> = ["history.read"];
+  if (level === "write" && credential.alg !== "ed25519") {
+    caps.push("session.write");
+  }
+  return caps.filter((cap) => {
+    // The owner project listing is authorized by host-wide write access.
+    // Without it, the share link needs an explicit project read grant.
+    const coversSharedProject =
+      hasHostWideCap(credential, cap) &&
+      (cap !== "history.read" || hasHostWideCap(credential, "session.write"));
+    return !coversSharedProject && !hasScopedCap(credential, scope, cap);
+  });
 }
 
 /**
@@ -114,16 +173,8 @@ export function ProjectShareDialog({
   const [problem, setProblem] = React.useState<string | null>(null);
   const [alreadyTrusted, setAlreadyTrusted] = React.useState<{
     email: string;
-    kid: string;
     label: string;
-    level: ShareAccessLevel;
-    canGive: boolean;
     limited: boolean;
-  } | null>(null);
-  const [aliasMismatch, setAliasMismatch] = React.useState<{
-    email: string;
-    kid: string;
-    label: string;
   } | null>(null);
   const [remoteApproval, setRemoteApproval] = React.useState<{
     off: RemoteApprovalOff;
@@ -201,26 +252,27 @@ export function ProjectShareDialog({
 
   const projectCreds = React.useMemo(
     () =>
-      activeAgentCreds.filter(
+      (accessQuery.data ?? []).filter(
         (c) =>
-          hasScopedCap(c, scope, "history.read") ||
-          hasScopedCap(c, scope, "session.write"),
+          !c.revoked &&
+          (hasScopedCap(c, scope, "history.read") ||
+            hasScopedCap(c, scope, "session.write")),
       ),
-    [activeAgentCreds, scope],
+    [accessQuery.data, scope],
   );
 
   const searchResults = useQuery({
     queryKey: ["share-directory-search", hostId, local.local, debouncedSearch],
     queryFn: () =>
-      fetchKeyDirectory(hostId, local.local, debouncedSearch.trim()),
+      fetchProjectShareDirectory(hostId, local.local, debouncedSearch.trim()),
     enabled: open && debouncedSearch.trim().length > 0,
     staleTime: 15_000,
     retry: false,
   });
 
   React.useEffect(() => {
-    if (!open) return;
     dialogGen.current += 1;
+    if (!open) return;
     lookupGenByEmail.current = {};
     setProblem(null);
     setNotice(null);
@@ -240,7 +292,6 @@ export function ProjectShareDialog({
     setLinkCopied(false);
     setRemoteApproval(null);
     setAlreadyTrusted(null);
-    setAliasMismatch(null);
   }, [open, hostId, projectId]);
 
   React.useEffect(() => {
@@ -267,7 +318,7 @@ export function ProjectShareDialog({
       setLoadingEmail((prev) => ({ ...prev, [email]: true }));
       setLookupErrorByEmail((prev) => ({ ...prev, [email]: null }));
       try {
-        const users = await fetchKeyDirectory(hostId, local.local, email);
+        const users = await fetchProjectShareDirectory(hostId, local.local, email);
         if (
           dialogGen.current !== gen ||
           lookupGenByEmail.current[email] !== reqGen
@@ -409,21 +460,20 @@ export function ProjectShareDialog({
   };
 
   const grantProjectAccess = async (
-    kid: string,
+    credential: AccessCredential,
     level: ShareAccessLevel,
-    email?: string,
+    email: string,
   ) => {
     setProblem(null);
     setNotice(null);
-    setUpdatingKid(kid);
+    setUpdatingKid(credential.kid);
     try {
-      const caps =
-        level === "write"
-          ? ["history.read", "session.write"]
-          : ["history.read"];
-      await hostControl.addProjectGrant(projectId, kid, caps, hostId);
+      const caps = missingProjectCaps(credential, scope, level);
+      if (caps.length > 0) {
+        await hostControl.addProjectGrant(projectId, credential.kid, caps, hostId);
+      }
       await refreshAccess();
-      if (email) removeDraftPerson(email);
+      removeDraftPerson(email);
       setNotice(
         level === "write"
           ? "Project shared (can type in all sessions in this project)."
@@ -444,32 +494,17 @@ export function ProjectShareDialog({
     setNotice(null);
     setUpdatingKid(cred.kid);
     try {
-      const hasRead = hasScopedCap(cred, scope, "history.read");
-      const hasWrite = hasScopedCap(cred, scope, "session.write");
-      if (level === "write") {
-        const toAdd: string[] = [];
-        if (!hasRead) toAdd.push("history.read");
-        if (!hasWrite) toAdd.push("session.write");
-        if (toAdd.length > 0) {
-          await hostControl.addProjectGrant(projectId, cred.kid, toAdd, hostId);
-        }
-      } else {
-        if (!hasRead) {
-          await hostControl.addProjectGrant(
-            projectId,
-            cred.kid,
-            ["history.read"],
-            hostId,
-          );
-        }
-        if (hasWrite) {
-          await hostControl.removeProjectGrant(
-            projectId,
-            cred.kid,
-            ["session.write"],
-            hostId,
-          );
-        }
+      const toAdd = missingProjectCaps(cred, scope, level);
+      if (toAdd.length > 0) {
+        await hostControl.addProjectGrant(projectId, cred.kid, toAdd, hostId);
+      }
+      if (level === "read" && hasScopedCap(cred, scope, "session.write")) {
+        await hostControl.removeProjectGrant(
+          projectId,
+          cred.kid,
+          ["session.write"],
+          hostId,
+        );
       }
       await refreshAccess();
       setNotice(
@@ -489,16 +524,12 @@ export function ProjectShareDialog({
     setNotice(null);
     setUpdatingKid(cred.kid);
     try {
-      const caps: string[] = [];
-      if (hasScopedCap(cred, scope, "history.read")) caps.push("history.read");
-      if (hasScopedCap(cred, scope, "session.write")) {
-        caps.push("session.write");
-      }
+      const caps = removableProjectCaps(cred, scope);
       if (caps.length > 0) {
         await hostControl.removeProjectGrant(projectId, cred.kid, caps, hostId);
       }
       await refreshAccess();
-      setNotice(`Removed project access for ${cred.label}.`);
+      setNotice(`Removed project grants for ${cred.label}.`);
     } catch (err) {
       setProblem(hostShareProblem(err));
     } finally {
@@ -515,61 +546,113 @@ export function ProjectShareDialog({
     setNotice(null);
     setRemoteApproval(null);
     setAlreadyTrusted(null);
-    setAliasMismatch(null);
     setTrustingEmail(email);
     // A refusal or success that lands after the dialog moved to another
     // project or host must not touch the new one.
     const gen = dialogGen.current;
     try {
       const isMachineAgent = key.alg === "ed25519";
-      const label = buildTrustLabel(email, key.label, existingAgentLabels);
-      const grants = isMachineAgent
-        ? [`history.read:${scope}`]
-        : level === "write"
-          ? [`history.read:${scope}`, `session.write:${scope}`]
-          : [`history.read:${scope}`, "ceiling:session.write"];
-      await hostControl.trustPublishedBrowser(hostId, {
-        kid: key.kid,
-        public_key: key.public_key,
-        label,
-        grants,
-        kind: "agent",
-        ...(isMachineAgent ? { alg: "ed25519" as const } : {}),
-        compared: true,
-      });
+      let existing = accessQuery.data?.find(
+        (credential) =>
+          credential.kid === key.kid && credential.alg === key.alg,
+      );
+      let hostSaidTrusted: AlreadyTrusted | null = null;
+      if (!existing) {
+        const label = buildTrustLabel(email, key.label, existingAgentLabels);
+        const grants = isMachineAgent
+          ? [`history.read:${scope}`]
+          : level === "write"
+            ? [`history.read:${scope}`, `session.write:${scope}`]
+            : [`history.read:${scope}`, "ceiling:session.write"];
+        try {
+          await hostControl.trustPublishedBrowser(hostId, {
+            kid: key.kid,
+            public_key: key.public_key,
+            label,
+            grants,
+            kind: "agent",
+            ...(isMachineAgent ? { alg: "ed25519" as const } : {}),
+            compared: true,
+          });
+        } catch (error) {
+          hostSaidTrusted = alreadyTrustedOf(error);
+          const mightBeEnrolled =
+            error instanceof HostControlError
+              ? ["failed", "refused", "transport", "uncertain"].includes(error.code)
+              : error instanceof Error &&
+                error.message.startsWith("This key is already enrolled.");
+          if (!mightBeEnrolled) throw error;
+          if (dialogGen.current !== gen) return;
+
+          // Host versions report concurrent enrollment differently. Reuse
+          // only the same key confirmed by a fresh access list for this host.
+          const fresh = await queryClient
+            .fetchQuery({
+              queryKey: ["host-access-list", hostId],
+              queryFn: () => hostControl.listAccess(hostId),
+            })
+            .catch(() => null);
+          if (dialogGen.current !== gen) return;
+          existing = fresh?.find(
+            (credential) =>
+              credential.kid === key.kid && credential.alg === key.alg,
+          );
+          if (!existing) throw error;
+        }
+      }
+      if (existing) {
+        if (existing.revoked) {
+          throw new Error("This key was revoked on this host. Choose another key.");
+        }
+        const missing = missingProjectCaps(existing, scope, level);
+        if (missing.length > 0) {
+          if (hostSaidTrusted && !hostSaidTrusted.canAdd) {
+            setAlreadyTrusted({ email, label: existing.label, limited: true });
+            return;
+          }
+          await hostControl.addProjectGrant(
+            projectId,
+            existing.kid,
+            missing,
+            hostId,
+          );
+        } else {
+          setNotice(
+            hasHostWideCap(existing, "history.read") &&
+              (level === "read" || hasHostWideCap(existing, "session.write"))
+              ? "This browser already has host-wide access, including this project."
+              : "This key already has the requested access to this project.",
+          );
+          removeDraftPerson(email);
+          return;
+        }
+      }
+      if (dialogGen.current !== gen) return;
       await refreshAccess();
       if (dialogGen.current !== gen) return;
       removeDraftPerson(email);
       setNotice(
-        isMachineAgent
-          ? `Trusted ${email}’s coding agent key (MCP read-only) for this project.`
-          : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
+        existing
+          ? "Added the missing project permissions to the enrolled key."
+          : isMachineAgent
+            ? `Trusted ${email}’s coding agent key (MCP read-only) for this project.`
+            : `Trusted ${email} and shared this project (${level === "write" ? "can type" : "private read"}).`,
       );
     } catch (err) {
       if (dialogGen.current !== gen) return;
-      const existing = alreadyTrustedOf(err);
+      const refusedAsTrusted = alreadyTrustedOf(err);
       const off = remoteApprovalOffOf(err);
-      if (existing) {
-        const effective: ShareAccessLevel =
-          key.alg === "ed25519" ? "read" : level;
-        // Show the person under "People with project access" if they are there.
-        await refreshAccess().catch(() => undefined);
-        if (dialogGen.current !== gen) return;
-        const outcome = classifyAlreadyTrusted(email, existing);
+      if (refusedAsTrusted) {
+        // The host says this key is trusted but the fresh access list did not
+        // show it, so it cannot be reused here. Say so without granting.
+        const outcome = classifyAlreadyTrusted(email, refusedAsTrusted);
         if (outcome === "has_access") {
           removeDraftPerson(email);
-          setNotice(
-            `${email} already has access to this project (${effective === "write" ? "can type" : "private read"}).`,
-          );
-        } else if (outcome === "mismatch") {
-          setAliasMismatch({ email, kid: key.kid, label: existing.label });
+          setNotice("This key already has the requested access to this project.");
         } else {
           setAlreadyTrusted({
             email,
-            kid: key.kid,
-            label: existing.label,
-            level: effective,
-            canGive: outcome === "offer",
+            label: refusedAsTrusted.label,
             limited: outcome === "limited",
           });
         }
@@ -784,14 +867,6 @@ export function ProjectShareDialog({
                 );
                 const level = draftLevelByEmail[email] ?? "read";
                 const wantTrustAnother = !!trustAnotherFor[email];
-                const mismatched = mismatchedDirCreds(email);
-                const knownLabel =
-                  mismatched[0]?.label ??
-                  (aliasMismatch?.email === email
-                    ? aliasMismatch.label
-                    : alreadyTrusted?.email === email
-                      ? alreadyTrusted.label
-                      : null);
 
                 if (trusted.length > 0 && !wantTrustAnother) {
                   return (
@@ -883,7 +958,7 @@ export function ProjectShareDialog({
                                   disabled={updatingKid === cred.kid}
                                   onClick={() =>
                                     void grantProjectAccess(
-                                      cred.kid,
+                                      cred,
                                       isMachineAgent ? "read" : level,
                                       email,
                                     )
@@ -925,6 +1000,20 @@ export function ProjectShareDialog({
                     : (candidateKeys[0]?.kid ?? "");
                 const chosenKey =
                   candidateKeys.find((k) => k.kid === chosenKid) ?? null;
+                const existing = accessQuery.data?.find(
+                  (credential) =>
+                    credential.kid === chosenKid && credential.alg === chosenKey?.alg,
+                );
+                const mismatched = mismatchedDirCreds(email);
+                const knownLabel =
+                  existing?.label ??
+                  (alreadyTrusted?.email === email
+                    ? alreadyTrusted.label
+                    : null);
+                const hostWideRead =
+                  existing && hasHostWideCap(existing, "history.read");
+                const hostWideWrite =
+                  existing && hasHostWideCap(existing, "session.write");
                 const code = chosenKey ? codesByKid[chosenKey.kid] : null;
                 const confirmKey = chosenKey
                   ? `${hostId}:${email}:${chosenKey.kid}`
@@ -998,19 +1087,17 @@ export function ProjectShareDialog({
                       </div>
                     ) : (
                       <div className="space-y-2.5">
-                        {mismatched.length > 0 &&
-                          aliasMismatch?.email !== email && (
-                            <AliasMismatchNotice
-                              hostId={hostId}
-                              email={email}
-                              label={mismatched[0].label}
-                              kid={mismatched[0].kid}
-                              onRetry={() => {
-                                void refreshAccess();
-                                void lookupDirectoryUser(email);
-                              }}
-                            />
-                          )}
+                        {mismatched.length > 0 && (
+                          <p
+                            role="alert"
+                            className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
+                          >
+                            This browser is already trusted on your host as
+                            &lsquo;{mismatched[0].label}&rsquo;, not as {email}.
+                            Only continue if {email} confirms the 6 words below
+                            on their own screen.
+                          </p>
+                        )}
                         {candidateKeys.length > 1 && (
                           <div className="space-y-1">
                             <label
@@ -1041,114 +1128,135 @@ export function ProjectShareDialog({
                           </div>
                         )}
 
-                        <div className="rounded-md border border-border/70 bg-background/70 p-2.5">
-                          <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                            Safety code ({chosenKey.label})
-                          </div>
-                          <div
-                            className="mt-1 font-mono text-sm font-semibold tracking-wide text-foreground"
-                            data-testid={`project-share-code-${email}`}
-                          >
-                            {code ?? "Computing code…"}
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            {chosenKey.alg === "ed25519"
-                              ? `Ask ${email} to confirm these 6 words match on their project page (Connected machines → Agent search). Coding agents only get read-only MCP search for sessions in this project.`
-                              : `Ask ${email} to confirm these 6 words match on their screen. You only do this once for this browser.`}
+                        {existing?.revoked ? (
+                          <p className="text-xs text-muted-foreground">
+                            This key was revoked on this host. Choose another key.
                           </p>
-                        </div>
-
-                        {chosenKey.alg === "ed25519" ? (
-                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                            <span>Project access</span>
-                            <span className="rounded bg-muted px-2 py-0.5 font-medium text-foreground">
-                              MCP read-only
-                            </span>
-                          </div>
+                        ) : hostWideRead && hostWideWrite ? (
+                          <p role="status" className="text-xs text-muted-foreground">
+                            This browser already has host-wide read and typing
+                            access, including this project.
+                          </p>
                         ) : (
                           <>
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-xs text-muted-foreground">
-                                Project access
-                              </span>
-                              <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
-                                <button
-                                  type="button"
-                                  className={`rounded px-2 py-0.5 ${
-                                    level === "read"
-                                      ? "bg-accent font-medium text-foreground"
-                                      : "text-muted-foreground"
-                                  }`}
-                                  onClick={() =>
-                                    setDraftLevelByEmail((prev) => ({
-                                      ...prev,
-                                      [email]: "read",
-                                    }))
-                                  }
-                                >
-                                  Private read
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`rounded px-2 py-0.5 ${
-                                    level === "write"
-                                      ? "bg-accent font-medium text-foreground"
-                                      : "text-muted-foreground"
-                                  }`}
-                                  onClick={() =>
-                                    setDraftLevelByEmail((prev) => ({
-                                      ...prev,
-                                      [email]: "write",
-                                    }))
-                                  }
-                                >
-                                  Can type
-                                </button>
-                              </div>
-                            </div>
-                            {level === "write" && (
+                            {(hostWideRead || hostWideWrite) && (
                               <p className="text-xs text-muted-foreground">
-                                Can type lets {email} type into any current or
-                                future session in this project (including
-                                triggering agent commands).
+                                This browser already has host-wide permissions.
+                                A project grant adds only the missing access.
                               </p>
                             )}
+                            <div className="rounded-md border border-border/70 bg-background/70 p-2.5">
+                              <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                                Safety code ({chosenKey.label})
+                              </div>
+                              <div
+                                className="mt-1 font-mono text-sm font-semibold tracking-wide text-foreground"
+                                data-testid={`project-share-code-${email}`}
+                              >
+                                {code ?? "Computing code…"}
+                              </div>
+                              <p className="mt-1 text-xs text-muted-foreground">
+                                {chosenKey.alg === "ed25519"
+                                  ? `Ask ${email} to confirm these 6 words match on their project page (Connected machines → Agent search). Coding agents only get read-only MCP search for sessions in this project.`
+                                  : `Ask ${email} to confirm these 6 words match on their screen. You only do this once for this browser.`}
+                              </p>
+                            </div>
+
+                            {chosenKey.alg === "ed25519" ? (
+                              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                                <span>Project access</span>
+                                <span className="rounded bg-muted px-2 py-0.5 font-medium text-foreground">
+                                  MCP read-only
+                                </span>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-xs text-muted-foreground">
+                                    Project access
+                                  </span>
+                                  <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
+                                    <button
+                                      type="button"
+                                      className={`rounded px-2 py-0.5 ${
+                                        level === "read"
+                                          ? "bg-accent font-medium text-foreground"
+                                          : "text-muted-foreground"
+                                      }`}
+                                      onClick={() =>
+                                        setDraftLevelByEmail((prev) => ({
+                                          ...prev,
+                                          [email]: "read",
+                                        }))
+                                      }
+                                    >
+                                      Private read
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`rounded px-2 py-0.5 ${
+                                        level === "write"
+                                          ? "bg-accent font-medium text-foreground"
+                                          : "text-muted-foreground"
+                                      }`}
+                                      onClick={() =>
+                                        setDraftLevelByEmail((prev) => ({
+                                          ...prev,
+                                          [email]: "write",
+                                        }))
+                                      }
+                                    >
+                                      Can type
+                                    </button>
+                                  </div>
+                                </div>
+                                {level === "write" && (
+                                  <p className="text-xs text-muted-foreground">
+                                    Can type lets {email} type into any current or
+                                    future session in this project (including
+                                    triggering agent commands).
+                                  </p>
+                                )}
+                              </>
+                            )}
+
+                            <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                aria-label={`Confirm safety code for ${email}`}
+                                checked={confirmed}
+                                onChange={(e) =>
+                                  setConfirmedByKey((prev) => ({
+                                    ...prev,
+                                    [confirmKey]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span>
+                                I confirmed the 6-word safety code matches {email}’s
+                                screen.
+                              </span>
+                            </label>
+
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={
+                                !confirmed || !code || trustingEmail === email
+                              }
+                              onClick={() =>
+                                void trustAndAllow(email, chosenKey, level)
+                              }
+                            >
+                              {trustingEmail === email
+                                ? "Allowing…"
+                                : existing
+                                  ? "Allow"
+                                  : "Trust & allow"}
+                            </Button>
                           </>
                         )}
-
-                        <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
-                          <input
-                            type="checkbox"
-                            className="mt-0.5"
-                            aria-label={`Confirm safety code for ${email}`}
-                            checked={confirmed}
-                            onChange={(e) =>
-                              setConfirmedByKey((prev) => ({
-                                ...prev,
-                                [confirmKey]: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span>
-                            I confirmed the 6-word safety code matches {email}’s
-                            screen.
-                          </span>
-                        </label>
-
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={
-                            !confirmed || !code || trustingEmail === email
-                          }
-                          onClick={() =>
-                            void trustAndAllow(email, chosenKey, level)
-                          }
-                        >
-                          {trustingEmail === email
-                            ? "Trusting…"
-                            : "Trust & allow"}
-                        </Button>
                       </div>
                     )}
                   </div>
@@ -1159,7 +1267,7 @@ export function ProjectShareDialog({
 
           <div className="space-y-2">
             <div className="text-xs font-medium text-muted-foreground">
-              People with project access
+              Project-specific access
             </div>
             {accessQuery.isLoading ? (
               <p className="text-xs text-muted-foreground">
@@ -1190,15 +1298,18 @@ export function ProjectShareDialog({
               </div>
             ) : projectCreds.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                Only you can view this project right now.
+                No project-specific grants yet.
               </p>
             ) : (
               <ul className="space-y-1.5" data-testid="project-access-list">
                 {projectCreds.map((cred) => {
                   const isMachineAgent = cred.alg === "ed25519";
+                  const hostWideRead = hasHostWideCap(cred, "history.read");
+                  const hostWideWrite = hasHostWideCap(cred, "session.write");
+                  const removableCaps = removableProjectCaps(cred, scope);
                   const canWrite =
                     !isMachineAgent &&
-                    hasScopedCap(cred, scope, "session.write");
+                    (hostWideWrite || hasScopedCap(cred, scope, "session.write"));
                   const busyCred = updatingKid === cred.kid;
                   return (
                     <li
@@ -1207,6 +1318,11 @@ export function ProjectShareDialog({
                     >
                       <span className="min-w-0 truncate text-sm text-foreground">
                         {cred.label}
+                        {(hostWideRead || hostWideWrite) && (
+                          <span className="ml-2 text-xs text-muted-foreground">
+                            Also has host-wide access
+                          </span>
+                        )}
                       </span>
                       <div className="flex items-center gap-1.5">
                         {isMachineAgent ? (
@@ -1217,7 +1333,7 @@ export function ProjectShareDialog({
                           <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
                             <button
                               type="button"
-                              disabled={busyCred}
+                              disabled={busyCred || hostWideWrite}
                               aria-pressed={!canWrite}
                               className={`rounded px-2 py-0.5 ${
                                 !canWrite
@@ -1249,15 +1365,19 @@ export function ProjectShareDialog({
                             </button>
                           </div>
                         )}
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={busyCred}
-                          onClick={() => void removeProjectCredAccess(cred)}
-                        >
-                          Remove
-                        </Button>
+                        {removableCaps.length > 0 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busyCred}
+                            onClick={() => void removeProjectCredAccess(cred)}
+                          >
+                            {hostWideRead && removableCaps.includes("session.write")
+                              ? "Remove project typing"
+                              : "Remove"}
+                          </Button>
+                        )}
                       </div>
                     </li>
                   );
@@ -1294,39 +1414,13 @@ export function ProjectShareDialog({
           ) : null}
 
           {notice && <p className="text-xs text-muted-foreground">{notice}</p>}
-          {aliasMismatch && (
-            <AliasMismatchNotice
-              hostId={hostId}
-              email={aliasMismatch.email}
-              label={aliasMismatch.label}
-              kid={aliasMismatch.kid}
-              onRetry={() => {
-                setAliasMismatch(null);
-                void refreshAccess();
-              }}
-            />
-          )}
           {alreadyTrusted && (
             <AlreadyTrustedNotice
               email={alreadyTrusted.email}
               label={alreadyTrusted.label}
-              noun="project"
-              busy={updatingKid === alreadyTrusted.kid}
               limit={
                 alreadyTrusted.limited
                   ? alreadyTrustedLimit(alreadyTrusted.email)
-                  : undefined
-              }
-              onGive={
-                alreadyTrusted.canGive
-                  ? () => {
-                      const pending = alreadyTrusted;
-                      void grantProjectAccess(
-                        pending.kid,
-                        pending.level,
-                        pending.email,
-                      ).then(() => setAlreadyTrusted(null));
-                    }
                   : undefined
               }
             />
