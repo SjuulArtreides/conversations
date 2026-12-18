@@ -24,6 +24,8 @@ import {
   alreadyTrustedLimit,
   alreadyTrustedOf,
   classifyAlreadyTrusted,
+  credentialEmail,
+  hasScopedCap,
   remoteApprovalOffOf,
 } from "@/lib/shareHelpers";
 import { buildSharedLink } from "@/routes/SharedSession";
@@ -61,17 +63,6 @@ function hostProblem(err: unknown): string {
     return "The host is offline. The published copy stays as it is until the host is back.";
   }
   return err instanceof Error ? err.message : String(err);
-}
-
-/** Extract the normalized email from an agent credential label (`alice@x.com` or `alice@x.com: Chrome`). */
-function credentialEmail(label: string): string {
-  const trimmed = label.trim().toLowerCase();
-  const colon = trimmed.indexOf(":");
-  if (colon > 0) {
-    const prefix = trimmed.slice(0, colon).trim();
-    if (EMAIL_RE.test(prefix)) return prefix;
-  }
-  return trimmed;
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -133,6 +124,39 @@ function hasSessionCap(
   cap: "history.read" | "session.write",
 ): boolean {
   return cred.grants.some((g) => g.cap === cap && g.session === sessionId);
+}
+
+/** Owner access is identified by the target host's labels and grants. */
+function ownerBrowserAccess(
+  credentials: AccessCredential[],
+  email: string,
+  sessionId: string,
+): AccessLevel | "trusted" | null {
+  let access: AccessLevel | "trusted" | null = null;
+  for (const credential of credentials) {
+    if (
+      credential.kind !== "owner" ||
+      credential.alg !== "es256" ||
+      credential.revoked ||
+      credentialEmail(credential.label) !== email
+    ) {
+      continue;
+    }
+    access ??= "trusted";
+    if (
+      hasScopedCap(credential, "*", "history.read") ||
+      hasSessionCap(credential, sessionId, "history.read")
+    ) {
+      if (
+        hasScopedCap(credential, "*", "session.write") ||
+        hasSessionCap(credential, sessionId, "session.write")
+      ) {
+        return "write";
+      }
+      access = "read";
+    }
+  }
+  return access;
 }
 
 /** Strip control characters and clamp to `maxBytes` UTF-8 bytes without splitting a code point. */
@@ -1156,6 +1180,51 @@ export function SessionShareDialog({
                         className="text-xs text-muted-foreground underline hover:text-foreground"
                       >
                         Trust another browser for {email}
+                      </button>
+                    </li>
+                  );
+                }
+
+                const ownerAccess = ownerBrowserAccess(
+                  access.data ?? [],
+                  email,
+                  sessionId,
+                );
+                if (
+                  ownerAccess &&
+                  !showTrustAnother &&
+                  (ownerAccess !== "trusted" || trustedNotGranted.length === 0)
+                ) {
+                  return (
+                    <li
+                      key={email}
+                      data-testid={`person-${email}`}
+                      className="space-y-2 rounded-md border border-border p-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="break-all text-sm font-medium">{email}</p>
+                        <button
+                          type="button"
+                          onClick={() => dismissDraft(email)}
+                          aria-label={`Dismiss ${email}`}
+                          className="text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {ownerAccess === "write"
+                          ? "Their approved owner browser can already read and type in this session."
+                          : ownerAccess === "read"
+                            ? "Their approved owner browser can already read this session."
+                            : "Their browser is already trusted as an owner device. Manage its permissions in Host access."}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => openTrustAnother(email)}
+                        className="text-xs text-muted-foreground underline hover:text-foreground"
+                      >
+                        Trust a different browser for {email}
                       </button>
                     </li>
                   );

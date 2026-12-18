@@ -932,8 +932,69 @@ describe("private session view", () => {
     ).toBeInTheDocument();
     await user.type(search, "owner@example.com{Enter}");
     expect(
-      await screen.findByText(/already enrolled as an owner device/i),
+      await screen.findByText(
+        /approved owner browser can already read this session/i,
+      ),
     ).toBeInTheDocument();
+  });
+
+  it("shows trusted owner access before offering a different published browser", async () => {
+    const trustedKey = {
+      kid: "O".repeat(43),
+      alg: "es256" as const,
+      public_key: "O".repeat(88),
+      label: "Chrome",
+      created_at: "2026-12-08T10:00:00Z",
+    };
+    const newKey = {
+      ...trustedKey,
+      kid: "N".repeat(43),
+      public_key: "N".repeat(88),
+      label: "My browser",
+      created_at: "2026-12-10T10:00:00Z",
+    };
+    vi.mocked(hostControl.listAccess).mockResolvedValue([
+      {
+        kid: trustedKey.kid,
+        label: "alice@example.com: Chrome",
+        alg: "es256",
+        kind: "owner",
+        revoked: false,
+        grants: [
+          { cap: "history.read", session: "*" },
+          { cap: "session.write", session: "*" },
+        ],
+      },
+    ]);
+    vi.mocked(api.userKeyDirectory).mockResolvedValue([
+      { email: "alice@example.com", display_name: "Alice", keys: [newKey] },
+    ]);
+
+    put(message("u1", "user", [{ type: "text", text: "hello" }]));
+    view();
+    await screen.findByText("hello");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Share…" }));
+    await user.type(screen.getByLabelText("Add teammate"), "alice");
+    await user.click(await screen.findByText("alice@example.com"));
+
+    const row = within(await screen.findByTestId("person-alice@example.com"));
+    expect(
+      row.getByText(/approved owner browser can already read and type/i),
+    ).toBeVisible();
+    expect(row.queryByText("First-time safety code")).toBeNull();
+    expect(row.queryByRole("checkbox")).toBeNull();
+    expect(row.queryByRole("button", { name: "Trust & allow" })).toBeNull();
+    expect(hostControl.addGrant).not.toHaveBeenCalled();
+    expect(hostControl.trustPublishedBrowser).not.toHaveBeenCalled();
+
+    await user.click(
+      row.getByRole("button", {
+        name: "Trust a different browser for alice@example.com",
+      }),
+    );
+    expect(await row.findByTestId(`share-code-${newKey.kid}`)).toBeVisible();
+    expect(row.getByRole("button", { name: "Trust & allow" })).toBeDisabled();
   });
 
   it("refuses to alias an already-trusted key onto another teammate when the directory lies", async () => {
@@ -1086,11 +1147,11 @@ describe("private session view", () => {
     );
     expect(hostControl.trustPublishedBrowser).not.toHaveBeenCalled();
 
-    // Carol only has an owner device key, not a colleague agent key.
+    // An owner without read access still has an approved browser.
     await user.type(input, "carol@example.com{Enter}");
     const carolRow = await screen.findByTestId("person-carol@example.com");
     expect(
-      within(carolRow).getByText(/has not enabled private sharing/i),
+      within(carolRow).getByText(/already trusted as an owner device/i),
     ).toBeInTheDocument();
   });
 
