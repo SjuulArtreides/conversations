@@ -245,7 +245,7 @@ export function SessionShareDialog({
   const [draftLevelByEmail, setDraftLevelByEmail] = React.useState<
     Record<string, AccessLevel>
   >({});
-  const [confirmedByKid, setConfirmedByKid] = React.useState<
+  const [confirmedByRecipient, setConfirmedByRecipient] = React.useState<
     Record<string, boolean>
   >({});
   const [codesByKid, setCodesByKid] = React.useState<Record<string, string>>(
@@ -253,7 +253,7 @@ export function SessionShareDialog({
   );
   const [trustingEmail, setTrustingEmail] = React.useState<string | null>(null);
   const [updatingKid, setUpdatingKid] = React.useState<string | null>(null);
-  const [trustAnotherFor, setTrustAnotherFor] = React.useState<
+  const [verifyingDeviceFor, setVerifyingDeviceFor] = React.useState<
     Record<string, boolean>
   >({});
   const [linkCopied, setLinkCopied] = React.useState(false);
@@ -372,11 +372,11 @@ export function SessionShareDialog({
     setLookupErrorByEmail({});
     setSelectedKeyByEmail({});
     setDraftLevelByEmail({});
-    setConfirmedByKid({});
+    setConfirmedByRecipient({});
     setCodesByKid({});
     setTrustingEmail(null);
     setUpdatingKid(null);
-    setTrustAnotherFor({});
+    setVerifyingDeviceFor({});
     setRemoteApproval(null);
     setAlreadyTrusted(null);
     setAliasMismatch(null);
@@ -423,7 +423,9 @@ export function SessionShareDialog({
 
   const activeAgentCreds = React.useMemo(
     () =>
-      (access.data ?? []).filter((c) => c.kind === "agent" && !c.revoked),
+      (access.data ?? []).filter(
+        (c) => c.kind === "agent" && c.alg === "es256" && !c.revoked,
+      ),
     [access.data],
   );
 
@@ -535,15 +537,18 @@ export function SessionShareDialog({
 
   const dismissDraft = (email: string) => {
     setDraftPeople((prev) => prev.filter((e) => e !== email));
-    setTrustAnotherFor((prev) => {
+    setVerifyingDeviceFor((prev) => {
       const next = { ...prev };
       delete next[email];
       return next;
     });
   };
 
-  const openTrustAnother = (email: string) => {
-    setTrustAnotherFor((prev) => ({ ...prev, [email]: true }));
+  const openDeviceVerification = (email: string, level?: AccessLevel) => {
+    if (level) {
+      setDraftLevelByEmail((prev) => ({ ...prev, [email]: level }));
+    }
+    setVerifyingDeviceFor((prev) => ({ ...prev, [email]: true }));
     void lookupPersonKeys(email);
   };
 
@@ -633,89 +638,72 @@ export function SessionShareDialog({
     }
   };
 
-  const changeSessionLevel = async (
+  const updatePersonAccess = async (
     email: string,
-    cred: AccessCredential,
-    target: AccessLevel,
+    credentials: AccessCredential[],
+    target: AccessLevel | "remove",
   ) => {
-    if (anyPrivateBusy) return;
-    const currentlyWrite = hasSessionCap(cred, sessionId, "session.write");
-    const currentlyRead = hasSessionCap(cred, sessionId, "history.read");
-    if (target === "write" && currentlyWrite && currentlyRead) return;
-    if (target === "read" && !currentlyWrite && currentlyRead) return;
+    if (anyPrivateBusy || credentials.length === 0) return;
     const openCycle = dialogGen.current;
-    setUpdatingKid(cred.kid);
+    setUpdatingKid(credentials[0].kid);
     setProblem(null);
     setNote(null);
-    try {
-      if (target === "write") {
-        await hostControl.addGrant(
-          sessionId,
-          cred.kid,
-          ["history.read", "session.write"],
-          hostId,
-        );
-        if (dialogGen.current === openCycle) {
-          setNote(`${email} can now type into this session.`);
-        }
-      } else {
-        if (!currentlyRead) {
-          await hostControl.addGrant(
-            sessionId,
-            cred.kid,
-            ["history.read"],
-            hostId,
-          );
-        }
-        if (currentlyWrite) {
-          await hostControl.removeGrant(
-            sessionId,
-            cred.kid,
-            ["session.write"],
-            hostId,
-          );
-        }
-        if (dialogGen.current === openCycle) {
-          setNote(`${email} is now private read-only on this session.`);
-        }
-      }
-      await queryClient.invalidateQueries({
-        queryKey: ["host-access", hostId],
-      });
-    } catch (err) {
-      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
-    } finally {
-      if (dialogGen.current === openCycle) setUpdatingKid(null);
-    }
-  };
 
-  const removeSessionAccess = async (email: string, cred: AccessCredential) => {
-    if (anyPrivateBusy) return;
-    const caps: string[] = [];
-    if (hasSessionCap(cred, sessionId, "history.read")) {
-      caps.push("history.read");
+    const results = await Promise.allSettled(
+      credentials.map(async (cred) => {
+        const canRead = hasSessionCap(cred, sessionId, "history.read");
+        const canWrite = hasSessionCap(cred, sessionId, "session.write");
+        if (target === "remove") {
+          const caps = [
+            ...(canRead ? ["history.read"] : []),
+            ...(canWrite ? ["session.write"] : []),
+          ];
+          if (caps.length > 0) {
+            await hostControl.removeGrant(sessionId, cred.kid, caps, hostId);
+          }
+        } else if (target === "write") {
+          if (!canRead || !canWrite) {
+            await hostControl.addGrant(
+              sessionId,
+              cred.kid,
+              ["history.read", "session.write"],
+              hostId,
+            );
+          }
+        } else {
+          if (canWrite) {
+            await hostControl.removeGrant(
+              sessionId,
+              cred.kid,
+              ["session.write"],
+              hostId,
+            );
+          }
+          if (!canRead) {
+            await hostControl.addGrant(sessionId, cred.kid, ["history.read"], hostId);
+          }
+        }
+      }),
+    );
+
+    await queryClient.invalidateQueries({ queryKey: ["host-access", hostId] });
+    if (dialogGen.current !== openCycle) return;
+    setUpdatingKid(null);
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length > 0) {
+      setProblem(
+        `Could not update ${failures.length} of ${credentials.length} verified devices for ${email}: ${hostProblem(failures[0].reason)}`,
+      );
+      return;
     }
-    if (hasSessionCap(cred, sessionId, "session.write")) {
-      caps.push("session.write");
-    }
-    if (caps.length === 0) return;
-    const openCycle = dialogGen.current;
-    setUpdatingKid(cred.kid);
-    setProblem(null);
-    setNote(null);
-    try {
-      await hostControl.removeGrant(sessionId, cred.kid, caps, hostId);
-      await queryClient.invalidateQueries({
-        queryKey: ["host-access", hostId],
-      });
-      if (dialogGen.current === openCycle) {
-        setNote(`Removed ${email}’s private access to this session.`);
-      }
-    } catch (err) {
-      if (dialogGen.current === openCycle) setProblem(hostProblem(err));
-    } finally {
-      if (dialogGen.current === openCycle) setUpdatingKid(null);
-    }
+    setDraftPeople((prev) => prev.filter((person) => person !== email));
+    setNote(
+      target === "remove"
+        ? `Removed ${email}’s direct access to this session.`
+        : target === "write"
+          ? `${email} can now read and type into this session.`
+          : `${email} can now read this session privately.`,
+    );
   };
 
   const trustAndAllow = async (
@@ -723,11 +711,12 @@ export function SessionShareDialog({
     key: PublishedBrowserKey,
     level: AccessLevel,
   ) => {
+    const confirmation = `${email}:${key.kid}`;
     if (
       anyPrivateBusy ||
       !myHostKey ||
       !codesByKid[key.kid] ||
-      !confirmedByKid[key.kid]
+      !confirmedByRecipient[confirmation]
     ) {
       return;
     }
@@ -757,12 +746,12 @@ export function SessionShareDialog({
       });
       if (dialogGen.current !== openCycle) return;
       setDraftPeople((prev) => prev.filter((e) => e !== email));
-      setConfirmedByKid((prev) => {
+      setConfirmedByRecipient((prev) => {
         const next = { ...prev };
-        delete next[key.kid];
+        delete next[confirmation];
         return next;
       });
-      setTrustAnotherFor((prev) => {
+      setVerifyingDeviceFor((prev) => {
         const next = { ...prev };
         delete next[email];
         return next;
@@ -1029,15 +1018,25 @@ export function SessionShareDialog({
               {peopleList.map((email) => {
                 const matched = matchedAgentCreds(email);
                 const granted = matched.filter(
-                  (c) =>
-                    hasSessionCap(c, sessionId, "history.read") ||
-                    hasSessionCap(c, sessionId, "session.write"),
+                  (cred) =>
+                    hasSessionCap(cred, sessionId, "history.read") ||
+                    hasSessionCap(cred, sessionId, "session.write"),
                 );
-                const trustedNotGranted = matched.filter(
-                  (c) =>
-                    !hasSessionCap(c, sessionId, "history.read") &&
-                    !hasSessionCap(c, sessionId, "session.write"),
+                const allRead =
+                  matched.length > 0 &&
+                  matched.every((cred) => hasSessionCap(cred, sessionId, "history.read"));
+                const allWrite = matched.every((cred) =>
+                  hasSessionCap(cred, sessionId, "session.write"),
                 );
+                const anyWrite = granted.some((cred) =>
+                  hasSessionCap(cred, sessionId, "session.write"),
+                );
+                const currentLevel =
+                  allRead && allWrite
+                    ? "write"
+                    : allRead && !anyWrite
+                      ? "read"
+                      : null;
                 const dirEntry = directoryByEmail[email];
                 const publishedKeys = newestEs256Keys(dirEntry?.keys ?? []);
                 const untrustedPublished = publishedKeys.filter(
@@ -1059,142 +1058,117 @@ export function SessionShareDialog({
                       credentialEmail(c.label) !== email,
                   );
                 const level: AccessLevel = draftLevelByEmail[email] ?? "read";
-                const showTrustAnother = !!trustAnotherFor[email];
+                const verifyingDevice = !!verifyingDeviceFor[email];
+                const ownerAccess = ownerBrowserAccess(
+                  access.data ?? [],
+                  email,
+                  sessionId,
+                );
 
-                // State A: Already granted on this session.
-                if (granted.length > 0 && !showTrustAnother) {
+                if (
+                  matched.length > 0 &&
+                  !verifyingDevice &&
+                  (granted.length > 0 || !ownerAccess || ownerAccess === "trusted")
+                ) {
+                  const hasAccess = granted.length > 0;
+                  const chooseLevel = (next: AccessLevel) => {
+                    if (hasAccess) {
+                      void updatePersonAccess(email, matched, next);
+                    } else {
+                      setDraftLevelByEmail((prev) => ({ ...prev, [email]: next }));
+                    }
+                  };
+                  const activeLevel = hasAccess ? currentLevel : level;
                   return (
                     <li
                       key={email}
                       data-testid={`person-${email}`}
                       className="space-y-2 rounded-md border border-border p-2.5"
                     >
-                      {granted.map((cred) => {
-                        const canWrite = hasSessionCap(
-                          cred,
-                          sessionId,
-                          "session.write",
-                        );
-                        const suffix =
-                          granted.length > 1
-                            ? ` (${cred.kid.slice(0, 8)})`
-                            : "";
-                        return (
-                          <div
-                            key={cred.kid}
-                            className="flex flex-wrap items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="break-all text-sm font-medium">
-                                {email}
-                              </p>
-                              <p className="text-xs text-muted-foreground">
-                                {cred.label.trim().toLowerCase() !== email
-                                  ? `${cred.label} · key ${cred.kid.slice(0, 8)}…`
-                                  : `Direct from your host · key ${cred.kid.slice(0, 8)}…`}
-                              </p>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <div
-                                role="group"
-                                aria-label={`Access level for ${email}${suffix}`}
-                                className="inline-flex rounded-md border border-border p-0.5 text-xs"
-                              >
-                                <button
-                                  type="button"
-                                  disabled={anyPrivateBusy}
-                                  aria-pressed={!canWrite}
-                                  onClick={() =>
-                                    void changeSessionLevel(email, cred, "read")
-                                  }
-                                  className={`rounded px-2 py-1 transition-colors ${
-                                    !canWrite
-                                      ? "bg-accent font-medium text-foreground"
-                                      : "text-muted-foreground hover:text-foreground"
-                                  }`}
-                                >
-                                  Private read
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={anyPrivateBusy}
-                                  aria-pressed={canWrite}
-                                  onClick={() =>
-                                    void changeSessionLevel(
-                                      email,
-                                      cred,
-                                      "write",
-                                    )
-                                  }
-                                  className={`rounded px-2 py-1 transition-colors ${
-                                    canWrite
-                                      ? "bg-accent font-medium text-foreground"
-                                      : "text-muted-foreground hover:text-foreground"
-                                  }`}
-                                >
-                                  Can type
-                                </button>
-                              </div>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                disabled={anyPrivateBusy}
-                                aria-label={`Remove ${email}${suffix}`}
-                                onClick={() =>
-                                  void removeSessionAccess(email, cred)
-                                }
-                              >
-                                Remove
-                              </Button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                      {trustedNotGranted.length > 0 && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 text-xs">
-                          <span className="text-muted-foreground">
-                            Another trusted browser ({trustedNotGranted[0].label}
-                            {" · "}
-                            {trustedNotGranted[0].kid.slice(0, 8)}…) is not
-                            granted here.
-                          </span>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={anyPrivateBusy}
-                            onClick={() =>
-                              void grantExistingKey(
-                                email,
-                                trustedNotGranted[0].kid,
-                                "read",
-                              )
-                            }
-                          >
-                            Allow browser
-                          </Button>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="break-all text-sm font-medium">{email}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {hasAccess && !currentLevel
+                              ? "Access differs across verified devices."
+                              : "Verified on your host."}
+                          </p>
                         </div>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => openTrustAnother(email)}
-                        className="text-xs text-muted-foreground underline hover:text-foreground"
+                        <Button
+                          size="sm"
+                          variant={hasAccess ? "ghost" : "default"}
+                          disabled={anyPrivateBusy}
+                          aria-label={hasAccess ? `Remove ${email}` : undefined}
+                          onClick={() =>
+                            void updatePersonAccess(
+                              email,
+                              matched,
+                              hasAccess ? "remove" : level,
+                            )
+                          }
+                        >
+                          {hasAccess ? "Remove" : "Share"}
+                        </Button>
+                      </div>
+                      <div
+                        role="group"
+                        aria-label={`Access level for ${email}`}
+                        className="inline-flex rounded-md border border-border p-0.5 text-xs"
                       >
-                        Trust another browser for {email}
-                      </button>
+                        <button
+                          type="button"
+                          disabled={anyPrivateBusy}
+                          aria-pressed={activeLevel === "read"}
+                          onClick={() => chooseLevel("read")}
+                          className={`rounded px-2 py-1 transition-colors ${
+                            activeLevel === "read"
+                              ? "bg-accent font-medium text-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          Private read
+                        </button>
+                        <button
+                          type="button"
+                          disabled={anyPrivateBusy}
+                          aria-pressed={activeLevel === "write"}
+                          onClick={() => chooseLevel("write")}
+                          className={`rounded px-2 py-1 transition-colors ${
+                            activeLevel === "write"
+                              ? "bg-accent font-medium text-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          Can type
+                        </button>
+                      </div>
+                      <details className="text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Manage devices</summary>
+                        <ul className="mt-1 space-y-1">
+                          {matched.map((cred) => (
+                            <li key={cred.kid}>
+                              {cred.label} · {cred.kid.slice(0, 8)}
+                            </li>
+                          ))}
+                        </ul>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openDeviceVerification(
+                              email,
+                              hasAccess ? (currentLevel ?? "read") : level,
+                            )
+                          }
+                          className="mt-1 underline hover:text-foreground"
+                        >
+                          Verify a new device for {email}
+                        </button>
+                      </details>
                     </li>
                   );
                 }
 
-                const ownerAccess = ownerBrowserAccess(
-                  access.data ?? [],
-                  email,
-                  sessionId,
-                );
-                if (
-                  ownerAccess &&
-                  !showTrustAnother &&
-                  (ownerAccess !== "trusted" || trustedNotGranted.length === 0)
-                ) {
+                if (ownerAccess && !verifyingDevice) {
                   return (
                     <li
                       key={email}
@@ -1219,134 +1193,20 @@ export function SessionShareDialog({
                             ? "Their approved owner browser can already read this session."
                             : "Their browser is already trusted as an owner device. Manage its permissions in Host access."}
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => openTrustAnother(email)}
-                        className="text-xs text-muted-foreground underline hover:text-foreground"
-                      >
-                        Trust a different browser for {email}
-                      </button>
-                    </li>
-                  );
-                }
-
-                // State B: Already trusted on this host from a previous session — 1-click grant.
-                if (trustedNotGranted.length > 0 && !showTrustAnother) {
-                  const chosenCred =
-                    trustedNotGranted.find(
-                      (c) => c.kid === selectedKeyByEmail[email],
-                    ) ?? trustedNotGranted[0];
-                  const rowBusy = updatingKid === chosenCred.kid;
-                  return (
-                    <li
-                      key={email}
-                      data-testid={`person-${email}`}
-                      className="space-y-2 rounded-md border border-border p-2.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <p className="break-all text-sm font-medium">
-                            {email}
-                          </p>
-                          <p className="text-xs text-muted-foreground">
-                            Trusted on your host ({chosenCred.label} · key{" "}
-                            {chosenCred.kid.slice(0, 8)}…) · 1 click, no safety
-                            code needed
-                          </p>
-                        </div>
+                      <details className="text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Manage devices</summary>
                         <button
                           type="button"
-                          onClick={() => dismissDraft(email)}
-                          aria-label={`Dismiss ${email}`}
-                          className="text-xs text-muted-foreground hover:text-foreground"
+                          onClick={() => openDeviceVerification(email)}
+                          className="mt-1 underline hover:text-foreground"
                         >
-                          Cancel
+                          Verify a new device for {email}
                         </button>
-                      </div>
-                      {trustedNotGranted.length > 1 && (
-                        <select
-                          aria-label={`Choose browser for ${email}`}
-                          value={chosenCred.kid}
-                          onChange={(e) =>
-                            setSelectedKeyByEmail((prev) => ({
-                              ...prev,
-                              [email]: e.target.value,
-                            }))
-                          }
-                          className="block h-8 w-full rounded-md border border-input bg-card px-2 text-xs"
-                        >
-                          {trustedNotGranted.map((c) => (
-                            <option key={c.kid} value={c.kid}>
-                              {c.label} ({c.kid.slice(0, 8)}…)
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div
-                          role="group"
-                          aria-label={`Initial access for ${email}`}
-                          className="inline-flex rounded-md border border-border p-0.5 text-xs"
-                        >
-                          <button
-                            type="button"
-                            disabled={anyPrivateBusy}
-                            aria-pressed={level === "read"}
-                            onClick={() =>
-                              setDraftLevelByEmail((prev) => ({
-                                ...prev,
-                                [email]: "read",
-                              }))
-                            }
-                            className={`rounded px-2 py-1 transition-colors ${
-                              level === "read"
-                                ? "bg-accent font-medium text-foreground"
-                                : "text-muted-foreground hover:text-foreground"
-                            }`}
-                          >
-                            Private read
-                          </button>
-                          <button
-                            type="button"
-                            disabled={anyPrivateBusy}
-                            aria-pressed={level === "write"}
-                            onClick={() =>
-                              setDraftLevelByEmail((prev) => ({
-                                ...prev,
-                                [email]: "write",
-                              }))
-                            }
-                            className={`rounded px-2 py-1 transition-colors ${
-                              level === "write"
-                                ? "bg-accent font-medium text-foreground"
-                                : "text-muted-foreground hover:text-foreground"
-                            }`}
-                          >
-                            Can type
-                          </button>
-                        </div>
-                        <Button
-                          size="sm"
-                          disabled={anyPrivateBusy}
-                          onClick={() =>
-                            void grantExistingKey(email, chosenCred.kid, level)
-                          }
-                        >
-                          {rowBusy ? "Allowing…" : "Allow"}
-                        </Button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => openTrustAnother(email)}
-                        className="text-xs text-muted-foreground underline hover:text-foreground"
-                      >
-                        Or trust a different browser for {email}
-                      </button>
+                      </details>
                     </li>
                   );
                 }
 
-                // State C: First-time trust (or trusting another browser) via 6-word safety code.
                 const selectedKey =
                   untrustedPublished.find(
                     (k) => k.kid === selectedKeyByEmail[email],
@@ -1354,9 +1214,10 @@ export function SessionShareDialog({
                 const isLookingUp = !!loadingEmail[email];
                 const lookupError = lookupErrorByEmail[email];
                 const code = selectedKey ? codesByKid[selectedKey.kid] : null;
-                const confirmed = selectedKey
-                  ? !!confirmedByKid[selectedKey.kid]
-                  : false;
+                const confirmation = selectedKey
+                  ? `${email}:${selectedKey.kid}`
+                  : "";
+                const confirmed = !!confirmedByRecipient[confirmation];
                 const keyUnavailable =
                   hostId === LOCAL_HOST_ID
                     ? localStatus.isError
@@ -1437,54 +1298,60 @@ export function SessionShareDialog({
                           <span className="text-muted-foreground">
                             Browser: {selectedKey.label}
                           </span>
-                          <div
-                            role="group"
-                            aria-label={`Initial access for ${email}`}
-                            className="inline-flex rounded-md border border-border bg-card p-0.5"
-                          >
-                            <button
-                              type="button"
-                              disabled={anyPrivateBusy}
-                              aria-pressed={level === "read"}
-                              onClick={() =>
-                                setDraftLevelByEmail((prev) => ({
-                                  ...prev,
-                                  [email]: "read",
-                                }))
-                              }
-                              className={`rounded px-2 py-1 transition-colors ${
-                                level === "read"
-                                  ? "bg-accent font-medium text-foreground"
-                                  : "text-muted-foreground hover:text-foreground"
-                              }`}
+                          {granted.length > 0 ? (
+                            <span className="text-muted-foreground">
+                              {level === "write" ? "Can type" : "Private read"}
+                            </span>
+                          ) : (
+                            <div
+                              role="group"
+                              aria-label={`Initial access for ${email}`}
+                              className="inline-flex rounded-md border border-border bg-card p-0.5"
                             >
-                              Private read
-                            </button>
-                            <button
-                              type="button"
-                              disabled={anyPrivateBusy}
-                              aria-pressed={level === "write"}
-                              onClick={() =>
-                                setDraftLevelByEmail((prev) => ({
-                                  ...prev,
-                                  [email]: "write",
-                                }))
-                              }
-                              className={`rounded px-2 py-1 transition-colors ${
-                                level === "write"
-                                  ? "bg-accent font-medium text-foreground"
-                                  : "text-muted-foreground hover:text-foreground"
-                              }`}
-                            >
-                              Can type
-                            </button>
-                          </div>
+                              <button
+                                type="button"
+                                disabled={anyPrivateBusy}
+                                aria-pressed={level === "read"}
+                                onClick={() =>
+                                  setDraftLevelByEmail((prev) => ({
+                                    ...prev,
+                                    [email]: "read",
+                                  }))
+                                }
+                                className={`rounded px-2 py-1 transition-colors ${
+                                  level === "read"
+                                    ? "bg-accent font-medium text-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                Private read
+                              </button>
+                              <button
+                                type="button"
+                                disabled={anyPrivateBusy}
+                                aria-pressed={level === "write"}
+                                onClick={() =>
+                                  setDraftLevelByEmail((prev) => ({
+                                    ...prev,
+                                    [email]: "write",
+                                  }))
+                                }
+                                className={`rounded px-2 py-1 transition-colors ${
+                                  level === "write"
+                                    ? "bg-accent font-medium text-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                Can type
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         {code ? (
                           <div className="space-y-1.5 rounded-md border border-border bg-card p-2.5">
                             <p className="text-xs font-medium text-muted-foreground">
-                              First-time safety code
+                              Confirm who you’re sharing with
                             </p>
                             <code
                               data-testid={`share-code-${selectedKey.kid}`}
@@ -1493,9 +1360,8 @@ export function SessionShareDialog({
                               {code}
                             </code>
                             <p className="text-xs text-muted-foreground">
-                              Compare these 6 words with {email} once (they see
-                              the same code when they open the share link).
-                              Future shares with them take 1 click.
+                              Ask {email} to open the share link and compare
+                              these six words with you to verify their device.
                             </p>
                           </div>
                         ) : keyUnavailable ? (
@@ -1515,14 +1381,14 @@ export function SessionShareDialog({
                             checked={confirmed}
                             disabled={!code || anyPrivateBusy}
                             onChange={(e) =>
-                              setConfirmedByKid((prev) => ({
+                              setConfirmedByRecipient((prev) => ({
                                 ...prev,
-                                [selectedKey.kid]: e.target.checked,
+                                [confirmation]: e.target.checked,
                               }))
                             }
                             aria-label={`Confirm safety code for ${email}`}
                           />
-                          We compared this safety code and it matched.
+                          I confirmed the words with this person.
                         </label>
 
                         <div className="flex flex-wrap items-center gap-2">
@@ -1534,13 +1400,13 @@ export function SessionShareDialog({
                             }
                           >
                             {trustingEmail === email
-                              ? "Trusting…"
-                              : "Trust & allow"}
+                              ? "Sharing…"
+                              : "Verify and share"}
                           </Button>
                           {hostId !== LOCAL_HOST_ID && (
                             <span className="text-xs text-muted-foreground">
-                              Your host will ask for your passkey once to trust
-                              this browser.
+                              Your host will ask for your passkey to approve
+                              sharing on this device.
                             </span>
                           )}
                         </div>
@@ -1569,7 +1435,7 @@ export function SessionShareDialog({
                     ) : (
                       <div className="space-y-2 text-xs text-muted-foreground">
                         <p>
-                          {showTrustAnother
+                          {verifyingDevice
                             ? `No additional published browser keys found for ${email}.`
                             : `${email} has not enabled private sharing on their browser yet. Send them the share link below — they’ll be asked once to publish their browser key — then click Refresh.`}
                         </p>

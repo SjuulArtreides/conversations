@@ -103,7 +103,7 @@ it("derives the 6-word safety code from local /api/status, trusts locally as age
       name: "Confirm safety code for sjuul@arrakis.tech",
     }),
   ).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Trust & allow" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Verify and share" })).toBeDisabled();
 
   await act(async () =>
     resolveStatus({
@@ -123,7 +123,7 @@ it("derives the 6-word safety code from local /api/status, trusts locally as age
       name: "Confirm safety code for sjuul@arrakis.tech",
     }),
   );
-  await user.click(screen.getByRole("button", { name: "Trust & allow" }));
+  await user.click(screen.getByRole("button", { name: "Verify and share" }));
 
   await waitFor(() =>
     expect(hostControl.trustPublishedBrowser).toHaveBeenCalledWith(
