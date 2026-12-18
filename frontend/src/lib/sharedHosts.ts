@@ -5,7 +5,7 @@ import {
   type PinnedHost,
 } from "./hostStatements";
 import { clearHostNetwork } from "./hostNetwork";
-import { pairedHost } from "./hostPairing";
+import { pairedHost, usePairedHosts } from "./hostPairing";
 
 /**
  * Colleagues' hosts pinned by opening a share link. Stored separately from
@@ -124,3 +124,12 @@ function subscribe(listener: () => void) {
 export function useSharedHosts(): SharedHost[] {
   return React.useSyncExternalStore(subscribe, read, () => EMPTY);
 }
+
+/** A colleague's host: saved from a share link and not one of your paired hosts. */
+export function useIsGuestHost(): (id: string) => boolean {
+  const { hosts: paired } = usePairedHosts();
+  const shared = useSharedHosts();
+  return (id: string) =>
+    !paired.some((h) => h.id === id) && shared.some((h) => h.id === id);
+}
+

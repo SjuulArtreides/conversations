@@ -2164,3 +2164,94 @@ it("filters private sessions by Conversations project including No project", asy
     spy.mockRestore();
   }
 });
+
+describe("session project pill", () => {
+  const project = {
+    id: "proj-a",
+    name: "Alpha Workstream",
+    description: null,
+    color: "blue" as const,
+    owner_email: null,
+    session_count: 1,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-10T00:00:00Z",
+  };
+  const inProject = (): SessionEntry[] => [
+    {
+      id: SESSION,
+      agent: "claude",
+      cwd: "/work",
+      title: "In Alpha",
+      messages: 1,
+      last_activity: null,
+      running: false,
+      project_id: "proj-a",
+    },
+  ];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem("conversations.shared-hosts");
+  });
+
+  it("reads a colleague host's project through the guest list and links to the shared project page", async () => {
+    const guest = await makeTestHost();
+    localStorage.setItem(
+      "conversations.shared-hosts",
+      JSON.stringify([
+        { id: guest.id, key: guest.key, label: "Colleague", addedAt: 1 },
+      ]),
+    );
+    vi.mocked(hostControl.privateRead).mockImplementation(((
+      _hostId: string,
+      read: (c: PrivateChannel) => unknown,
+    ) => Promise.resolve(read(channel))) as never);
+    listed = inProject();
+    const { privateProjects } = await import("@/lib/privateProjects");
+    const ownerList = vi
+      .spyOn(privateProjects, "list")
+      .mockRejectedValue(new Error("refused"));
+    const sharedList = vi
+      .spyOn(privateProjects, "listShared")
+      .mockResolvedValue([project]);
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/private/:id" element={<PrivateSessionView />} />
+      </Routes>,
+      { route: `/private/${SESSION}?host=${guest.id}` },
+    );
+
+    const pill = await screen.findByTestId("session-project-pill");
+    expect(pill).toHaveAttribute(
+      "href",
+      `/shared/project/proj-a?host=${guest.id}`,
+    );
+    expect(pill).toHaveTextContent("Alpha Workstream");
+    expect(sharedList).toHaveBeenCalledWith(guest.id);
+    expect(ownerList).not.toHaveBeenCalled();
+  });
+
+  it("keeps the owner list and project page for a paired host", async () => {
+    listed = inProject();
+    const { privateProjects } = await import("@/lib/privateProjects");
+    const ownerList = vi
+      .spyOn(privateProjects, "list")
+      .mockResolvedValue([project]);
+    const sharedList = vi
+      .spyOn(privateProjects, "listShared")
+      .mockRejectedValue(new Error("must not be called"));
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/private/:id" element={<PrivateSessionView />} />
+      </Routes>,
+      { route: `/private/${SESSION}?host=${HOST}` },
+    );
+
+    const pill = await screen.findByTestId("session-project-pill");
+    expect(pill).toHaveAttribute("href", `/projects/private/${HOST}/proj-a`);
+    expect(ownerList).toHaveBeenCalledWith(HOST);
+    expect(sharedList).not.toHaveBeenCalled();
+  });
+});

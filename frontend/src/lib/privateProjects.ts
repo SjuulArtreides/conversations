@@ -239,3 +239,18 @@ export const privateProjects = {
     return { project_id: body.project_id };
   },
 };
+
+// A colleague's host refuses the owner-only project list; it answers the guest-readable one.
+export const projectListQuery = (
+  hostId: string,
+  guest: boolean,
+): { queryKey: readonly string[]; queryFn: () => Promise<Project[]> } =>
+  guest
+    ? {
+        queryKey: ["shared-host", hostId, "projects"],
+        queryFn: () => privateProjects.listShared(hostId),
+      }
+    : {
+        queryKey: ["private", hostId, "projects"],
+        queryFn: () => privateProjects.list(hostId),
+      };

@@ -115,3 +115,32 @@ it("opens project assignment from the private menu through host authority only",
   expect(api.getSession).not.toHaveBeenCalled();
   expect(api.listProjects).not.toHaveBeenCalled();
 });
+
+it("offers no Project item on a colleague's host, and keeps it on an owner host", async () => {
+  const guestHost = "G".repeat(43);
+  localStorage.setItem(
+    "conversations.shared-hosts",
+    JSON.stringify([{ id: guestHost, key: "k", label: "Colleague", addedAt: 1 }]),
+  );
+  try {
+    const guest = renderWithProviders(
+      <PrivateSessionActionsMenu session={session} hostId={guestHost} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Actions" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Rename session" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Project" })).toBeNull();
+    guest.unmount();
+
+    renderWithProviders(
+      <PrivateSessionActionsMenu session={session} hostId="host-a" />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Actions" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Project" }),
+    ).toBeInTheDocument();
+  } finally {
+    localStorage.removeItem("conversations.shared-hosts");
+  }
+});
