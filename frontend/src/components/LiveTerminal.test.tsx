@@ -7927,9 +7927,65 @@ describe("LiveTerminal host clipboard (OSC 52)", () => {
     );
   let writeText: ReturnType<typeof vi.fn<(data: string) => Promise<void>>>;
 
+  const GRANT = "conversationsClipboardGrant:sess-copy";
+
   beforeEach(() => {
     writeText = vi.fn<(data: string) => Promise<void>>().mockResolvedValue(undefined);
     vi.spyOn(navigator.clipboard, "writeText").mockImplementation(writeText);
+    // Most cases test an allowed session; the prompt cases clear this.
+    localStorage.setItem(GRANT, "allow");
+  });
+
+  afterEach(() => localStorage.removeItem(GRANT));
+
+  const renderAuthor = () =>
+    render(
+      <LiveTerminal
+        privateHostId="host"
+        privateSessions={[session]}
+        id="sess-copy"
+        viewerIsAuthor
+      />,
+    );
+
+  it("asks before a session's first copy and copies on Allow", async () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("rm -rf ~")));
+    expect(writeText).not.toHaveBeenCalled();
+    const prompt = screen.getByRole("alertdialog", { name: "Clipboard access" });
+    expect(prompt).toHaveTextContent("rm -rf ~");
+    await userEvent.setup().click(
+      screen.getByRole("button", { name: "Allow for this session" }),
+    );
+    expect(writeText).toHaveBeenCalledWith("rm -rf ~");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("next")));
+    expect(writeText).toHaveBeenLastCalledWith("next");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("remembers Block and never copies from that session", async () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("first")));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Block" }));
+    act(() => capturedHandlers!.onFrame(80, 24, osc52("second")));
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(localStorage.getItem(GRANT)).toBe("block");
+  });
+
+  it("prompts with the latest copy when several arrive unanswered", () => {
+    localStorage.removeItem(GRANT);
+    renderAuthor();
+    act(() => {
+      capturedHandlers!.onFrame(80, 24, osc52("older"));
+      capturedHandlers!.onFrame(80, 24, osc52("newer"));
+    });
+    expect(
+      screen.getByRole("alertdialog", { name: "Clipboard access" }),
+    ).toHaveTextContent("newer");
   });
 
   it("copies text a program on the host puts on the clipboard", () => {

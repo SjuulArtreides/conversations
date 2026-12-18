@@ -94,3 +94,32 @@ export function createOsc52Tracker() {
     },
   };
 }
+
+export type ClipboardGrant = "allow" | "block";
+
+const GRANT_KEY = "conversationsClipboardGrant:";
+
+/** The viewer's remembered answer to "may this session copy?", if any. */
+export function readClipboardGrant(sessionId: string): ClipboardGrant | null {
+  try {
+    const value = localStorage.getItem(GRANT_KEY + sessionId);
+    return value === "allow" || value === "block" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remember the viewer's answer for this session in this browser. */
+export function saveClipboardGrant(sessionId: string, grant: ClipboardGrant) {
+  try {
+    localStorage.setItem(GRANT_KEY + sessionId, grant);
+  } catch {
+    // Storage unavailable: the prompt simply returns on the next copy.
+  }
+}
+
+/** A one-line preview of copied text for the permission prompt. */
+export function copyPreview(text: string, max = 80): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}

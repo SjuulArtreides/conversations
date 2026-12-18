@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { createOsc52Tracker, decodeOsc52, OSC52_MAX_BYTES } from "./osc52";
+import {
+  copyPreview,
+  createOsc52Tracker,
+  decodeOsc52,
+  OSC52_MAX_BYTES,
+  readClipboardGrant,
+  saveClipboardGrant,
+} from "./osc52";
 
 const encode = (text: string) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(text)));
@@ -64,5 +71,22 @@ describe("createOsc52Tracker", () => {
     expect(tracker.feed(bytes("\x1b]8;;https://example.com"))).toBe(false);
     expect(tracker.feed(bytes("\x07\x1b]5"))).toBe(true);
     expect(tracker.feed(bytes("3;"))).toBe(false);
+  });
+});
+
+describe("clipboard grants", () => {
+  it("remembers allow and block per session", () => {
+    expect(readClipboardGrant("s-grant-a")).toBeNull();
+    saveClipboardGrant("s-grant-a", "allow");
+    saveClipboardGrant("s-grant-b", "block");
+    expect(readClipboardGrant("s-grant-a")).toBe("allow");
+    expect(readClipboardGrant("s-grant-b")).toBe("block");
+    localStorage.removeItem("conversationsClipboardGrant:s-grant-a");
+    localStorage.removeItem("conversationsClipboardGrant:s-grant-b");
+  });
+
+  it("previews copied text on one line", () => {
+    expect(copyPreview("  echo hi\n\tdone ")).toBe("echo hi done");
+    expect(copyPreview("x".repeat(100), 10)).toBe(`${"x".repeat(9)}…`);
   });
 });
