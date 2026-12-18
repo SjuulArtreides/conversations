@@ -453,6 +453,13 @@ export interface ProjectMember {
   added_at: string;
 }
 
+/** A host-signed, short-lived claim to create the shared project with the host's local id. */
+export interface ProjectClaim {
+  host_key: string;
+  op: string;
+  sig: string;
+}
+
 export interface ProjectHost {
   host_id: string;
   owner_email: string;

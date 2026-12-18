@@ -34,6 +34,9 @@ pub struct LiveOrder {
 }
 
 /// Allowed session visibility values.
+pub const PROJECT_ID_TAKEN: &str =
+    "This project has already been shared, or was shared and deleted. Make a new project instead.";
+
 pub const VISIBILITY_ORGANIZATION: &str = "organization";
 pub const VISIBILITY_RESTRICTED: &str = "restricted";
 
@@ -373,6 +376,17 @@ pub struct ProjectHost {
     pub host_descriptor: String,
     pub label: String,
     pub linked_at: DateTime<Utc>,
+}
+
+/// The project id a claim chose, its owner, and the machine linked at the
+/// moment the claimed project is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedHost {
+    pub project_id: String,
+    pub owner_email: String,
+    pub host_id: String,
+    pub host_descriptor: String,
+    pub label: String,
 }
 
 /// A project together with its member session summaries (newest first),
@@ -997,6 +1011,18 @@ pub trait Repository:
         description: Option<&str>,
         color: Option<ProjectColor>,
         visibility: &str,
+    ) -> Result<Project>;
+
+    /// Create a project under a caller-chosen `id` (a private project keeping its
+    /// host-local id) and link `host` to it, in one transaction. `Conflict` when
+    /// the id exists or was ever deleted; nothing is written then.
+    async fn create_claimed_project(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        color: Option<ProjectColor>,
+        visibility: &str,
+        host: &ClaimedHost,
     ) -> Result<Project>;
 
     /// List explicit projects visible to `viewer`, newest first, each with its `session_count`.

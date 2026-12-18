@@ -4032,6 +4032,137 @@ mod tests {
     }
 
     #[test]
+    fn project_share_claim_is_owner_only_and_verifies_against_the_host_key() {
+        use crate::commands::local_host::projects::{self, Projects};
+        use conversations_core::project_share::{
+            claim_signed_message, ProjectClaim, ProjectClaimOp, PROJECT_CLAIM_TTL_SECS,
+        };
+        let owner = Signer::new();
+        let dir = host(&owner, &["session.write", "history.read"]);
+        let now = authz::store::now_secs();
+        let admit = |name: &str, args: &str| {
+            authz::dispatch::decide(
+                dir.path(),
+                &op(dir.path(), &owner, name, "host", args, now),
+                now,
+            )
+            .unwrap()
+        };
+        let Decision::Execute(created) = admit("projects.create", r#"{"name":"Launch"}"#) else {
+            panic!("create refused");
+        };
+        let project: conversations_core::Project =
+            serde_json::from_str(&projects::execute(dir.path(), &created).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &created, &Ok(())).unwrap();
+
+        let args = serde_json::json!({"project": project.id, "owner": "Alice@Example.com"});
+        let Decision::Execute(claim_op) = admit("projects.share_claim", &args.to_string()) else {
+            panic!("owner claim refused");
+        };
+        let claim: ProjectClaim =
+            serde_json::from_str(&projects::execute(dir.path(), &claim_op).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &claim_op, &Ok(())).unwrap();
+        let key = B64.decode(&claim.host_key).unwrap();
+        let op_bytes = B64.decode(&claim.op).unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+            .verify(
+                &claim_signed_message(&op_bytes),
+                &B64.decode(&claim.sig).unwrap(),
+            )
+            .unwrap();
+        let signed: ProjectClaimOp = serde_json::from_slice(&op_bytes).unwrap();
+        assert_eq!(signed.project, project.id);
+        assert_eq!(signed.owner, "alice@example.com");
+        assert_eq!(signed.host, authz::envelope::key_id(&key));
+        assert_eq!(signed.exp - signed.iat, PROJECT_CLAIM_TTL_SECS);
+
+        // An exact replay of the same request (a retry after a lost reply) is
+        // answered from the journal and carries no claim; the browser then asks
+        // again under a new request id, which signs a fresh claim.
+        let frame = op(
+            dir.path(),
+            &owner,
+            "projects.share_claim",
+            "host",
+            &args.to_string(),
+            now,
+        );
+        let Decision::Execute(first) = authz::dispatch::decide(dir.path(), &frame, now).unwrap()
+        else {
+            panic!("first request refused");
+        };
+        projects::execute(dir.path(), &first).unwrap();
+        authz::dispatch::finish(dir.path(), &first, &Ok(())).unwrap();
+        assert!(matches!(
+            authz::dispatch::decide(dir.path(), &frame, now).unwrap(),
+            Decision::Replay { .. }
+        ));
+        let Decision::Execute(retry) = admit("projects.share_claim", &args.to_string()) else {
+            panic!("a new request id was refused");
+        };
+        let again: ProjectClaim =
+            serde_json::from_str(&projects::execute(dir.path(), &retry).unwrap()).unwrap();
+        authz::dispatch::finish(dir.path(), &retry, &Ok(())).unwrap();
+        assert!(!again.sig.is_empty());
+
+        // A project the host does not have gets no claim.
+        let missing = serde_json::json!({
+            "project": "aaaaaaaa-2222-4333-8444-bbbbbbbbbbbb",
+            "owner": "alice@example.com"
+        });
+        let Decision::Execute(missing_op) = admit("projects.share_claim", &missing.to_string())
+        else {
+            panic!("admission of a well-formed claim request refused");
+        };
+        assert!(projects::execute(dir.path(), &missing_op).is_err());
+        assert!(Projects::open(dir.path())
+            .unwrap()
+            .get("aaaaaaaa-2222-4333-8444-bbbbbbbbbbbb")
+            .unwrap()
+            .is_none());
+
+        // A guest or agent key is refused; a malformed id or owner never parses.
+        let guest = Signer::new();
+        authz::enroll_from_cli(
+            dir.path(),
+            "agent",
+            "ed25519",
+            &STANDARD.encode(&guest.public),
+            "guest",
+            &[
+                format!("history.read:{SESSION}"),
+                format!("session.write:{SESSION}"),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            authz::dispatch::decide(
+                dir.path(),
+                &op(
+                    dir.path(),
+                    &guest,
+                    "projects.share_claim",
+                    "host",
+                    &args.to_string(),
+                    now
+                ),
+                now,
+            )
+            .unwrap(),
+            Decision::Refused(reason) if reason.contains("owner")
+        ));
+        for bad in [
+            serde_json::json!({"project": "nope", "owner": "alice@example.com"}),
+            serde_json::json!({"project": project.id, "owner": "not an email"}),
+        ] {
+            assert!(!matches!(
+                admit("projects.share_claim", &bad.to_string()),
+                Decision::Execute(_)
+            ));
+        }
+    }
+
+    #[test]
     fn signed_project_update_delete_and_sessions_list_project_membership() {
         use crate::commands::local_host::projects::{self, Projects};
         let owner = Signer::new();

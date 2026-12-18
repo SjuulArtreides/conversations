@@ -84,6 +84,14 @@ pub struct ProjectUpdateArgs {
 pub struct ProjectDeleteArgs {
     pub id: String,
 }
+/// Host-signed claim letting a private project keep its id as a shared project.
+/// `owner` is the signed-in account email; the server checks it again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectShareClaimArgs {
+    pub project: String,
+    pub owner: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionProjectArgs {

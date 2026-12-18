@@ -10,8 +10,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use conversations_core::{
     private_channel::{
         LinearListArgs, LinearUnlinkArgs, ProjectCreateArgs, ProjectDeleteArgs, ProjectGrantArgs,
-        ProjectUpdateArgs, ProjectsListArgs, SessionProjectArgs, SessionProjectSetArgs,
-        SessionRenameArgs, SessionsListArgs,
+        ProjectShareClaimArgs, ProjectUpdateArgs, ProjectsListArgs, SessionProjectArgs,
+        SessionProjectSetArgs, SessionRenameArgs, SessionsListArgs,
     },
     AgentKind, AgentLauncher, ProjectColor,
 };
@@ -193,6 +193,10 @@ pub enum Operation {
     },
     ProjectDelete {
         id: String,
+    },
+    ProjectShareClaim {
+        project: String,
+        owner: String,
     },
     ProjectGrantAdd {
         project_id: String,
@@ -604,6 +608,7 @@ impl Operation {
             | Self::ProjectCreate { .. }
             | Self::ProjectUpdate { .. }
             | Self::ProjectDelete { .. }
+            | Self::ProjectShareClaim { .. }
             | Self::ProjectGrantAdd { .. }
             | Self::ProjectGrantRemove { .. }
             | Self::ProjectPeerList { .. }
@@ -633,6 +638,7 @@ impl Operation {
                 | Self::ProjectCreate { .. }
                 | Self::ProjectUpdate { .. }
                 | Self::ProjectDelete { .. }
+                | Self::ProjectShareClaim { .. }
                 | Self::ProjectGrantAdd { .. }
                 | Self::ProjectGrantRemove { .. }
                 | Self::ProjectPeerList { .. }
@@ -686,6 +692,7 @@ impl Operation {
             | Self::ProjectCreate { .. }
             | Self::ProjectUpdate { .. }
             | Self::ProjectDelete { .. }
+            | Self::ProjectShareClaim { .. }
             | Self::AccessList { .. }
             | Self::SessionProjectGet { .. }
             | Self::SessionProjectSet { .. }
@@ -1242,6 +1249,7 @@ pub fn channel_only(op: &str) -> bool {
             | "projects.create"
             | "projects.update"
             | "projects.delete"
+            | "projects.share_claim"
             | "session.project.set"
             | "session.reply"
             | "session.rename"
@@ -2031,6 +2039,27 @@ pub fn verify_as(
             }
             Ok(verified(envelope, frame, |a| Operation::ProjectDelete {
                 id: a.id,
+            }))
+        }
+        "projects.share_claim" => {
+            let envelope: Envelope<ProjectShareClaimArgs> = expect.envelope()?;
+            check_host_scope(&envelope.sess)?;
+            let owner = envelope.args.owner.trim().to_lowercase();
+            if !valid_session_id(&envelope.args.project) {
+                return Err(Reject::Malformed("project id".into()));
+            }
+            if owner.is_empty()
+                || owner.len() > 254
+                || !owner.contains('@')
+                || owner.chars().any(char::is_whitespace)
+            {
+                return Err(Reject::Malformed("owner".into()));
+            }
+            Ok(verified(envelope, frame, |a| {
+                Operation::ProjectShareClaim {
+                    project: a.project,
+                    owner,
+                }
             }))
         }
         "session.project.get" => {

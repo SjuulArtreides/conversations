@@ -182,3 +182,37 @@ it("negotiates projects.list colors flag down to {} on older hosts and remembers
     ["projects.list", "host", {}],
   ]);
 });
+it("asks again under a new request id when a share claim reply is a journal replay", async () => {
+  const claim = { host_key: "K", op: "O", sig: "S" };
+  const operation = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "replayed", detail: null, body: null })
+    .mockResolvedValueOnce({
+      status: "executed",
+      detail: JSON.stringify(claim),
+      body: null,
+    });
+  vi.mocked(hostControl.privateRead).mockImplementation(async (_host, read) =>
+    read({ operation } as never),
+  );
+  await expect(
+    privateProjects.shareClaim("host-a", "p", "a@x.com"),
+  ).resolves.toEqual(claim);
+  expect(operation).toHaveBeenCalledTimes(2);
+  expect(operation).toHaveBeenCalledWith("projects.share_claim", "host", {
+    project: "p",
+    owner: "a@x.com",
+  });
+});
+it("gives up when the host never returns a claim", async () => {
+  const operation = vi
+    .fn()
+    .mockResolvedValue({ status: "replayed", detail: null, body: null });
+  vi.mocked(hostControl.privateRead).mockImplementation(async (_host, read) =>
+    read({ operation } as never),
+  );
+  await expect(
+    privateProjects.shareClaim("host-a", "p", "a@x.com"),
+  ).rejects.toThrow("unreadable claim");
+  expect(operation).toHaveBeenCalledTimes(2);
+});

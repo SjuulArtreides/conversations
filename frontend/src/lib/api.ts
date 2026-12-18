@@ -30,6 +30,7 @@ import type {
   LiveSession,
   LiveShare,
   LlmModel,
+  ProjectClaim,
   ProjectColor,
   LlmStatus,
   PasswordResetLink,
@@ -254,6 +255,26 @@ export const api = {
         description,
         ...(color !== undefined ? { color } : {}),
         ...(visibility !== undefined ? { visibility } : {}),
+      }),
+    }),
+
+  /** Create the shared project under the id a host signed in `claim`. */
+  createSharedProject: (
+    name: string,
+    description: string | undefined,
+    color: ProjectColor | null,
+    claim: ProjectClaim,
+    hostLabel: string,
+  ) =>
+    request<Project>("/api/projects/share-claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        description,
+        color,
+        claim,
+        host_label: hostLabel,
       }),
     }),
 

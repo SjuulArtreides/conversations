@@ -935,6 +935,21 @@ pub struct ProjectRequest {
     pub visibility: Option<String>,
 }
 
+/// Request body for `POST /api/projects/share-claim`: a private project becoming
+/// a shared one under its host-local id.
+#[derive(Debug, Deserialize)]
+pub struct ShareClaimRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub color: Option<crate::store::ProjectColor>,
+    pub claim: core::project_share::ProjectClaim,
+    /// Label for the linked host.
+    #[serde(default)]
+    pub host_label: Option<String>,
+}
+
 /// Request body for adding a member to a shared project.
 #[derive(Debug, Deserialize)]
 pub struct AddProjectMemberRequest {
@@ -1103,6 +1118,16 @@ fn parse_host_descriptor(descriptor: &str) -> Result<(String, String)> {
     Ok((host_id, format!("chd1.{raw}")))
 }
 
+fn validate_host_label(label: &str) -> Result<String> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "label must be 1-64 printable characters".into(),
+        ));
+    }
+    Ok(label.to_string())
+}
+
 fn validate_member_email(email: &str) -> Result<String> {
     let norm = email.trim().to_lowercase();
     if norm.is_empty()
@@ -1139,6 +1164,36 @@ async fn create_project(
             req.description.as_deref(),
             req.color,
             visibility,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `POST /api/projects/share-claim` — create a restricted project under the id a
+/// host signed in `claim` and link that host, in one transaction. 409 when the id
+/// exists or is recorded as deleted (deletions before migration 0059/0052 were
+/// not recorded). A separate route, so a server that predates it
+/// answers 404/405 rather than ignoring the claim.
+async fn create_shared_project_from_claim(
+    State(state): State<AppState>,
+    CurrentUser(viewer): CurrentUser,
+    Json(req): Json<ShareClaimRequest>,
+) -> Result<(StatusCode, Json<crate::store::Project>)> {
+    let verified = crate::project_claim::verify(
+        &req.claim,
+        viewer.as_deref(),
+        chrono::Utc::now().timestamp(),
+    )?;
+    let label = validate_host_label(req.host_label.as_deref().unwrap_or("Linked host"))?;
+    let host = verified.into_host(viewer.as_deref().unwrap_or_default(), label);
+    let project = state
+        .repo
+        .create_claimed_project(
+            &req.name,
+            req.description.as_deref(),
+            req.color,
+            crate::store::VISIBILITY_RESTRICTED,
+            &host,
         )
         .await?;
     Ok((StatusCode::CREATED, Json(project)))
@@ -1251,12 +1306,7 @@ async fn link_project_host(
     Json(req): Json<LinkProjectHostRequest>,
 ) -> Result<(StatusCode, Json<crate::store::ProjectHost>)> {
     let (host_id, canonical_descriptor) = parse_host_descriptor(&req.host_descriptor)?;
-    let label = req.label.trim();
-    if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
-        return Err(AppError::BadRequest(
-            "label must be 1-64 printable characters".into(),
-        ));
-    }
+    let label = validate_host_label(&req.label)?;
     let owner = viewer.clone().unwrap_or_else(|| "local".to_string());
     let host = state
         .repo
@@ -1266,7 +1316,7 @@ async fn link_project_host(
             &host_id,
             &owner,
             &canonical_descriptor,
-            label,
+            &label,
         )
         .await?;
     Ok((StatusCode::CREATED, Json(host)))
@@ -3327,6 +3377,10 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         .route(
             "/api/projects",
             get(list_projects_detailed).post(create_project),
+        )
+        .route(
+            "/api/projects/share-claim",
+            post(create_shared_project_from_claim),
         )
         .route(
             "/api/projects/{id}",
