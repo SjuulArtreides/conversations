@@ -306,13 +306,24 @@ fn build_peer(
         .set_sctp_max_buffered_amount(MAX_BUFFERED)
         .build(Instant::now());
     let mut sockets = Vec::new();
-    for ip in addresses.into_iter().take(MAX_CANDIDATES) {
-        let socket = std::net::UdpSocket::bind(SocketAddr::new(ip, 0))?;
+    for ip in addresses {
+        let socket = match std::net::UdpSocket::bind(SocketAddr::new(ip, 0)) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                eprintln!("Private connection: skipping unavailable candidate address {ip}");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         socket.set_nonblocking(true)?;
         let address = socket.local_addr()?;
         rtc.add_local_candidate(Candidate::host(address, "udp")?);
         sockets.push((address, Arc::new(UdpSocket::from_std(socket)?)));
+        if sockets.len() == MAX_CANDIDATES {
+            break;
+        }
     }
+    anyhow::ensure!(!sockets.is_empty(), "no available candidate address");
     // Pin the SIGNED fingerprint before the SDP is applied: str0m adopts the
     // SDP's `a=fingerprint` only when none is set, and checks the DTLS peer
     // certificate against it.
@@ -2540,6 +2551,37 @@ mod tests {
     use crate::commands::local_host::authz::envelope::test_signing::Signer;
     use crate::commands::local_host::authz::sessions::LocalSession;
     use crate::commands::local_host::history::Source;
+
+    #[tokio::test]
+    async fn private_peer_answer_skips_unavailable_candidate_addresses() {
+        str0m::crypto::from_feature_flags().install_process_default();
+        let mut caller = Rtc::builder().build(Instant::now());
+        let mut api = caller.sdp_api();
+        api.add_channel(CHANNEL_LABEL.into());
+        let (sdp, _) = api.apply().unwrap();
+        let sdp = sdp.to_sdp_string();
+        let offer = PeerOffer {
+            kid: String::new(),
+            dlg: None,
+            payload_sha256: vec![],
+            challenge: String::new(),
+            sdp_sha256: sha256_b64(sdp.as_bytes()),
+            fingerprint: caller.direct_api().local_dtls_fingerprint().to_string(),
+        };
+        // TEST-NET-3 is not a local interface, simulating a previous network.
+        let stale = "203.0.113.1".parse::<IpAddr>().unwrap();
+        let reachable = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let (_, sockets, answer, _) = build_peer(&sdp, &offer, &[stale, reachable]).unwrap();
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].0.ip(), reachable);
+        assert!(answer
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.contains("127.0.0.1")));
+        assert!(!answer.contains("203.0.113.1"));
+
+        let error = build_peer(&sdp, &offer, &[stale]).err().unwrap();
+        assert_eq!(error.to_string(), "no available candidate address");
+    }
 
     const SESSION: &str = "3f1d2c9e-6f2a-4a53-9a0c-0c6d6f1d9b11";
     const OTHER: &str = "5e1aeb93-5aba-419e-8856-a7c721406279";

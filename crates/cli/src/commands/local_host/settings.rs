@@ -106,7 +106,9 @@ pub struct PublicationSettings {
 }
 
 /// Private channel transport. Empty `candidate_ips` means this machine's
-/// non-loopback interface addresses (at most four).
+/// non-loopback interface addresses (at most four). Unavailable addresses are
+/// skipped when forming a private peer answer. An explicit list remains the
+/// only source of candidates even when none of its addresses are available.
 ///
 /// `ice_servers` and `ice_transport_policy` use the standard `RTCIceServer` /
 /// `RTCConfiguration` shape and apply only to this machine's OUTGOING native
