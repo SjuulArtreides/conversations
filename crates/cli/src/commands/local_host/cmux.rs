@@ -27,6 +27,7 @@ pub(super) struct WorkspaceOrder {
     pub window: String,
     pub ids: Vec<String>,
     pub pinned: Vec<bool>,
+    active: bool,
 }
 
 impl Cmux {
@@ -297,27 +298,29 @@ impl Cmux {
         mut params: Value,
         authority: Option<(&Path, &super::authz::envelope::Verified)>,
     ) -> Result<Value> {
-        let window = self
-            .workspace_order()
-            .await
-            .context(NotStarted)
-            .context(super::daemon::PrivateFailure(
+        let windows = self.workspace_order().await.context(NotStarted).context(
+            super::daemon::PrivateFailure(
                 "cmux could not list workspaces; check the destination host log",
-            ))?
-            .into_iter()
-            .find(|window| {
-                window
-                    .ids
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case(&self.host_workspace))
+            ),
+        )?;
+        // Resolve placement from the live tree. A detached host can outlive
+        // its original workspace, and cmux can move that workspace between windows.
+        let host_workspace = self.host_workspace.to_ascii_lowercase();
+        let window = windows
+            .iter()
+            .find(|window| window.ids.contains(&host_workspace))
+            .or_else(|| {
+                if let [window] = windows.as_slice() {
+                    return Some(window);
+                }
+                let mut active = windows.iter().filter(|window| window.active);
+                active.next().filter(|_| active.next().is_none())
             })
             .context(NotStarted)
             .context(super::daemon::PrivateFailure(
-                "cmux host workspace is no longer present; start the host in an existing workspace",
+                "cmux host workspace is no longer present and there is no unique active window; select a cmux window and try again",
             ))?;
-        params["window_id"] = window.window.into();
-        // Resolve the window on each launch: restored or moved workspaces may
-        // no longer belong to the window inherited by the host process.
+        params["window_id"] = json!(window.window);
         match authority {
             Some((dir, op)) => Self::create_paired_workspace(params, dir, op).await,
             None => self.rpc("workspace.create", params).await,
@@ -485,6 +488,7 @@ impl Cmux {
                 .as_array()
                 .context("missing cmux workspaces")?;
             result.push(WorkspaceOrder {
+                active: window["active"].as_bool() == Some(true),
                 window: window["id"]
                     .as_str()
                     .context("missing window ID")?
@@ -842,7 +846,8 @@ esac
 
     fn save_window_tree(dir: &Path, owner: Option<&str>) {
         std::fs::write(dir.join("owner"), owner.unwrap_or_default()).unwrap();
-        let mut windows = vec![json!({"id":"focused-unrelated", "workspaces":[{"id":"other"}]})];
+        let mut windows =
+            vec![json!({"id":"focused-unrelated", "active":true, "workspaces":[{"id":"other"}]})];
         if let Some(owner) = owner {
             windows.push(json!({"id":owner, "workspaces":[{"id":"control"}]}));
         }
@@ -958,12 +963,46 @@ esac
     }
 
     #[tokio::test]
-    async fn launch_refuses_missing_host_workspace_before_creating_anything() {
+    async fn launch_after_host_workspace_closes_uses_the_only_or_active_window() {
         let dir = tempfile::tempdir().unwrap();
         let (cmux, launch) = launch_fixture(dir.path());
-        save_window_tree(dir.path(), None);
+        std::fs::write(dir.path().join("owner"), "active-window").unwrap();
+        for windows in [
+            json!([{"id":"active-window", "workspaces":[{"id":"current"}]}]),
+            json!([
+                {"id":"unrelated-window", "workspaces":[{"id":"other"}]},
+                {"id":"active-window", "active":true, "workspaces":[{"id":"current"}]}
+            ]),
+        ] {
+            std::fs::write(
+                dir.path().join("tree.json"),
+                json!({"windows":windows}).to_string(),
+            )
+            .unwrap();
+            cmux.launch(dir.path(), &launch, None).await.unwrap();
+        }
+        let creates = std::fs::read_to_string(dir.path().join("creates")).unwrap();
+        assert_eq!(creates.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn launch_with_missing_host_workspace_refuses_ambiguous_window_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmux, launch) = launch_fixture(dir.path());
+        std::fs::write(
+            dir.path().join("tree.json"),
+            json!({"windows":[
+                {"id":"first", "workspaces":[{"id":"other"}]},
+                {"id":"second", "workspaces":[{"id":"current"}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
         let error = cmux.launch(dir.path(), &launch, None).await.unwrap_err();
-        assert!(error.to_string().contains("host workspace"), "{error:#}");
+        assert!(
+            error.to_string().contains("no unique active window"),
+            "{error:#}"
+        );
         assert!(!dir.path().join("creates").exists());
     }
 
