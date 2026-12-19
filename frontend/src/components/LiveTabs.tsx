@@ -1647,6 +1647,10 @@ export function PrivateSessionTabs({
     x: number;
     y: number;
   } | null>(null);
+  const [projectHostPicker, setProjectHostPicker] = React.useState<{
+    group: TabProjectGroup;
+    trigger: HTMLButtonElement | null;
+  } | null>(null);
   const tabsByHost = [
     { hostId, label: hostLabel, sessions },
     ...otherHosts,
@@ -1764,11 +1768,7 @@ export function PrivateSessionTabs({
     refetchOnWindowFocus: true,
   });
   const activeProjectIds = new Set(
-    baseRunning.flatMap(({ tabHost, project_id }) =>
-      project_id && projectsByHost.has(`${tabHost}:${project_id}`)
-        ? [project_id]
-        : [],
-    ),
+    baseRunning.map((session) => session.project_id),
   );
   const activeSharedProjects = user
     ? (sharedProjects.data ?? []).filter((p) => activeProjectIds.has(p.id))
@@ -1778,7 +1778,7 @@ export function PrivateSessionTabs({
       queryKey: ["project", p.id, user?.email],
       queryFn: () => api.getProject(p.id),
       staleTime: 60_000,
-    refetchOnWindowFocus: true,
+      refetchOnWindowFocus: true,
     })),
   });
   const sharedById = new Map(
@@ -1790,22 +1790,22 @@ export function PrivateSessionTabs({
     session: (typeof baseRunning)[number],
   ): TabProjectGroup | null => {
     if (!session.project_id) return null;
+    const shared = sharedById.get(session.project_id);
+    if (shared?.hosts?.some((host) => host.host_id === session.tabHost)) {
+      return {
+        key: `project:${shared.project.id}`,
+        hostId: session.tabHost,
+        projectId: shared.project.id,
+        name: shared.project.name,
+        color: shared.project.color ?? null,
+        href: `/projects/${encodeURIComponent(shared.project.id)}`,
+        shared: true,
+      };
+    }
     const project = projectsByHost.get(
       `${session.tabHost}:${session.project_id}`,
     );
     if (!project) return null;
-    const shared = sharedById.get(project.id);
-    if (shared?.hosts?.some((host) => host.host_id === session.tabHost)) {
-      return {
-        key: `project:${project.id}`,
-        hostId: session.tabHost,
-        projectId: project.id,
-        name: shared.project.name,
-        color: shared.project.color ?? null,
-        href: `/projects/${encodeURIComponent(project.id)}`,
-        shared: true,
-      };
-    }
     return {
       key: `${session.tabHost}:${project.id}`,
       hostId: session.tabHost,
@@ -1818,6 +1818,12 @@ export function PrivateSessionTabs({
       hostLabel: multiHost ? session.hostLabel : undefined,
     };
   };
+  function projectLaunchHosts(group: TabProjectGroup) {
+    const linked = sharedById.get(group.projectId)?.hosts ?? [];
+    return ownedHosts.filter((host) =>
+      linked.some((row) => row.host_id === host.id),
+    );
+  }
   const [pendingMove, setPendingMove] = React.useState<{
     tabId: string;
     group: TabProjectGroup;
@@ -1996,24 +2002,16 @@ export function PrivateSessionTabs({
         }
         onSelect={select}
         onProjectMenu={(group, event) => {
-          // A shared heading may be rendered from a colleague's first tab.
-          // Start on the current machine when it already has the project.
-          const projectHost = group.shared
-            ? [hostId, ...ownedHosts.map((host) => host.id)].find(
-                (id) =>
-                  !isGuestHost(id) &&
-                  projectsByHost.has(`${id}:${group.projectId}`) &&
-                  sharedById.get(group.projectId)?.hosts?.some(
-                    (row) => row.host_id === id,
-                  ),
-              )
-            : group.hostId;
-          if (!projectHost || isGuestHost(projectHost)) return;
+          if (
+            group.shared
+              ? !projectLaunchHosts(group).length
+              : isGuestHost(group.hostId)
+          ) return;
           event.preventDefault();
           const trigger = event.currentTarget.querySelector("button");
           const bounds = trigger?.getBoundingClientRect();
           setProjectMenu({
-            group: { ...group, hostId: projectHost },
+            group,
             trigger,
             x: "clientX" in event ? event.clientX : (bounds?.left ?? 0),
             y: "clientY" in event ? event.clientY : (bounds?.bottom ?? 0),
@@ -2113,13 +2111,64 @@ export function PrivateSessionTabs({
             className={sessionMenuItemClass}
             disabled={startingProjectSession}
             onSelect={() => {
-              const { hostId, projectId } = projectMenu.group;
-              void startInProject(hostId, projectId);
+              const { group } = projectMenu;
+              if (!group.shared) {
+                void startInProject(group.hostId, group.projectId);
+                return;
+              }
+              const hosts = projectLaunchHosts(group);
+              if (hosts.length > 1) {
+                setProjectHostPicker({ group, trigger: projectMenu.trigger });
+              } else if (hosts[0]) {
+                void startInProject(hosts[0].id, group.projectId);
+              }
             }}
           >
             New session in project
           </DropdownMenu.Item>
         </SessionActionsMenuFrame>
+      )}
+      {projectHostPicker && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setProjectHostPicker(null);
+          }}
+        >
+          <DialogContent
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              projectHostPicker.trigger?.focus();
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>
+                New session in {projectHostPicker.group.name}
+              </DialogTitle>
+              <DialogDescription>
+                Choose a machine to run the session.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-col gap-2">
+              {projectLaunchHosts(projectHostPicker.group).map((host) => (
+                <Button
+                  key={host.id}
+                  variant="outline"
+                  disabled={startingProjectSession}
+                  onClick={() => {
+                    setProjectHostPicker(null);
+                    void startInProject(
+                      host.id,
+                      projectHostPicker.group.projectId,
+                    );
+                  }}
+                >
+                  {host.label}
+                </Button>
+              ))}
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
       {contextTarget && (
         <PrivateSessionActionsMenu

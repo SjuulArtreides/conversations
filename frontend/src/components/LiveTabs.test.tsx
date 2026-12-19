@@ -1844,6 +1844,72 @@ describe("PrivateSessionTabs project tab groups", () => {
     );
   });
 
+  it("groups a shared project across hosts and starts on a chosen linked machine with no open tabs", async () => {
+    const mac = { id: "A".repeat(43), key: "a", label: "MacBook" };
+    const coder = { id: "B".repeat(43), key: "b", label: "Coder" };
+    const guest = { id: "G".repeat(43), key: "g", label: "Colleague", addedAt: 1 };
+    const email = "member@example.com";
+    const project = sampleProjects[1];
+    localStorage.setItem("conversations.hosts", JSON.stringify({ hosts: [mac, coder] }));
+    localStorage.setItem("conversations.shared-hosts", JSON.stringify([guest]));
+    vi.spyOn(api, "authConfig").mockResolvedValue({
+      google_enabled: false, password_enabled: true, user: { email, display_name: null },
+    });
+    vi.spyOn(api, "projects").mockResolvedValue([project]);
+    vi.spyOn(api, "getProject").mockResolvedValue({
+      project, sessions: [], viewer_role: "member",
+      hosts: [mac, coder, guest].map((host) => ({
+        host_id: host.id, label: host.label, host_descriptor: host.key,
+        linked_at: project.created_at,
+        owner_email: host === guest ? "colleague@example.com" : email,
+      })),
+    });
+    vi.spyOn(privateProjects, "list").mockResolvedValue([project]);
+    vi.spyOn(privateProjects, "listShared").mockResolvedValue([]);
+    vi.spyOn(api, "getUserSettings").mockResolvedValue({ container_paths: [] });
+    const launch = vi.spyOn(hostControl, "startSession").mockResolvedValue({
+      delivered: true, sessionId: "new-session",
+    });
+    vi.spyOn(hostControl, "privateRead").mockImplementation(async (hostId) =>
+      hostId === coder.id ? [{ ...groupedSessions[0], id: "new-session" }] : [],
+    );
+    const assign = vi.spyOn(privateProjects, "assign").mockResolvedValue({
+      project_id: project.id,
+    });
+    const origin = groupedSessions[2];
+    const guestSession = { ...groupedSessions[1], project_id: project.id };
+    try {
+      renderWithProviders(
+        <PrivateSessionTabs
+          sessions={[guestSession]}
+          hostId={guest.id}
+          hostLabel={guest.label}
+          currentId={guestSession.id}
+          otherHosts={[{ hostId: mac.id, label: mac.label, sessions: [origin] }]}
+          orientation="vertical"
+        />,
+      );
+      await waitFor(() => {
+        const group = within(screen.getByTestId("tab-group-proj-alpha"));
+        expect(group.getAllByRole("tab")).toHaveLength(2);
+        expect(group.getByRole("link", { name: "Open project Alpha UI" }))
+          .toHaveAttribute("href", "/projects/proj-alpha");
+      });
+      fireEvent.contextMenu(screen.getByRole("button", { name: "Collapse Alpha UI group" }));
+      await userEvent.click(await screen.findByRole("menuitem", { name: "New session in project" }));
+      const picker = within(await screen.findByRole("dialog", { name: "New session in Alpha UI" }));
+      expect(picker.getByRole("button", { name: mac.label })).toBeVisible();
+      expect(picker.queryByRole("button", { name: guest.label })).not.toBeInTheDocument();
+      expect(launch).not.toHaveBeenCalled();
+      await userEvent.click(picker.getByRole("button", { name: coder.label }));
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(coder.id, "new-session", project.id));
+      expect(launch).toHaveBeenCalledExactlyOnceWith("claude", undefined, coder.id);
+    } finally {
+      localStorage.removeItem("conversations.hosts");
+      localStorage.removeItem("conversations.shared-hosts");
+    }
+  });
+
   it("shows live shared projects from another host without offering a session launch there", async () => {
     const guest = "g".repeat(43);
     localStorage.setItem(
