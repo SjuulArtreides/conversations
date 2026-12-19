@@ -146,43 +146,45 @@ describe("ProjectAssign combobox", () => {
     expect(api.createProject).not.toHaveBeenCalled();
   });
 
-  it("typing a NEW name + Enter confirms create, then creates + assigns", async () => {
-    vi.mocked(api.createProject).mockResolvedValue({
-      id: "p3",
-      name: "Corrino",
-      description: null,
-      owner_email: null,
-      session_count: 0,
-      created_at: "2026-06-06T00:00:00Z",
-      updated_at: "2026-06-06T00:00:00Z",
-    });
-    vi.mocked(api.setSessionProject).mockResolvedValue({ project_id: "p3" });
+  it.each(["click", "Enter"])(
+    "stages a new project via %s and creates it on Save",
+    async (method) => {
+      vi.mocked(api.createProject).mockResolvedValue({
+        id: "p3",
+        name: "Corrino",
+        description: null,
+        owner_email: null,
+        session_count: 0,
+        created_at: "2026-06-06T00:00:00Z",
+        updated_at: "2026-06-06T00:00:00Z",
+      });
+      vi.mocked(api.setSessionProject).mockResolvedValue({ project_id: "p3" });
 
-    const user = userEvent.setup();
-    renderWithProviders(<ProjectAssign sessionId="s1" projectId={null} />);
+      const user = userEvent.setup();
+      renderWithProviders(<ProjectAssign sessionId="s1" projectId={null} />);
 
-    const input = await screen.findByLabelText("Assign to project");
-    await user.click(input);
-    await user.type(input, "Corrino{Enter}");
+      const input = await screen.findByLabelText("Assign to project");
+      await user.click(input);
+      await user.type(input, " Corrino ");
+      if (method === "Enter") {
+        await user.keyboard("{Enter}");
+      } else {
+        await user.click(screen.getByRole("button", { name: "Create “Corrino”" }));
+      }
 
-    // Confirm dialog appears.
-    expect(await screen.findByText("Create project?")).toBeInTheDocument();
-    expect(api.createProject).not.toHaveBeenCalled();
-
-    await user.click(
-      screen.getByRole("button", { name: "Select new project" }),
-    );
-
-    expect(api.createProject).not.toHaveBeenCalled();
-    expect(api.setSessionProject).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(api.createProject).toHaveBeenCalledWith("Corrino"),
-    );
-    await waitFor(() =>
-      expect(api.setSessionProject).toHaveBeenCalledWith("s1", "p3"),
-    );
-  });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(input).toHaveAttribute("placeholder", "Corrino");
+      expect(api.createProject).not.toHaveBeenCalled();
+      expect(api.setSessionProject).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(api.createProject).toHaveBeenCalledWith("Corrino"),
+      );
+      await waitFor(() =>
+        expect(api.setSessionProject).toHaveBeenCalledWith("s1", "p3"),
+      );
+    },
+  );
 
   it("clears the assignment via the No project affordance", async () => {
     const user = userEvent.setup();

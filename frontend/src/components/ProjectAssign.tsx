@@ -11,14 +11,6 @@ import {
 import { useAuth } from "@/lib/useAuth";
 import { cn } from "@/lib/utils";
 import { useToast } from "./ui/toast";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "./ui/dialog";
 import { Button } from "./ui/button";
 import { ConfirmProjectHostLink } from "./ConfirmProjectHostLink";
 import type { Visibility } from "@/lib/types";
@@ -164,7 +156,6 @@ export function ProjectAssign({
 
   const [query, setQuery] = React.useState("");
   const [open, setOpen] = React.useState(false);
-  const [pendingName, setPendingName] = React.useState<string | null>(null);
   const blurCloseTimerRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
@@ -206,6 +197,12 @@ export function ProjectAssign({
     setNewName(null);
   };
 
+  const selectNewProject = (name: string) => {
+    setOpen(false);
+    setQuery("");
+    setNewName(name);
+  };
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -213,22 +210,13 @@ export function ProjectAssign({
       if (exactMatches.length === 1) {
         select(exactMatches[0].id);
       } else if (exactMatches.length === 0) {
-        setPendingName(trimmed);
+        selectNewProject(trimmed);
       } else {
         setOpen(true);
       }
     } else if (e.key === "Escape") {
       setOpen(false);
     }
-  };
-
-  const confirmCreate = () => {
-    if (pendingName == null) return;
-    const name = pendingName;
-    setPendingName(null);
-    setOpen(false);
-    setQuery("");
-    setNewName(name);
   };
 
   return (
@@ -330,9 +318,9 @@ export function ProjectAssign({
                   type="button"
                   className="block w-full truncate px-3 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setPendingName(trimmed)}
+                  onClick={() => selectNewProject(trimmed)}
                 >
-                  Create “{trimmed}”…
+                  Create “{trimmed}”
                 </button>
               </li>
             )}
@@ -383,34 +371,6 @@ export function ProjectAssign({
           }
         />
       )}
-      <Dialog
-        open={pendingName != null}
-        onOpenChange={(o) => {
-          if (!o) setPendingName(null);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Create project?</DialogTitle>
-            <DialogDescription>
-              No project matches “{pendingName}”. Select it for this session?
-              The project is created when you save.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => setPendingName(null)}
-            >
-              Cancel
-            </Button>
-            <Button type="button" onClick={confirmCreate}>
-              Select new project
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
