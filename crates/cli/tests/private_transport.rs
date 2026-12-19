@@ -691,6 +691,14 @@ async fn scenario(chrome: String, node: String, modules: String) {
     let static_dir = build_static(&node, &root);
     let central = start_central(&root, &static_dir).await;
     let mut host = Host::new(&root, &central.url);
+    // A configured address can disappear when the host changes networks.
+    // The browser must still reach the host over the remaining candidate.
+    std::fs::write(
+        &host.settings,
+        json!({"transport": {"candidate_ips": ["203.0.113.1", "127.0.0.1"]}, "web":{"enabled":false}})
+            .to_string(),
+    )
+    .unwrap();
     host.start(&central).await;
     let host_id = host.id();
 
