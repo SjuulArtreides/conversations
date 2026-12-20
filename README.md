@@ -74,6 +74,12 @@ Claude Code, Codex, OpenCode, and cmux installations are separate prerequisites
 for the integrations you choose to use. The optional `adk code` launcher is
 an existing Arrakis DevKit integration, not a requirement for this application.
 
+On startup, the normal host backend resumes managed headless sessions that
+were open when the workspace shut down. Surviving wrappers reconnect in place.
+Ending a session or exiting the agent normally removes it from automatic
+restore. After upgrading, reopen any missing sessions once to register them
+for future restarts. Codex and OpenCode need a recorded native session ID.
+
 ## Install the CLI from a release
 
 Tagged releases publish prebuilt `conversations` binaries as GitHub release
