@@ -73,10 +73,6 @@ pub fn sign_user_key_publication(dir: &Path, payload: &str) -> Result<String> {
 /// Pin a recipient: its host descriptor (`chd1.…`) and one of its sessions.
 pub fn pair_peer(dir: &Path, descriptor: &str, session: &str, label: &str) -> Result<String> {
     ensure!(
-        valid_session_id(session),
-        "session must be a lowercase UUID"
-    );
-    ensure!(
         !label.is_empty() && label.len() <= 64 && !label.chars().any(char::is_control),
         "label must be 1-64 printable characters"
     );
@@ -86,6 +82,28 @@ pub fn pair_peer(dir: &Path, descriptor: &str, session: &str, label: &str) -> Re
     let key = B64.decode(key).context("descriptor is not base64url")?;
     ensure!(key.len() == 32, "descriptor key must be 32 bytes");
     let host_id = key_id(&key);
+    let url;
+    let session = if valid_session_id(session) {
+        session
+    } else {
+        url = reqwest::Url::parse(session)
+            .context("expected a lowercase session UUID or private session link")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https") && url.has_host(),
+            "expected a private session link"
+        );
+        let id = url
+            .path()
+            .strip_prefix("/private/")
+            .filter(|id| valid_session_id(id))
+            .context("expected /private/<session UUID>")?;
+        let mut hosts = url.query_pairs().filter(|(k, _)| k == "host");
+        ensure!(
+            hosts.next().is_some_and(|(_, value)| value == host_id) && hosts.next().is_none(),
+            "private link must name exactly one host matching the verified descriptor"
+        );
+        id
+    };
     open(dir)?.target_add(session, &host_id, &key, label)?;
     Ok(host_id)
 }

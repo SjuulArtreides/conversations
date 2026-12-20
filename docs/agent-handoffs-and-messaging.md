@@ -260,6 +260,18 @@ conversations credential pair-peer \
 conversations credential peers
 ```
 
+You can also pass the full private session link to `--session`, for example
+`'https://example.org/private/B_SESSION_UUID?host=B_HOST_ID'`. The CLI
+checks the link locally against the independently verified descriptor.
+It never fetches the link. Shared project membership and read-only agent
+search do not authorize delivery.
+
+Owner-only sessions on A can now find this destination in `sessions_list`
+under its local label with `pinned_peer: true`, even if the server reports
+`source_not_listed`. The pin establishes where to send. Only B can confirm
+whether the session is reachable and the grant is current. Remove the pin
+with `conversations credential unpair-peer --session B_SESSION_UUID`.
+
 These placeholders must be replaced with the real public key, descriptor
 and discovered/locally verified session UUID. Pairing does not approve a
 key on the other host. The recipient's local grant is still required.

@@ -86,10 +86,8 @@ async fn wrapped_private_session_cannot_list_peers() {
     host.start_session(S).await;
     let mut mcp = host.mcp(S, false, &[]).await;
     let error = mcp.tool("sessions_list", json!({})).await.unwrap_err();
-    assert_eq!(
-        error,
-        "The server directory has no record of this session. Pair a machine to discover its private sessions."
-    );
+    assert!(error.contains("The server directory has no record of this session."));
+    assert!(error.contains("credential pair-peer"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1484,10 +1482,33 @@ async fn journey(mode: Mode, _turn: Option<&Turn>) {
     let a_on_b = b.approve_agent(&a_public, &[T, U]);
     // C (the impostor) would accept A as well: only the pinned key tells them apart.
     c.approve_agent(&a_public, &[T]);
-    a.pair_peer(&b.descriptor(), T);
+    let link = format!("{}/private/{T}?host={b_id}", central.url);
+    a.pair_peer(&b.descriptor(), &link);
+    // Neither a conflicting host nor a second host may replace the pin.
+    for bad in [link.replace(&b_id, &c_id), format!("{link}&host={c_id}")] {
+        let output = a
+            .command()
+            .arg("credential")
+            .arg("--runtime-dir")
+            .arg(&a.runtime)
+            .args([
+                "pair-peer",
+                "--host",
+                &b.descriptor(),
+                "--session",
+                &bad,
+                "--label",
+                "wrong",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("matching the verified descriptor")
+        );
+    }
     a.pair_peer(&b.descriptor(), U);
     let (b_public, _) = b.agent_key();
-    a.approve_agent(&b_public, &[S]);
     b.pair_peer(&a.descriptor(), S);
 
     let evidence_a = root.join("evidence-a.jsonl");
@@ -1500,6 +1521,29 @@ async fn journey(mode: Mode, _turn: Option<&Turn>) {
     let mut sender = a.mcp(S, false, &sender_env).await;
     let mut receiver = b.mcp(T, true, &[]).await;
     let u_delivery = b.mcp(U, true, &[]).await;
+
+    // A private sender with only explicit session pins has no central row or
+    // paired machine. Discovery must still return its locally trusted routes.
+    let listed = sender.tool("sessions_list", json!({})).await.unwrap();
+    let rows = listed["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for id in [T, U] {
+        let row = rows.iter().find(|r| r["session_id"] == id).unwrap();
+        assert_eq!(row["pinned_peer"], true);
+        assert_eq!(row["title"], "peer");
+        assert!(row.get("connected").is_none());
+    }
+
+    a.cli(&["credential", "unpair-peer", "--session", U]);
+    let remaining = sender.tool("sessions_list", json!({})).await.unwrap();
+    assert_eq!(remaining["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["sessions"][0]["session_id"], T);
+    a.pair_peer(&b.descriptor(), U);
+
+    // Enabling replies makes S guest-writable. Do not expose pins to guests.
+    a.approve_agent(&b_public, &[S]);
+    let hidden = sender.tool("sessions_list", json!({})).await.unwrap_err();
+    assert!(hidden.contains("No same-host session"), "{hidden}");
 
     // 1. A real send from S's agent: queued by B after its own checks, then
     //    typed into T's terminal exactly once by guarded delivery.
@@ -3704,6 +3748,10 @@ async fn sessions_handoff_project_inheritance_is_opt_in_and_strictly_validated()
     assert_eq!(solo_peers["local_project"]["name"], "SourceProject");
     assert_eq!(solo_peers["sessions"], json!([]));
     assert_eq!(solo_peers["central_status"], "source_not_listed");
+    assert!(solo_peers["private_peer_hint"]
+        .as_str()
+        .unwrap()
+        .contains("credential pair-peer"));
 
     // 1. Default handoff (inherit_project omitted) starts ungrouped.
     let ungrouped_child = mcp
@@ -4612,10 +4660,12 @@ async fn colleague_project_peer_mcp_discovery_read_search_and_revocation() {
         .unwrap();
     assert_eq!(read_t["owner"], "colleague");
     assert_eq!(read_t["shared_peer"], true);
-    assert!(read_t["messages"][0]["text"]
-        .as_str()
+    // The running stub may have already ingested its startup turn before the fixture.
+    assert!(read_t["messages"]
+        .as_array()
         .unwrap()
-        .contains("Alice emeraldteammateplan findings"));
+        .iter()
+        .any(|message| message["text"] == "Alice emeraldteammateplan findings"));
     assert!(mcp_bob
         .tool("project_session_read", json!({"session_id": U}))
         .await
@@ -4651,6 +4701,28 @@ async fn colleague_project_peer_mcp_discovery_read_search_and_revocation() {
         .await
         .unwrap();
     assert_eq!(secret_search["hits"], json!([]));
+
+    // A project search pin is not a messaging pin. Even after Bob pins the
+    // session explicitly, Alice's read-only grant must still refuse delivery.
+    let before = mcp_bob.tool("sessions_list", json!({})).await.unwrap();
+    assert!(!before["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["session_id"] == T));
+    bob.pair_peer(alice_desc, T);
+    let pinned = mcp_bob.tool("sessions_list", json!({})).await.unwrap();
+    assert!(pinned["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["session_id"] == T && row["pinned_peer"] == true));
+    let refused = mcp_bob
+        .send_message(T, "read-only check", "readonly", None)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("refused"), "{refused}");
+    assert_eq!(alice.authz_count("SELECT COUNT(*) FROM agent_inbox"), 0);
 
     // 4. Revoking Bob's project grant on Alice's host cuts off access immediately.
     alice.authz_sql(&format!(

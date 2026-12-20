@@ -380,6 +380,7 @@ pub enum CredentialCommand {
         /// The recipient host descriptor (`chd1.…`).
         #[arg(long = "host")]
         host: String,
+        /// Recipient session UUID or private link whose host matches the descriptor.
         #[arg(long)]
         session: String,
         #[arg(long)]

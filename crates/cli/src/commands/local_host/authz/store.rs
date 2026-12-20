@@ -5035,6 +5035,22 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Exclude local links and all machine pairings, including revoked ones.
+    /// Older clients also persisted paired directory results in agent_targets.
+    pub fn remote_peer_pins(&mut self, source: &str) -> Result<Vec<(String, String, String)>> {
+        let own = self.host_id()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, host_id, label FROM agent_targets t
+             WHERE session_id <> ?1 AND host_id <> ?2
+             AND NOT EXISTS (SELECT 1 FROM paired_machines m WHERE m.host_id = t.host_id)
+             ORDER BY added_at, session_id",
+        )?;
+        let rows = stmt.query_map(params![source, own], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn send_get(&self, source: &str, target: &str, idem: &str) -> Result<Option<SendRow>> {
         self.send_where(
             "source_session = ?1 AND target_session = ?2 AND idem = ?3",

@@ -6,13 +6,15 @@ use serde_json::{json, Value};
 
 use crate::credentials;
 
+const PRIVATE_PEER_HINT: &str = "For a colleague’s private session, ask the owner to approve your agent key for that session. Pin their independently verified descriptor with conversations credential pair-peer --host <descriptor> --session '<private-link>' --label <name>. Project access alone does not grant messaging.";
+
 #[derive(Debug)]
 struct UnknownDirectorySource;
 
 impl std::fmt::Display for UnknownDirectorySource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "The server directory has no record of this session. Pair a machine to discover its private sessions.",
+        write!(formatter,
+            "The server directory has no record of this session. Pair your own machines to discover their private sessions. {PRIVATE_PEER_HINT}",
         )
     }
 }
@@ -240,7 +242,7 @@ impl MessagingClient {
         if !owned_source {
             return central.await;
         }
-        let store = Store::open(&self.local_dir)?;
+        let mut store = Store::open(&self.local_dir)?;
         let paired = store.paired_machines()?;
         let mut local: Vec<_> = registered
             .into_iter()
@@ -266,7 +268,11 @@ impl MessagingClient {
                 .and_then(|projects| projects.membership(&self.session).transpose())
                 .transpose()?
                 .is_some();
-        if paired.is_empty() && local.is_empty() && !has_local_project {
+        if paired.is_empty()
+            && local.is_empty()
+            && !has_local_project
+            && store.remote_peer_pins(&self.session)?.is_empty()
+        {
             return central.await;
         }
         let relay = private_peer::Relay {
@@ -285,7 +291,7 @@ impl MessagingClient {
         let mut directory = match central {
             Ok(Ok(directory)) => directory,
             Ok(Err(error)) if error.is::<UnknownDirectorySource>() => {
-                json!({ "sessions": [], "central_status": "source_not_listed" })
+                json!({ "sessions": [], "central_status": "source_not_listed", "private_peer_hint": PRIVATE_PEER_HINT })
             }
             Ok(Err(error)) => json!({ "sessions": [], "central_error": error.to_string() }),
             Err(_) => json!({ "sessions": [], "central_error": "server directory timed out" }),
@@ -329,6 +335,15 @@ impl MessagingClient {
                     "reason": error.to_string(),
                 })),
             }
+        }
+        // Re-read pins after network discovery so a removed pin disappears.
+        // Like local sessions, trusted pins take precedence over central titles.
+        for (session, host, label) in store.remote_peer_pins(&self.session)? {
+            local_rows.push(json!({
+                "session_id": session, "title": label, "local": false,
+                "pinned_peer": true,
+                "machine": { "fingerprint": machines::fingerprint(&host) },
+            }));
         }
         if !local_rows.is_empty() {
             let local_ids: std::collections::HashSet<_> = local_rows
@@ -626,7 +641,7 @@ impl MessagingClient {
             });
         let machine = matches
             .next()
-            .context("recipient was not found in a verified paired-machine directory")?;
+            .with_context(|| format!("recipient was not found in a verified paired-machine directory. {PRIVATE_PEER_HINT}"))?;
         anyhow::ensure!(
             matches.next().is_none(),
             "multiple paired machines claim this recipient"
