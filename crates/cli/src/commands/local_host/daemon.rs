@@ -605,11 +605,8 @@ pub async fn run(
         jobs.spawn(async move {
             title_loop(h).await;
         });
-        let h = host.clone();
-        jobs.spawn(async move {
-            restore_saved_sessions(h).await;
-        });
     }
+    jobs.spawn(restore_saved_sessions(host.clone()));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     // Registered now, so Ctrl-C relayed by an onboarding prompt stops the host.
@@ -676,6 +673,10 @@ async fn restore_saved_sessions(host: Arc<Host>) {
     let mut startup = true;
     loop {
         if restore_saved_sessions_once(host.clone(), startup).await {
+            // Only cmux can bring back new surfaces after startup.
+            if host.cmux.is_none() {
+                return;
+            }
             startup = false;
             delay = Duration::from_secs(2);
         } else {
@@ -1876,6 +1877,9 @@ async fn handle_client(host: Arc<Host>, mut socket: tokio::net::UnixStream) -> R
                 sent,
                 "owning wrapper is not connected or its control queue is full"
             );
+            if host.cmux.is_none() {
+                authz::store::Store::open(&host.dir)?.close_for_restore(&id)?;
+            }
             // Dismiss graduates the mirror without sending End to the local
             // process. This is the same soft-close boundary used by viewers.
             host.post(&format!("/api/live/{id}/dismiss"), json!({}))
@@ -2142,6 +2146,18 @@ async fn session(
             }
         }
         let mut store = authz::store::Store::open(&host.dir)?;
+        // A fresh headless registration confirms a normal host launch. A
+        // reconnect must never undo End, and borrowed terminals belong to
+        // their local shell. Paired starts record intent during reconciliation.
+        if host.cmux.is_none()
+            && !local_terminal
+            && !registration.in_place
+            && !registration.reconnecting
+            && paired_start_token.is_none()
+            && host.pending.lock().unwrap().contains_key(&id)
+        {
+            store.open_for_restore(&id, &host.server)?;
+        }
         if let Some(end) = store.pending_paired_end(&id)? {
             if registration.paired_end_gate && registration.reconnecting && pid == Some(end.pid) {
                 crash_point("end-delivery");
@@ -2218,9 +2234,8 @@ async fn session(
     if let Some(token) = paired_start_token {
         let dir = host.dir.clone();
         let launch = registration.launch.clone();
-        let restore_server = host.cmux.is_some().then(|| host.server.clone());
         match authz::store::Store::open(&dir).and_then(|mut store| {
-            store.reconcile_paired_start(&launch, &token, None, restore_server.as_deref())
+            store.reconcile_paired_start(&launch, &token, None, Some(&host.server))
         }) {
             Ok(Some(false)) => guard.tasks.push(tokio::spawn(async move {
                 if let Err(error) = reconcile_paired_plugin(&dir, &launch, &token).await {
@@ -2353,14 +2368,15 @@ async fn session(
                             }),
                             Err(_) => false,
                         };
-                        if !removed {
-                            drop(guard);
-                            exited_tx.send_replace(child_reaped);
-                            return Ok(());
+                        if removed {
+                            authz::store::Store::open(&host.dir)?.close_for_restore(&id)?;
                         }
                     }
+                    // SIGHUP/SIGTERM can reach a headless wrapper before the
+                    // daemon during shutdown. Explicit End already closed intent.
+                } else {
+                    authz::store::Store::open(&host.dir)?.close_for_restore(&id)?;
                 }
-                authz::store::Store::open(&host.dir)?.close_for_restore(&id)?;
                 // Publish proof after removing this registration.
                 drop(guard);
                 exited_tx.send_replace(child_reaped);

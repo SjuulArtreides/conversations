@@ -551,6 +551,16 @@ exec /usr/bin/perl "{stubs}/recorder.pl" "{stubs}"
             .unwrap()
     }
 
+    fn restore_pending(&self) -> bool {
+        self.authz()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_restore WHERE session_id = ?1)",
+                [SESSION],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn runs(&self) -> Vec<String> {
         std::fs::read_to_string(self.stubs.join("claude.runs"))
             .unwrap_or_default()
@@ -1288,8 +1298,10 @@ fn a_fresh_normal_backend_signed_start_registers_binds_and_records_history_then_
             .unwrap();
         assert_eq!((agent.as_str(), native.as_str()), ("claude", SESSION));
 
-        // Restart the host and its terminal. Reopen needs nothing but the canonical
-        // record: this backend never wrote a checkpoint.
+        // A clean exit clears automatic restore intent. Explicit reopen still
+        // works from the canonical record without a legacy JSON checkpoint.
+        std::fs::write(env.stubs.join("stop"), b"").unwrap();
+        wait("clean session exit", || !env.restore_pending());
         env.stop_everything();
         assert!(
             !env.home.path().join("data").exists()
@@ -1373,6 +1385,27 @@ fn start_locally(env: &Env) {
         (agent.as_str(), resume.as_deref()),
         ("claude", Some(SESSION))
     );
+}
+
+#[test]
+fn normal_host_restores_open_sessions_after_machine_loss_and_forgets_clean_exits() {
+    let mut env = Env::new();
+    env.start_host();
+    start_locally(&env);
+    wait("first agent", || env.runs().len() == 1);
+    assert!(env.restore_pending());
+
+    // Lose the host before its wrappers, as on a workspace shutdown.
+    env.stop_everything();
+    env.start_host();
+    wait("automatic resume", || env.runs().len() == 2);
+    assert!(env.runs()[1].contains(&format!("--resume {SESSION}")));
+    assert_eq!(env.sessions(), 1);
+    assert!(env.restore_pending());
+
+    std::fs::write(env.stubs.join("stop"), b"").unwrap();
+    wait("clean session exit", || !env.restore_pending());
+    assert_eq!(env.sessions(), 1);
 }
 
 fn history_holds_the_transcript(env: &Env) -> bool {

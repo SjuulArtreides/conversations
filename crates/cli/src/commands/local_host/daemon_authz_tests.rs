@@ -9936,6 +9936,47 @@ mod lifecycle {
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
     }
 
+    #[test]
+    fn normal_wrapper_shutdown_keeps_restore_intent_even_when_host_is_still_running() {
+        if !isolated("lifecycle::normal_wrapper_shutdown_keeps_restore_intent_even_when_host_is_still_running") {
+            return;
+        }
+        runtime().block_on(async {
+            let (dir, fixture, _, _) = setup(&["session.start"]);
+            let host = host_with(&fixture, false, None, 1000);
+            let (registered, ready) = tokio::sync::oneshot::channel();
+            host.pending
+                .lock()
+                .unwrap()
+                .insert(SESSION.into(), registered);
+            let mut socket = register(
+                dir.path(),
+                conversations_core::AgentKind::Claude,
+                &fixture.dir,
+                vec!["claude".into(), "--session-id".into(), SESSION.into()],
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut socket,
+                &ClientMessage::Exit {
+                    code: 143,
+                    interrupted: Some(true),
+                    child_reaped: true,
+                },
+            )
+            .await
+            .unwrap();
+            wait_until("wrapper exit", || host.sessions.lock().unwrap().is_empty()).await;
+            let saved = authz::sessions::restore(dir.path(), &fixture.server()).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].resume_id.as_deref(), Some(SESSION));
+        });
+    }
+
     fn assert_uncertain_then_never_duplicated(cmux: bool) {
         runtime().block_on(async {
             let (dir, fixture, owner, host_id) = setup(&["session.start", "session.reopen"]);
