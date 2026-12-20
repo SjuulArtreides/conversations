@@ -1929,6 +1929,10 @@ fn native_hooks_keep_a_quiet_session_busy_until_background_work_finishes() {
             "ready",
         ),
         (json!({"hook_event_name":"Stop"}), "unknown"),
+        (
+            json!({"hook_event_name":"Stop","background_tasks":[],"session_crons":[]}),
+            "ready",
+        ),
     ];
     for (event, expected) in events {
         deliver(&event);
@@ -1941,9 +1945,14 @@ fn native_hooks_keep_a_quiet_session_busy_until_background_work_finishes() {
             })
         });
     }
+    // Resume the session without carrying over the previous terminal's readiness.
     env.stop_everything();
-    // No disconnected terminal can retain a completed turn.
     env.start_host();
-    let response = ask_host(&env.runtime.join("host.sock"), json!({"type":"status"}));
-    assert!(response["sessions"].as_array().unwrap().is_empty());
+    wait("fresh readiness after restore", || {
+        let response = ask_host(&env.runtime.join("host.sock"), json!({"type":"status"}));
+        let sessions = response["sessions"].as_array().unwrap();
+        sessions.len() == 1
+            && sessions[0]["launch"]["id"] == SESSION
+            && sessions[0]["readiness"] == "unknown"
+    });
 }
