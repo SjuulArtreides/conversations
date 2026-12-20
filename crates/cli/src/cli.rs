@@ -135,6 +135,8 @@ pub struct LoginArgs {
     pub password: Option<String>,
 
     /// Create the account first (`POST /auth/register`) instead of logging in.
+    /// Only works on servers without Google sign-in; where Google is enabled,
+    /// sign in with Google in the browser and set a password under Settings.
     #[arg(long)]
     pub register: bool,
 }

@@ -995,6 +995,24 @@ impl Repository for SqliteRepo {
         Ok(true)
     }
 
+    async fn replace_password(
+        &self,
+        email: &str,
+        password_hash: &str,
+        expected_auth_version: i64,
+    ) -> Result<Option<i64>> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "UPDATE users SET password_hash = ?, auth_version = auth_version + 1 \
+             WHERE email = ? AND auth_version = ? RETURNING auth_version",
+        )
+        .bind(password_hash)
+        .bind(email)
+        .bind(expected_auth_version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(version,)| version))
+    }
+
     async fn is_user_admin(&self, email: &str) -> Result<bool> {
         let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM user_admins WHERE user_email = ?")
             .bind(email)

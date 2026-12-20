@@ -35,6 +35,13 @@ What an operator configures:
 - **Google SSO:** set all of `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and
   `OIDC_REDIRECT_URL` (optionally `ALLOWED_HOSTED_DOMAIN`). Set
   `PASSWORD_AUTH_ENABLED=false` to make Google the only login method.
+  With Google SSO and passwords both on, unverified password registration is
+  refused: accounts come from Google sign-in (or from SMTP signup
+  verification, if configured). The CLI logs in with a password, so each
+  Google user signs in with Google in the browser, sets a password under
+  Settings, then runs `conversations login`. Setting it signs out the
+  account's other sessions. Passwords set before this rule stay valid until
+  the user replaces them that way.
 
 **Upgrading from a release where auth was off by default:** a deployment that
 never set `AUTH_ENABLED` now requires login after the upgrade. Set the variables
@@ -145,4 +152,4 @@ broken auth).
 |-----|---------|---------|
 | `COOKIE_SECURE` | `true` when auth on + https redirect, else `false` | Sets the `Secure` flag on the session cookie. Leave unset for local http; set `"true"` behind TLS. |
 | `MAX_UPLOAD_BYTES` | `33554432` (32 MiB) | Caps session-upload and live-event request bodies (matches the ingress `proxy-body-size`). |
-| `ALLOWED_HOSTED_DOMAIN` | unset | Restrict login to one email domain (matched against the verified email's domain). |
+| `ALLOWED_HOSTED_DOMAIN` | unset | Restrict Google sign-in to one email domain (matched against the verified email's domain). |

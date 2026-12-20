@@ -30,7 +30,9 @@ Open <http://localhost:8080>. Authentication is enabled by default. The
 `COOKIE_SECURE=false` setting is only for this loopback HTTP example; use HTTPS
 and secure cookies for shared deployments. Password registration does not
 verify email ownership; use Google SSO for a shared deployment where identity
-verification matters.
+verification matters. With Google SSO configured, the server refuses unverified
+password registration: to use the CLI, sign in with Google in the browser, set
+a password under Settings, then run `conversations login`.
 
 In another development shell, point every CLI command at that server,
 authenticate, and start the host:

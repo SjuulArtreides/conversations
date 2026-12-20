@@ -137,6 +137,14 @@ impl ApiClient {
                     self.base
                 );
             }
+            // Show the server's own explanation, e.g. why it refuses to register.
+            let message = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned));
+            if let Some(message) = message {
+                let action = if register { "registration" } else { "login" };
+                anyhow::bail!("{action} failed: {message}");
+            }
             anyhow::bail!("POST {url} returned HTTP {status}: {body}");
         }
 

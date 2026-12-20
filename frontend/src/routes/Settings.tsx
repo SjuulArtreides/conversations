@@ -13,6 +13,7 @@ import { PairMyMachines } from "@/components/PairMyMachines";
 import { LOCAL_HOST_ID, localRequest, useLocalHost } from "@/lib/localHost";
 import { BrowserKeyDirectory } from "@/components/BrowserKeyDirectory";
 import { PublishedKeys } from "@/components/PublishedKeys";
+import { CliPassword } from "@/components/CliPassword";
 import { HostPairing } from "@/components/HostPairing";
 import { HostSetup } from "@/components/HostSetup";
 import { ConnectDevice } from "@/components/ConnectDevice";
@@ -239,7 +240,12 @@ function LaunchChoice({
 export function Settings() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const { isAdmin, passwordEnabled, user: currentUser } = useAuth();
+  const {
+    isAdmin,
+    googleEnabled,
+    passwordEnabled,
+    user: currentUser,
+  } = useAuth();
   const host = useLocalHost();
   const [section, setSection] = React.useState<SettingsSection>("access");
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
@@ -647,6 +653,13 @@ export function Settings() {
                 <HostSetup active={activeSection === "access"} />
               </div>
             </Card>
+            {googleEnabled && passwordEnabled && (
+              <Card>
+                <div className="p-5">
+                  <CliPassword />
+                </div>
+              </Card>
+            )}
             <Card>
               <div className="p-5">
                 <PublishedKeys />

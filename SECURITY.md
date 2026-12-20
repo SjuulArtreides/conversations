@@ -6,7 +6,10 @@ Deploy it only for trusted users while evaluating its security boundaries.
 - Terminal write access and approved agent peers can cause commands to run
   locally. Treat those permissions as code-execution capabilities.
 - Password registration does not verify email ownership. For shared deployments,
-  prefer Google SSO and restrict the allowed hosted domain.
+  prefer Google SSO and restrict the allowed hosted domain. With Google SSO
+  configured, the server refuses unverified password registration, and a
+  signed-in user can only set a password from a session that signed in with
+  Google.
 - Keep authentication enabled and use HTTPS outside loopback development.
 - Do not publish credentials, private transcripts, or host approval material.
 - Use one server replica. Live host relay state is not distributed.
