@@ -39,7 +39,9 @@ preserves the history in the local runtime directory.
 4. Enter your Conversations email and password when the CLI prompts.
    Choose the intended server as the default. If login offers to start host
    mode, choose **No** and use your existing host launcher below. If your
-   browser uses Google sign-in, sign in separately in the browser.
+   browser uses Google sign-in, sign in separately in the browser. If you have
+   no password yet, set one there first under **Settings** → **Host access** →
+   **CLI password**.
 5. Check shell profiles, terminal launchers, and service settings for
    `CONVERSATIONS_SERVER`. Update any old URL because that variable takes
    precedence over the saved default.

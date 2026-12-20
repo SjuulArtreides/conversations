@@ -148,6 +148,17 @@ fn with_static(router: Router<AppState>, static_dir: Option<&str>) -> Router<App
 /// static fallback is included as in the auth-off path; the gate allows
 /// static/asset GETs through so the login page can load.
 pub async fn build_router_with_auth(state: AppState) -> anyhow::Result<Router> {
+    let client = auth::discover_oidc_client(&state.config).await?;
+    build_router_with_oidc_client(state, client).await
+}
+
+/// [`build_router_with_auth`] with the OIDC client supplied by the caller
+/// instead of discovered from Google, so this makes no network call. `client`
+/// must be present exactly when Google is configured.
+pub async fn build_router_with_oidc_client(
+    state: AppState,
+    client: Option<auth::OidcClient>,
+) -> anyhow::Result<Router> {
     use axum::middleware::from_fn_with_state;
 
     // Build the persistent session store on the repo's own pool (so sessions
@@ -160,7 +171,7 @@ pub async fn build_router_with_auth(state: AppState) -> anyhow::Result<Router> {
         google_enabled,
         password_enabled,
         signup_mailer,
-    } = auth::build_auth(&state.config, session_store).await?;
+    } = auth::build_auth(&state.config, session_store, client)?;
 
     let static_dir = state.config.static_dir.clone();
     let mut router = Router::new()

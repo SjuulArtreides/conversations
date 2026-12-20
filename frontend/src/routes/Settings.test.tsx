@@ -1046,6 +1046,52 @@ it("keeps device invitations and advanced host controls behind Advanced", async 
   expect(screen.getByRole("button", { name: "Pair host" })).toBeVisible();
 });
 
+describe("Settings — CLI password", () => {
+  const withGoogle = (can_set_password: boolean) =>
+    vi.mocked(api.authConfig).mockResolvedValue({
+      google_enabled: true,
+      password_enabled: true,
+      user: {
+        email: "dev@example.com",
+        display_name: "Dev",
+        is_admin: false,
+        can_set_password,
+      },
+    });
+
+  it("offers the password form under Host access to a Google session", async () => {
+    withGoogle(true);
+    renderWithProviders(<Settings />);
+    const section = (
+      await screen.findByRole("heading", { name: "CLI password" })
+    ).closest("section")!;
+    expect(within(section).getByLabelText("New password")).toBeVisible();
+    expect(
+      within(section).getByRole("button", { name: "Set password" }),
+    ).toBeVisible();
+  });
+
+  it("tells a password session to sign in with Google", async () => {
+    withGoogle(false);
+    renderWithProviders(<Settings />);
+    const section = (
+      await screen.findByRole("heading", { name: "CLI password" })
+    ).closest("section")!;
+    expect(
+      within(section).getByText(
+        "To set or change the password, sign out and sign in again with Google.",
+      ),
+    ).toBeVisible();
+    expect(within(section).queryByLabelText("New password")).toBeNull();
+  });
+
+  it("shows no CLI password section without Google sign-in", async () => {
+    renderWithProviders(<Settings />);
+    await screen.findByRole("textbox", { name: "Browser name" });
+    expect(screen.queryByRole("heading", { name: "CLI password" })).toBeNull();
+  });
+});
+
 describe("launch settings stay on their selected machine", () => {
   it("locks another machine's pending or failed settings, then loads its own flags", async () => {
     const first = await makeTestHost();

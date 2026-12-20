@@ -279,6 +279,8 @@ export interface CurrentUser {
   email: string;
   display_name: string | null;
   is_admin?: boolean;
+  /** This session signed in with Google and may set the account's password. */
+  can_set_password?: boolean;
 }
 
 export interface PasswordResetLink {
@@ -306,6 +308,8 @@ export interface AuthConfig {
   google_enabled: boolean;
   password_enabled: boolean;
   signup_verification_enabled?: boolean;
+  /** Whether email + password registration without verification is open. */
+  registration_enabled?: boolean;
   user: CurrentUser | null;
 }
 

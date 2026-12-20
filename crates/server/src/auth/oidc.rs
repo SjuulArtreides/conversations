@@ -77,6 +77,23 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
 /// Fails with a descriptive error if discovery fails or the configured
 /// redirect URL is invalid.
 pub async fn build_google_client(config: &Config) -> anyhow::Result<GoogleClient> {
+    let issuer_url = IssuerUrl::new(GOOGLE_ISSUER.to_string())
+        .map_err(|e| anyhow::anyhow!("invalid issuer url: {e}"))?;
+
+    let http_client = oidc_http_client()?;
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
+        .await
+        .map_err(|e| anyhow::anyhow!("OIDC discovery against {GOOGLE_ISSUER} failed: {e}"))?;
+
+    google_client_from_metadata(config, provider_metadata)
+}
+
+/// Build a [`GoogleClient`] from the configured Google OIDC settings and an
+/// already-fetched discovery document. No network access.
+pub fn google_client_from_metadata(
+    config: &Config,
+    provider_metadata: CoreProviderMetadata,
+) -> anyhow::Result<GoogleClient> {
     let client_id = config
         .google_client_id
         .clone()
@@ -89,14 +106,6 @@ pub async fn build_google_client(config: &Config) -> anyhow::Result<GoogleClient
         .oidc_redirect_url
         .clone()
         .ok_or_else(|| anyhow::anyhow!("OIDC_REDIRECT_URL is required when AUTH_ENABLED"))?;
-
-    let issuer_url = IssuerUrl::new(GOOGLE_ISSUER.to_string())
-        .map_err(|e| anyhow::anyhow!("invalid issuer url: {e}"))?;
-
-    let http_client = oidc_http_client()?;
-    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
-        .await
-        .map_err(|e| anyhow::anyhow!("OIDC discovery against {GOOGLE_ISSUER} failed: {e}"))?;
 
     let redirect = RedirectUrl::new(redirect_url.clone())
         .map_err(|e| anyhow::anyhow!("invalid OIDC_REDIRECT_URL {redirect_url:?}: {e}"))?;

@@ -19,7 +19,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use conversations_server::{build_router_with_auth, AppState, Config, SqliteRepo};
+use conversations_server::auth::{oidc, OidcClient};
+use conversations_server::{build_router_with_oidc_client, AppState, Config, SqliteRepo};
 use portable_pty::{CommandBuilder, PtySize};
 use serde_json::json;
 
@@ -36,6 +37,32 @@ struct Central {
 
 impl Central {
     fn start(dir: &Path) -> Self {
+        let central = Self::serve(dir, Config::default());
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{}/auth/register", central.url))
+            .json(&json!({"email": ALICE, "password": PASSWORD, "display_name": "Alice"}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        central
+    }
+
+    /// The same router with Google sign-in configured and nobody registered.
+    /// Its OIDC client comes from a static discovery document, so nothing
+    /// reaches Google.
+    fn start_with_google(dir: &Path) -> Self {
+        Self::serve(
+            dir,
+            Config {
+                google_client_id: Some("test-client".into()),
+                google_client_secret: Some("test-client-secret".into()),
+                oidc_redirect_url: Some("https://conversations.invalid/auth/callback".into()),
+                ..Config::default()
+            },
+        )
+    }
+
+    fn serve(dir: &Path, config: Config) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let database = format!("sqlite://{}?mode=rwc", dir.join("central.sqlite").display());
         let url = runtime.block_on(async {
@@ -44,22 +71,30 @@ impl Central {
                 auth_enabled: true,
                 password_auth_enabled: true,
                 cookie_secure: false,
-                ..Config::default()
+                ..config
             };
-            let app = build_router_with_auth(AppState::new(Arc::new(repo), Arc::new(config)))
-                .await
+            let client = config.google_configured().then(|| {
+                let metadata = serde_json::from_value(json!({
+                    "issuer": "https://idp.invalid",
+                    "authorization_endpoint": "https://idp.invalid/authorize",
+                    "token_endpoint": "https://idp.invalid/token",
+                    "jwks_uri": "https://idp.invalid/jwks",
+                    "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["RS256"],
+                }))
                 .unwrap();
+                OidcClient(Arc::new(
+                    oidc::google_client_from_metadata(&config, metadata).unwrap(),
+                ))
+            });
+            let state = AppState::new(Arc::new(repo), Arc::new(config));
+            let app = build_router_with_oidc_client(state, client).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             url
         });
-        let response = reqwest::blocking::Client::new()
-            .post(format!("{url}/auth/register"))
-            .json(&json!({"email": ALICE, "password": PASSWORD, "display_name": "Alice"}))
-            .send()
-            .unwrap();
-        assert_eq!(response.status(), 201);
         Self {
             _runtime: runtime,
             url,
@@ -74,8 +109,12 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
+        Self::with_central(Central::start)
+    }
+
+    fn with_central(start: fn(&Path) -> Central) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let central = Central::start(root.path());
+        let central = start(root.path());
         std::fs::create_dir_all(root.path().join("home")).unwrap();
         Self { root, central }
     }
@@ -261,6 +300,47 @@ fn noninteractive_login_prints_a_pasteable_host_command_and_asks_nothing() {
     assert!(
         String::from_utf8_lossy(&help.stdout).contains("Usage: conversations host"),
         "{help:?}"
+    );
+}
+
+/// A server with Google sign-in refuses `--register`; the CLI must pass on the
+/// server's instructions and save no login.
+#[test]
+fn register_on_a_google_server_prints_the_servers_instructions() {
+    let env = Env::with_central(Central::start_with_google);
+    let mut command = Command::new(BIN);
+    command.env_clear().envs(env.environment()).args([
+        "--server",
+        &env.central.url,
+        "login",
+        "--register",
+        "--email",
+        ALICE,
+        "--password",
+        PASSWORD,
+    ]);
+    let output = owned_process::run(&mut command, b"", Duration::from_secs(30)).unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "registration failed: this server creates accounts through Google sign-in: \
+             sign in with Google in the browser, then set a password under Settings"
+        ),
+        "{output:?}"
+    );
+
+    // No login was saved.
+    let mut logout = Command::new(BIN);
+    logout
+        .env_clear()
+        .envs(env.environment())
+        .args(["--server", &env.central.url, "logout"]);
+    let output = owned_process::run(&mut logout, b"", Duration::from_secs(30)).unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("No saved session"),
+        "{output:?}"
     );
 }
 

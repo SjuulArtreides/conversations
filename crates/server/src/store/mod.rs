@@ -857,6 +857,17 @@ pub trait Repository:
         used_at: DateTime<Utc>,
     ) -> Result<bool>;
 
+    /// Atomically replace a user's password hash and increment the
+    /// authentication version to invalidate existing sessions, but only while
+    /// the version is still `expected_auth_version`. Returns the new version,
+    /// or `None` when the account is gone or its version has moved on.
+    async fn replace_password(
+        &self,
+        email: &str,
+        password_hash: &str,
+        expected_auth_version: i64,
+    ) -> Result<Option<i64>>;
+
     /// Whether an existing user has been granted administrator access in the
     /// database. Bootstrap administrators are handled by runtime config.
     async fn is_user_admin(&self, email: &str) -> Result<bool>;

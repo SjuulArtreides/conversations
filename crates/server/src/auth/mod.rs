@@ -10,10 +10,20 @@
 //!     log in with an email + password, with optional SMTP signup verification.
 //!   * **Google SSO (OIDC)** (active only when all three Google vars are set).
 //!
+//! When both run, unverified registration is refused, and a signed-in user can
+//! set a password (which the CLI needs) only from a session that signed in
+//! with Google. Unverified registration would otherwise let anyone put a
+//! password on a Google-created account.
+//!
 //! ## Login flow (flag on)
 //! - `POST /auth/register` → `{ email, password, display_name? }`: create the
 //!   account (409 if it already has a password), hash the password with bcrypt,
-//!   and immediately log in (store the email in the session).
+//!   and immediately log in (store the email in the session). Always 403 when
+//!   Google is configured.
+//! - `POST /auth/password` → `{ password }`: set or replace the password of the
+//!   session's own account and sign out its other sessions. Requires a session
+//!   that signed in with Google (401 without a session, 403 otherwise). Only
+//!   mounted when password auth and Google are both enabled.
 //! - `POST /auth/login` → `{ email, password }`: verify against the stored
 //!   bcrypt hash; 401 on bad credentials (same error for unknown email and wrong
 //!   password, to avoid account enumeration).
@@ -34,12 +44,15 @@
 //! - `GET /auth/callback` → validates `state`, exchanges the `code`, verifies
 //!   the ID token (including the `nonce`), enforces `email_verified` and the
 //!   optional `allowed_hosted_domain` (`hd` claim), upserts the user into the
-//!   directory, stores the email in the session, redirects to `/`.
+//!   directory, stores the email in the session (marked as signed in with
+//!   Google), redirects to `/`.
 //! - `POST /auth/logout` → clears the session, redirects to `/`.
 //! - `GET /api/me` → `{ email, display_name }` for the logged-in user, else 401.
-//! - `GET /api/auth/config` → `{ google_enabled, password_enabled, user }` so the
-//!   SPA can render the right login affordances. (404 when auth is off, so the
-//!   SPA shows no login UI at all.)
+//! - `GET /api/auth/config` → `{ google_enabled, password_enabled,
+//!   registration_enabled, user }` so the SPA can render the right login
+//!   affordances; `user.can_set_password` tells it whether this session may use
+//!   `POST /auth/password`. (404 when auth is off, so the SPA shows no login UI
+//!   at all.)
 //!
 //! ## Session store
 //! Uses a database-backed [`SessionBackend`] built on the repository's own
@@ -87,6 +100,12 @@ use crate::store::session::SessionBackend;
 const SESSION_EMAIL_KEY: &str = "email";
 /// Session key holding the account authentication version current at login.
 const SESSION_AUTH_VERSION_KEY: &str = "auth.version";
+/// Session key holding how the session signed in: [`AUTH_METHOD_GOOGLE`] or
+/// [`AUTH_METHOD_PASSWORD`]. A session without it predates the key and counts
+/// as not Google.
+const SESSION_AUTH_METHOD_KEY: &str = "auth.method";
+const AUTH_METHOD_GOOGLE: &str = "google";
+const AUTH_METHOD_PASSWORD: &str = "password";
 /// Session key for the in-flight CSRF state token.
 const SESSION_CSRF_KEY: &str = "oidc.csrf";
 /// Session key for the in-flight PKCE verifier.
@@ -112,9 +131,22 @@ pub struct AuthLayers {
     pub signup_mailer: Option<signup_email::SignupMailer>,
 }
 
-/// Build the auth layers from config. Performs OIDC discovery (one network
-/// call). Returns an error if discovery fails or required settings are missing
-/// — callers should propagate this to fail fast at startup.
+/// Discover the Google OIDC client (one network call) when Google is fully
+/// configured. Password-only auth therefore needs no network access. Returns
+/// an error if discovery fails — callers should propagate this to fail fast at
+/// startup.
+pub async fn discover_oidc_client(config: &Config) -> anyhow::Result<Option<OidcClient>> {
+    if !config.google_configured() {
+        return Ok(None);
+    }
+    Ok(Some(OidcClient(Arc::new(
+        oidc::build_google_client(config).await?,
+    ))))
+}
+
+/// Build the auth layers from config and the OIDC client, which must be
+/// present exactly when Google is configured (see [`discover_oidc_client`]).
+/// Returns an error if required settings are missing.
 ///
 /// The session cookie carries only an opaque, random session id; the session
 /// data lives server-side in the database-backed [`SessionBackend`] passed in
@@ -122,20 +154,15 @@ pub struct AuthLayers {
 /// client-trusted payload to tamper with. (If a client-side cookie store is
 /// ever adopted, switch to a signed/private store keyed by a new
 /// `SESSION_SECRET` config value — there is deliberately none today.)
-pub async fn build_auth(
+pub fn build_auth(
     config: &Config,
     session_store: SessionBackend,
+    client: Option<OidcClient>,
 ) -> anyhow::Result<AuthLayers> {
-    // Google OIDC is optional: only do discovery (a network call) when it is
-    // fully configured. Password-only auth therefore needs no network access.
     let google_enabled = config.google_configured();
-    let client = if google_enabled {
-        Some(OidcClient(Arc::new(
-            oidc::build_google_client(config).await?,
-        )))
-    } else {
-        None
-    };
+    if google_enabled != client.is_some() {
+        anyhow::bail!("an OIDC client is required exactly when Google OIDC is configured");
+    }
 
     let session_layer = SessionManagerLayer::new(session_store)
         .with_name("conversations.sid")
@@ -256,12 +283,14 @@ fn auth_internal_error() -> Response {
         .into_response()
 }
 
-/// Store an authenticated identity together with the account version current
-/// at login. Password resets increment that version and invalidate the session.
+/// Store an authenticated identity together with how it signed in and the
+/// account version current at login. Password changes increment that version
+/// and invalidate the session.
 async fn set_authenticated_session(
     state: &AppState,
     session: &Session,
     email: &str,
+    method: &str,
 ) -> Result<(), AppError> {
     let version = state
         .repo
@@ -273,9 +302,23 @@ async fn set_authenticated_session(
         .await
         .map_err(session_err)?;
     session
+        .insert(SESSION_AUTH_METHOD_KEY, method)
+        .await
+        .map_err(session_err)?;
+    session
         .insert(SESSION_EMAIL_KEY, email)
         .await
         .map_err(session_err)
+}
+
+/// Whether the session signed in with Google.
+async fn session_is_google(session: &Session) -> bool {
+    session
+        .get::<String>(SESSION_AUTH_METHOD_KEY)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|method| method == AUTH_METHOD_GOOGLE)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,19 +458,28 @@ async fn callback(
         .and_then(|n| n.get(None))
         .map(|n| n.as_str().to_string());
 
+    complete_google_login(&state, &session, &email, display_name.as_deref()).await?;
+
+    Ok(Redirect::to("/"))
+}
+
+/// Finish a Google sign-in for an identity the callback has already verified
+/// (ID token, `email_verified`, hosted domain): upsert the user and store the
+/// logged-in email in the session, marked as signed in with Google.
+pub async fn complete_google_login(
+    state: &AppState,
+    session: &Session,
+    email: &str,
+    display_name: Option<&str>,
+) -> Result<(), AppError> {
     // Make the user discoverable.
-    state
-        .repo
-        .upsert_user(&email, display_name.as_deref())
-        .await?;
+    state.repo.upsert_user(email, display_name).await?;
 
     // Clear the in-flight OIDC values, store the logged-in email.
     let _ = session.remove::<String>(SESSION_CSRF_KEY).await;
     let _ = session.remove::<String>(SESSION_PKCE_KEY).await;
     let _ = session.remove::<String>(SESSION_NONCE_KEY).await;
-    set_authenticated_session(&state, &session, &email).await?;
-
-    Ok(Redirect::to("/"))
+    set_authenticated_session(state, session, email, AUTH_METHOD_GOOGLE).await
 }
 
 /// `POST /auth/logout` — clear the session, redirect to `/`.
@@ -506,12 +558,21 @@ struct LoginBody {
 }
 
 /// `POST /auth/register` — create an account and log in immediately. No email
-/// verification. 409 if the email already has a password set.
+/// verification. 409 if the email already has a password set. With Google
+/// configured this refuses everyone alike: accounts come from Google sign-in
+/// and a password is set afterwards through `POST /auth/password`.
 async fn register(
     State(state): State<AppState>,
     session: Session,
     Json(body): Json<RegisterBody>,
 ) -> Result<Response, AppError> {
+    if state.config.google_configured() {
+        return Err(AppError::Forbidden(
+            "this server creates accounts through Google sign-in: sign in with Google \
+             in the browser, then set a password under Settings"
+                .into(),
+        ));
+    }
     let email = normalize_email(&body.email);
     if email.is_empty() || !email.contains('@') {
         return Err(AppError::BadRequest("a valid email is required".into()));
@@ -549,7 +610,7 @@ async fn register(
     let user = state.repo.upsert_user(&email, display_name).await?;
     state.repo.set_password(&email, &hash).await?;
 
-    set_authenticated_session(&state, &session, &email).await?;
+    set_authenticated_session(&state, &session, &email, AUTH_METHOD_PASSWORD).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -585,7 +646,7 @@ async fn password_login(
     // Refresh last_seen_at.
     let _ = state.repo.upsert_user(&email, None).await;
 
-    set_authenticated_session(&state, &session, &email).await?;
+    set_authenticated_session(&state, &session, &email, AUTH_METHOD_PASSWORD).await?;
 
     Ok(Json(json!({
         "email": user.email,
@@ -593,6 +654,65 @@ async fn password_login(
         "is_admin": effective_is_admin(&state, &user.email).await?,
     }))
     .into_response())
+}
+
+/// Body for `POST /auth/password`.
+#[derive(Debug, Deserialize)]
+struct SetPasswordBody {
+    password: String,
+}
+
+/// `POST /auth/password` — set or replace the password of the session's own
+/// account. Only a session that signed in with Google may do this, so the
+/// password always belongs to someone who proved the identity through SSO.
+/// Every other session of the account is signed out.
+///
+/// `/auth/*` is outside the gate's protected paths, so this validates the
+/// session itself; the store then refuses the write if the account's
+/// authentication version moved on in the meantime.
+async fn set_own_password(
+    State(state): State<AppState>,
+    session: Session,
+    Json(body): Json<SetPasswordBody>,
+) -> Result<Response, AppError> {
+    let unauthenticated = || AppError::Unauthorized("authentication required".into());
+    let email: String = session
+        .get(SESSION_EMAIL_KEY)
+        .await
+        .map_err(session_err)?
+        .ok_or_else(unauthenticated)?;
+    let session_version = session
+        .get::<i64>(SESSION_AUTH_VERSION_KEY)
+        .await
+        .map_err(session_err)?
+        .unwrap_or(0);
+    if state.repo.get_user_auth_version(&email).await? != Some(session_version) {
+        return Err(unauthenticated());
+    }
+    if !session_is_google(&session).await {
+        return Err(AppError::Forbidden(
+            "sign in with Google to set or change your password".into(),
+        ));
+    }
+    if body.password.len() < MIN_PASSWORD_LEN {
+        return Err(AppError::BadRequest(format!(
+            "password must be at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+
+    let hash = hash_password(&body.password)?;
+    let version = state
+        .repo
+        .replace_password(&email, &hash, session_version)
+        .await?
+        .ok_or_else(unauthenticated)?;
+    // Keep the caller signed in; every other session now has a stale version.
+    session
+        .insert(SESSION_AUTH_VERSION_KEY, version)
+        .await
+        .map_err(session_err)?;
+
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 /// Body for `POST /api/admin/password-reset-links`.
@@ -855,13 +975,17 @@ async fn count_effective_admins(state: &AppState) -> Result<usize, AppError> {
 }
 
 /// `GET /api/auth/config` — what the SPA needs to render login UI: which methods
-/// are enabled and the current user (if any). Always 200 when auth is on; the
-/// route simply isn't mounted when auth is off (so the SPA gets a 404 and hides
-/// all login UI).
+/// are enabled, whether open registration accepts sign-ups, and the current
+/// user (if any) with whether this session may set a password. Always 200 when
+/// auth is on; the route simply isn't mounted when auth is off (so the SPA gets
+/// a 404 and hides all login UI).
 async fn auth_config(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Response, AppError> {
+    let google_enabled = state.config.google_configured();
+    let password_enabled = state.config.password_auth_enabled;
+    let signup_verification = state.config.signup_email.smtp_url.is_some();
     let email: Option<String> = session.get(SESSION_EMAIL_KEY).await.ok().flatten();
     let user = match email {
         Some(email) => {
@@ -876,14 +1000,18 @@ async fn auth_config(
                 "email": email,
                 "display_name": display_name,
                 "is_admin": effective_is_admin(&state, &email).await?,
+                "can_set_password": password_enabled
+                    && google_enabled
+                    && session_is_google(&session).await,
             }))
         }
         None => None,
     };
     Ok(Json(json!({
-        "google_enabled": state.config.google_configured(),
-        "password_enabled": state.config.password_auth_enabled,
-        "signup_verification_enabled": state.config.signup_email.smtp_url.is_some(),
+        "google_enabled": google_enabled,
+        "password_enabled": password_enabled,
+        "signup_verification_enabled": signup_verification,
+        "registration_enabled": password_enabled && !signup_verification && !google_enabled,
         "user": user,
     }))
     .into_response())
@@ -896,8 +1024,9 @@ fn session_err(e: tower_sessions::session::Error) -> AppError {
 
 /// The auth routes (flag-on only), parameterized over [`AppState`]. Google
 /// routes are mounted only when `google_enabled`; password routes only when
-/// `password_enabled`. The OIDC client extension is layered on in
-/// `build_router` (only when a client exists).
+/// `password_enabled`; setting a password after Google sign-in only when both.
+/// The OIDC client extension is layered on in `build_router` (only when a
+/// client exists).
 pub fn routes(
     google_enabled: bool,
     password_enabled: bool,
@@ -943,6 +1072,9 @@ pub fn routes(
         router = router
             .route("/auth/google/login", get(login))
             .route("/auth/callback", get(callback));
+        if password_enabled {
+            router = router.route("/auth/password", post(set_own_password));
+        }
     }
 
     router

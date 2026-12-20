@@ -568,6 +568,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  /** Set the signed-in account's password. Needs a Google sign-in session. */
+  setPassword: (password: string) =>
+    request<{ ok: true }>("/auth/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    }),
+
   createPasswordResetLink: (email: string) =>
     request<PasswordResetLink>("/api/admin/password-reset-links", {
       method: "POST",

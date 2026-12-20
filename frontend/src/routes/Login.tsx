@@ -13,7 +13,7 @@ type Mode = "login" | "register";
 export function Login() {
   const {
     isLoading, authEnabled, user, googleEnabled, passwordEnabled,
-    signupVerificationEnabled,
+    signupVerificationEnabled, registrationEnabled,
   } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -26,6 +26,7 @@ export function Login() {
   const [submitting, setSubmitting] = React.useState(false);
   const [requestedEmail, setRequestedEmail] = React.useState<string | null>(null);
   const emailFirst = mode === "register" && signupVerificationEnabled;
+  const canCreateAccount = registrationEnabled || signupVerificationEnabled;
 
   // With SSO present, the password path must not compete with the primary
   // Google action.
@@ -100,7 +101,7 @@ export function Login() {
 
       {passwordEnabled && (
         <>
-          <div className="flex rounded-lg border border-border p-1 text-sm">
+          {canCreateAccount && <div className="flex rounded-lg border border-border p-1 text-sm">
             <button
               type="button"
               onClick={() => {
@@ -129,7 +130,7 @@ export function Login() {
             >
               Create account
             </button>
-          </div>
+          </div>}
 
           <form onSubmit={onSubmit} className="flex flex-col gap-3">
             {mode === "register" && !emailFirst && (
@@ -197,6 +198,13 @@ export function Login() {
                   : mode === "register" ? "Create account" : "Sign in"}
             </Button>
           </form>
+
+          {!canCreateAccount && googleEnabled && (
+            <p className="text-center text-xs text-muted-foreground">
+              New accounts are created by signing in with Google. You can set a
+              password for the CLI in Settings afterwards.
+            </p>
+          )}
         </>
       )}
     </div>

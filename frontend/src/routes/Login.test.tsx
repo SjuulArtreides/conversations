@@ -36,13 +36,18 @@ function authFlags(flags: {
   google_enabled: boolean;
   password_enabled: boolean;
   signup_verification_enabled?: boolean;
+  registration_enabled?: boolean;
 }) {
   vi.mocked(api.authConfig).mockResolvedValue({ ...flags, user: null });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  authFlags({ google_enabled: false, password_enabled: true });
+  authFlags({
+    google_enabled: false,
+    password_enabled: true,
+    registration_enabled: true,
+  });
 });
 
 const isPrimary = (el: Element) => el.classList.contains("bg-primary");
@@ -65,6 +70,62 @@ describe("Login", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Check your inbox");
     expect(api.requestSignupEmail).toHaveBeenCalledWith("dev@example.com");
     expect(api.register).not.toHaveBeenCalled();
+  });
+
+  it("registers with email and password where open registration is on", async () => {
+    vi.mocked(api.register).mockResolvedValue({
+      email: "dev@example.com",
+      display_name: null,
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<Login />, { route: "/login" });
+
+    await user.click(await screen.findByRole("button", { name: "Create account" }));
+    await user.type(screen.getByLabelText("Email"), "dev@example.com");
+    await user.type(screen.getByLabelText("Password"), "hunter2pass");
+    await user.keyboard("{Enter}");
+
+    await waitFor(() =>
+      expect(api.register).toHaveBeenCalledWith({
+        email: "dev@example.com",
+        password: "hunter2pass",
+        display_name: undefined,
+      }),
+    );
+  });
+
+  it("offers no password sign-up where accounts come from Google sign-in", async () => {
+    authFlags({
+      google_enabled: true,
+      password_enabled: true,
+      registration_enabled: false,
+    });
+    renderWithProviders(<Login />, { route: "/login" });
+
+    // Password login stays; only account creation is gone.
+    await screen.findByLabelText("Password");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create account" })).toBeNull();
+    expect(
+      screen.getByText(
+        "New accounts are created by signing in with Google. You can set a password for the CLI in Settings afterwards.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("keeps email-verified sign-up next to Google sign-in", async () => {
+    authFlags({
+      google_enabled: true,
+      password_enabled: true,
+      signup_verification_enabled: true,
+      registration_enabled: false,
+    });
+    renderWithProviders(<Login />, { route: "/login" });
+
+    expect(
+      await screen.findByRole("button", { name: "Create account" }),
+    ).toBeVisible();
+    expect(screen.queryByText(/New accounts are created/)).toBeNull();
   });
 
   it("submits the password login form with the entered credentials", async () => {
